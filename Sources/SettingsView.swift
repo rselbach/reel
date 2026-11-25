@@ -557,6 +557,12 @@ private struct BackgroundSwatch: View {
     }
 }
 
+enum ShortcutsPaneLogic {
+    static func canRestoreDefaults(usesDefaultHotkeys: Bool, isRecording: Bool) -> Bool {
+        !usesDefaultHotkeys && !isRecording
+    }
+}
+
 struct ShortcutsPane: View {
     @ObservedObject var settings: AppSettings
     @State private var recordingAction: HotkeyAction?
@@ -590,10 +596,14 @@ struct ShortcutsPane: View {
                     CaptionText(SettingsText.shortcutHelp)
                     Spacer()
                     Button(SettingsText.restoreDefaultShortcuts) {
-                        recordingAction = nil
+                        guard recordingAction == nil else { return }
                         settings.resetHotkeys()
                     }
-                    .disabled(settings.usesDefaultHotkeys)
+                    .disabled(
+                        !ShortcutsPaneLogic.canRestoreDefaults(
+                            usesDefaultHotkeys: settings.usesDefaultHotkeys,
+                            isRecording: recordingAction != nil
+                        ))
                 }
             }
         }

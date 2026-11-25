@@ -182,6 +182,7 @@ final class PermissionCenter: ObservableObject {
     private var screenRecordingAllowed = false
     private var lastNotifiedRecorderPermission: Bool
     private var isRefreshing = false
+    private var refreshWaiters: [CheckedContinuation<Void, Never>] = []
     private var monitorTask: Task<Void, Never>?
 
     convenience init(recorder: ScreenRecorder) {
@@ -278,10 +279,23 @@ final class PermissionCenter: ObservableObject {
         }
     }
 
-    func refresh() async {
-        guard !isRefreshing else { return }
+    func refresh(waitIfInFlight: Bool = false) async {
+        if isRefreshing {
+            guard waitIfInFlight else { return }
+            await withCheckedContinuation { continuation in
+                refreshWaiters.append(continuation)
+            }
+            return
+        }
         isRefreshing = true
-        defer { isRefreshing = false }
+        defer {
+            isRefreshing = false
+            let waiters = refreshWaiters
+            refreshWaiters.removeAll()
+            for waiter in waiters {
+                waiter.resume()
+            }
+        }
 
         if !hasScreenRecordingPermission() {
             let allowed = preflightScreenRecording() ? true : await probeScreenRecording()

@@ -702,7 +702,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         showWelcome(activate: false)
         Task { @MainActor [weak self] in
             guard let self else { return }
-            await self.permissionCenter.refresh()
+            await self.permissionCenter.refresh(waitIfInFlight: true)
             guard self.welcomeWindow != nil else { return }
             if self.permissionCenter.state(of: .screenRecording) == .granted {
                 self.presentWindow(self.welcomeWindow, activate: true)

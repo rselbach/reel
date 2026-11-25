@@ -597,4 +597,81 @@ final class HotkeyAndPermissionsTests: XCTestCase {
         XCTAssertLessThan(pollCount, 5)
         XCTAssertEqual(window.frame, initialFrame)
     }
+
+    @MainActor
+    func testShortcutsPaneDisablesRestoreDefaultsDuringActiveCaptureAndResetRejectsCollisions() throws {
+        XCTAssertFalse(ShortcutsPaneLogic.canRestoreDefaults(usesDefaultHotkeys: true, isRecording: false))
+        XCTAssertFalse(ShortcutsPaneLogic.canRestoreDefaults(usesDefaultHotkeys: false, isRecording: true))
+        XCTAssertTrue(ShortcutsPaneLogic.canRestoreDefaults(usesDefaultHotkeys: false, isRecording: false))
+
+        let (defaults, suiteName) = try makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let customToggle = AppSettings.HotkeyCombo(keyCode: KeyCode.f6, modifiers: 0x100000)
+        let settings = AppSettings(defaults: defaults)
+        let harness = makeTestHotkeyManager(shouldFailRegistration: { action, combo in
+            action == .toggleRecording && combo == .default
+        })
+        let manager = harness.manager
+        defer { manager.stop() }
+        manager.start()
+
+        settings.setHotkey(customToggle, for: .toggleRecording) { combo, action in
+            manager.updateHotkey(combo, for: action)
+        }
+        XCTAssertEqual(settings.recordingHotkey, customToggle)
+        XCTAssertNil(settings.hotkeyError)
+
+        // When capture is inactive, a colliding default keeps custom shortcuts and reports an error.
+        settings.resetHotkeys { replacements in
+            manager.updateHotkeys(replacements)
+        }
+        XCTAssertEqual(settings.recordingHotkey, customToggle)
+        XCTAssertEqual(settings.hotkeyError, HotkeyRegistrationText.defaultsMessage)
+        XCTAssertEqual(harness.activeRegistrations()[.toggleRecording], customToggle)
+    }
+
+    @MainActor
+    func testPermissionCenterRefreshCoalescesWhenWaitIfInFlightIsTrue() async {
+        var probeCalls = 0
+        var pendingProbe: CheckedContinuation<Bool, Never>?
+
+        let center = PermissionCenter(
+            hasScreenRecordingPermission: { false },
+            requestScreenRecordingPermission: {},
+            preflightScreenRecording: { false },
+            probeScreenRecording: {
+                probeCalls += 1
+                return await withCheckedContinuation { continuation in
+                    pendingProbe = continuation
+                }
+            },
+            authorizationStatus: { _ in .denied },
+            requestMediaAccess: { _ in false },
+            beginGuide: { _, _ in },
+            endGuideHandler: {}
+        )
+
+        let first = Task { @MainActor in
+            await center.refresh()
+        }
+        await Task.yield()
+        XCTAssertEqual(probeCalls, 1)
+
+        var stateSeenAfterWait: PermissionState?
+        let waiter = Task { @MainActor in
+            await center.refresh(waitIfInFlight: true)
+            stateSeenAfterWait = center.state(of: .screenRecording)
+        }
+        await Task.yield()
+        XCTAssertEqual(probeCalls, 1)
+        XCTAssertNil(stateSeenAfterWait)
+
+        pendingProbe?.resume(returning: true)
+        pendingProbe = nil
+        await first.value
+        await waiter.value
+
+        XCTAssertEqual(stateSeenAfterWait, .needsRelaunch)
+    }
 }
