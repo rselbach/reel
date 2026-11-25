@@ -555,6 +555,16 @@ struct RecordingDialog: View {
         .onChange(of: settings.audioDeviceID) {
             refreshMetering()
         }
+        .onReceive(
+            NotificationCenter.default.publisher(for: AVCaptureDevice.wasConnectedNotification)
+        ) { _ in
+            refreshMetering()
+        }
+        .onReceive(
+            NotificationCenter.default.publisher(for: AVCaptureDevice.wasDisconnectedNotification)
+        ) { _ in
+            refreshMetering()
+        }
     }
 
     private var refreshButton: some View {

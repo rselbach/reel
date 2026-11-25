@@ -51,15 +51,24 @@ final class AudioLevelMonitor: ObservableObject {
     private var timer: Timer?
     private var startTask: Task<Void, Never>?
     private var generation = 0
+    private var sessionObservers: [NSObjectProtocol] = []
+    private let notificationCenter: NotificationCenter
     private let delegate = DiscardingAudioDelegate()
     private let sessionQueue = DispatchQueue(label: "com.rselbach.reel.level-meter")
 
     /// Polls fast enough to look continuous without being a busy loop.
     private static let refreshInterval: TimeInterval = 1.0 / 20
 
+    init(notificationCenter: NotificationCenter = .default) {
+        self.notificationCenter = notificationCenter
+    }
+
     isolated deinit {
         startTask?.cancel()
         timer?.invalidate()
+        for observer in sessionObservers {
+            notificationCenter.removeObserver(observer)
+        }
         let session = self.session
         sessionQueue.async {
             session?.stopRunning()
@@ -102,6 +111,7 @@ final class AudioLevelMonitor: ObservableObject {
         startTask = nil
         timer?.invalidate()
         timer = nil
+        removeSessionObservers()
 
         let session = self.session
         self.session = nil
@@ -153,6 +163,7 @@ final class AudioLevelMonitor: ObservableObject {
         self.session = session
         self.output = output
         errorMessage = nil
+        observeSession(session, generation: generation)
 
         sessionQueue.async { [weak self] in
             session.startRunning()
@@ -167,6 +178,50 @@ final class AudioLevelMonitor: ObservableObject {
         }
     }
 
+    func observeSessionForTesting(_ session: AVCaptureSession) -> Int {
+        stop()
+        errorMessage = nil
+        self.session = session
+        self.isRunning = true
+        let generation = self.generation
+        observeSession(session, generation: generation)
+        return generation
+    }
+
+    private func observeSession(_ session: AVCaptureSession, generation: Int) {
+        removeSessionObservers()
+        let names: [Notification.Name] = [
+            AVCaptureSession.runtimeErrorNotification,
+            AVCaptureSession.didStopRunningNotification,
+        ]
+        sessionObservers = names.map { name in
+            notificationCenter.addObserver(forName: name, object: session, queue: nil) { [weak self] _ in
+                Task { @MainActor in
+                    self?.handleSessionStopped(generation: generation)
+                }
+            }
+        }
+    }
+
+    private func removeSessionObservers() {
+        for observer in sessionObservers {
+            notificationCenter.removeObserver(observer)
+        }
+        sessionObservers.removeAll()
+    }
+
+    private func handleSessionStopped(generation: Int) {
+        guard self.generation == generation, self.session != nil else { return }
+        removeSessionObservers()
+        timer?.invalidate()
+        timer = nil
+        self.session = nil
+        output = nil
+        level = 0
+        isRunning = false
+        errorMessage = AudioLevelText.unavailable
+    }
+
     private func captureSessionDidStart(
         _ session: AVCaptureSession,
         generation: Int,
@@ -174,6 +229,7 @@ final class AudioLevelMonitor: ObservableObject {
     ) {
         guard self.generation == generation, self.session === session else { return }
         guard isRunning else {
+            removeSessionObservers()
             self.session = nil
             output = nil
             errorMessage = AudioLevelText.unavailable

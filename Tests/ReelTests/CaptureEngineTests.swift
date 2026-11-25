@@ -1,3 +1,4 @@
+import AVFoundation
 import CoreMedia
 import Foundation
 import XCTest
@@ -225,5 +226,61 @@ final class CaptureEngineTests: XCTestCase {
             0.9,
             accuracy: 0.000_1
         )
+    }
+
+    @MainActor
+    func testEarlyWriteFailureDuringStartupIsPreservedInsteadOfOverwritten() async {
+        let recorder = ScreenRecorder()
+        let sessionID = recorder.beginStartingSessionForTesting()
+        defer { recorder.finishStartingSessionForTesting() }
+
+        await recorder.stopAfterWriteFailure(
+            sessionID: sessionID,
+            context: "Failed to append video frame",
+            reason: "Disk full"
+        )
+
+        XCTAssertFalse(recorder.isRecording)
+        XCTAssertEqual(recorder.errorMessage, "Failed to append video frame: Disk full")
+        XCTAssertEqual(recorder.consumePendingStartFailure(), "Failed to append video frame: Disk full")
+        XCTAssertNil(recorder.consumePendingStartFailure())
+    }
+
+    @MainActor
+    func testAudioLevelMonitorStopsAndReportsErrorOnSessionStopOrRuntimeError() async {
+        let center = NotificationCenter()
+        let monitor = AudioLevelMonitor(notificationCenter: center)
+        let activeSession = AVCaptureSession()
+        let staleSession = AVCaptureSession()
+
+        _ = monitor.observeSessionForTesting(activeSession)
+        XCTAssertTrue(monitor.isRunning)
+        XCTAssertNil(monitor.errorMessage)
+
+        center.post(name: AVCaptureSession.didStopRunningNotification, object: staleSession)
+        await Task.yield()
+        XCTAssertTrue(monitor.isRunning)
+        XCTAssertNil(monitor.errorMessage)
+
+        center.post(name: AVCaptureSession.didStopRunningNotification, object: activeSession)
+        await Task.yield()
+        XCTAssertFalse(monitor.isRunning)
+        XCTAssertEqual(monitor.level, 0)
+        XCTAssertEqual(monitor.errorMessage, AudioLevelText.unavailable)
+
+        let secondSession = AVCaptureSession()
+        _ = monitor.observeSessionForTesting(secondSession)
+        center.post(name: AVCaptureSession.runtimeErrorNotification, object: secondSession)
+        await Task.yield()
+        XCTAssertFalse(monitor.isRunning)
+        XCTAssertEqual(monitor.errorMessage, AudioLevelText.unavailable)
+
+        let thirdSession = AVCaptureSession()
+        _ = monitor.observeSessionForTesting(thirdSession)
+        monitor.stop()
+        center.post(name: AVCaptureSession.didStopRunningNotification, object: thirdSession)
+        await Task.yield()
+        XCTAssertFalse(monitor.isRunning)
+        XCTAssertNil(monitor.errorMessage)
     }
 }

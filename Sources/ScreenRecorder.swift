@@ -313,6 +313,7 @@ private struct FrameWriter {
     /// Output pixels per screen point of the captured content.
     let pixelsPerPoint: CGFloat
     var hasWriteFailure = false
+    var failureMessage: String?
     var pauses = PauseTimeline()
     /// Output time of the last frame written. ScreenCaptureKit stamps frames
     /// a few milliseconds ahead of delivery, so a frame stamped just after a
@@ -359,6 +360,8 @@ class ScreenRecorder: NSObject, ObservableObject {
     }
     private(set) var isStarting = false
     private var startWaiters: [CheckedContinuation<Void, Never>] = []
+    private var pendingStartFailureMessage: String?
+    private var streamStoppedDuringStart = false
     private var isStopping = false
     private var stopWaiters: [CheckedContinuation<Void, Never>] = []
     @Published var hasPermission = false
@@ -814,10 +817,42 @@ class ScreenRecorder: NSObject, ObservableObject {
         return recordingSessionID
     }
 
+    func beginStartingSessionForTesting() -> UInt64 {
+        isStarting = true
+        pendingStartFailureMessage = nil
+        streamStoppedDuringStart = false
+        resetCaptureStopSignal()
+        return advanceRecordingSessionID()
+    }
+
+    func finishStartingSessionForTesting() {
+        pendingStartFailureMessage = nil
+        streamStoppedDuringStart = false
+        finishStarting()
+    }
+
+    func consumePendingStartFailure() -> String? {
+        if let pendingStartFailureMessage {
+            self.pendingStartFailureMessage = nil
+            return pendingStartFailureMessage
+        }
+        return withFrameLock {
+            if let message = frameState.frameWriter?.failureMessage {
+                return message
+            }
+            if frameState.isCaptureStopped {
+                return "Recording stopped before capture could start."
+            }
+            return nil
+        }
+    }
+
     @discardableResult
     func startRecording(overrides: RecordingOverrides = .none) async -> Bool {
         guard !isRecording, !isStarting else { return false }
         isStarting = true
+        pendingStartFailureMessage = nil
+        streamStoppedDuringStart = false
         defer { finishStarting() }
 
         let sessionID = advanceRecordingSessionID()
@@ -1000,6 +1035,16 @@ class ScreenRecorder: NSObject, ObservableObject {
 
             try await stream?.startCapture()
             try startCaptureSessions()
+            if let startFailure = consumePendingStartFailure() {
+                if !streamStoppedDuringStart, let stream {
+                    do {
+                        try await stream.stopCapture()
+                    } catch {
+                        logger.warning("Failed to stop capture after startup failure: \(error.localizedDescription)")
+                    }
+                }
+                return failStart(startFailure)
+            }
             lastRecordedURL = nil
             isRecording = true
             rememberCurrentTarget()
@@ -1819,6 +1864,8 @@ class ScreenRecorder: NSObject, ObservableObject {
     }
 
     private func cleanup() {
+        pendingStartFailureMessage = nil
+        streamStoppedDuringStart = false
         stopLowSpaceMonitor()
         stopCursorSampling()
         stream = nil
@@ -1846,6 +1893,14 @@ class ScreenRecorder: NSObject, ObservableObject {
     /// closed, display disconnected, screen locked).
     private func handleStreamStopped(_ stoppedStream: SCStream, dueTo error: Error) async {
         guard self.stream === stoppedStream else { return }
+        if isStarting, !isRecording {
+            streamStoppedDuringStart = true
+            pendingStartFailureMessage =
+                pendingStartFailureMessage
+                ?? "Recording stopped before any frames were captured: \(error.localizedDescription)"
+            signalCaptureStop()
+            return
+        }
         await endRecordingUnexpectedly(
             savedMessage:
                 "Recording stopped unexpectedly (\(error.localizedDescription)). The partial recording was saved.",
@@ -2148,6 +2203,7 @@ class ScreenRecorder: NSObject, ObservableObject {
             explicitReason
             ?? writer.assetWriter.error?.localizedDescription
             ?? "Unknown writer error"
+        writer.failureMessage = "\(context): \(reason)"
         logger.error("\(context, privacy: .public): \(reason, privacy: .public)")
         Task { @MainActor in
             await stopAfterWriteFailure(sessionID: sessionID, context: context, reason: reason)
@@ -2160,8 +2216,14 @@ class ScreenRecorder: NSObject, ObservableObject {
     /// the UI still claims to be recording.
     func stopAfterWriteFailure(sessionID: UInt64, context: String, reason: String) async {
         guard sessionID == recordingSessionID else { return }
+        let message = "\(context): \(reason)"
+        if isStarting, !isRecording {
+            pendingStartFailureMessage = pendingStartFailureMessage ?? message
+            errorMessage = message
+            return
+        }
         guard isRecording, !isStopping else {
-            errorMessage = "\(context): \(reason)"
+            errorMessage = message
             return
         }
         isStopping = true
