@@ -8,9 +8,7 @@ enum CameraOverlayResizeLogic {
     static let maxFraction: CGFloat = 0.5
     /// Size of the square corner regions that start a resize instead of a move.
     static let cornerHitSize: CGFloat = 22
-    /// Pulls corner handles inward from the shape's diagonal perimeter so they
-    /// sit over opaque pixels instead of transparent window corners.
-    static let handleInsetFromPerimeter: CGFloat = 6
+    static let opaqueCornerInset: CGFloat = 6
 
     enum Corner: CaseIterable, Hashable {
         case bottomLeft
@@ -26,7 +24,7 @@ enum CameraOverlayResizeLogic {
     ) -> CGPoint {
         let side = min(bounds.width, bounds.height)
         let radius = CameraOverlayLayout.cornerRadius(side: side, shape: shape)
-        let inset = radius * (1 - 1 / CGFloat(2).squareRoot()) + handleInsetFromPerimeter
+        let inset = radius * (1 - 1 / CGFloat(2).squareRoot()) + opaqueCornerInset
 
         switch corner {
         case .bottomLeft:

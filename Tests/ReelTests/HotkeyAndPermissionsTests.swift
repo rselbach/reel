@@ -622,7 +622,6 @@ final class HotkeyAndPermissionsTests: XCTestCase {
         XCTAssertEqual(settings.recordingHotkey, customToggle)
         XCTAssertNil(settings.hotkeyError)
 
-        // When capture is inactive, a colliding default keeps custom shortcuts and reports an error.
         settings.resetHotkeys { replacements in
             manager.updateHotkeys(replacements)
         }
