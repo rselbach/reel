@@ -162,17 +162,18 @@ struct ZoomFocusEditor: View {
     private func loadFrame() async {
         loadFailed = false
         let asset = AVURLAsset(url: videoURL)
-        let generator = AVAssetImageGenerator(asset: asset)
-        generator.appliesPreferredTrackTransform = true
-        generator.requestedTimeToleranceBefore = .zero
-        generator.requestedTimeToleranceAfter = .zero
+        let videoTrackRange = await VideoFrameExtractor.loadVideoTrackRange(for: asset)
+        let (generator, fallbackGenerator) = VideoFrameExtractor.makeGenerators(for: asset)
 
         do {
-            let result = try await generator.image(
-                at: CMTime(seconds: sourceTime, preferredTimescale: 600)
+            let loadedImage = try await VideoFrameExtractor.copyImage(
+                exactGenerator: generator,
+                fallbackGenerator: fallbackGenerator,
+                at: sourceTime,
+                videoTrackRange: videoTrackRange
             )
             try Task.checkCancellation()
-            frame = result.image
+            frame = loadedImage
         } catch is CancellationError {
             return
         } catch {

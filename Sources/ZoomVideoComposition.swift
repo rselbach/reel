@@ -175,6 +175,7 @@ enum ZoomVideoComposition {
                 isolation: nil
             )
         }
+        try await propagateVideoPreferredTransforms(from: asset, to: composition)
 
         let videoComposition = try await AVVideoComposition(applyingFiltersTo: composition) { request in
             let seconds = CMTimeGetSeconds(request.compositionTime)
@@ -267,7 +268,25 @@ enum ZoomVideoComposition {
             try await composition.insertTimeRange(timeRange, of: asset, at: cursor, isolation: nil)
             cursor = CMTimeAdd(cursor, timeRange.duration)
         }
+        try await propagateVideoPreferredTransforms(from: asset, to: composition)
         return ZoomExportPlan(asset: composition, timeRange: nil, videoComposition: nil)
+    }
+
+    private static func propagateVideoPreferredTransforms(
+        from asset: AVAsset,
+        to composition: AVMutableComposition
+    ) async throws {
+        let sourceTracks = try await asset.loadTracks(withMediaType: .video)
+        guard !sourceTracks.isEmpty else { return }
+        var transforms: [CGAffineTransform] = []
+        transforms.reserveCapacity(sourceTracks.count)
+        for track in sourceTracks {
+            transforms.append(try await track.load(.preferredTransform))
+        }
+        let compositionTracks = composition.tracks(withMediaType: .video)
+        for (index, track) in compositionTracks.enumerated() {
+            track.preferredTransform = transforms[min(index, transforms.count - 1)]
+        }
     }
 
     private static func cmTimeRange(for span: TimelineSpan) -> CMTimeRange {

@@ -239,6 +239,171 @@ final class PostRecordingEditorTests: XCTestCase {
         XCTAssertGreaterThan(Int(zoomedRight.green), Int(zoomedRight.blue) + 100)
     }
 
+    @MainActor
+    func testGIFExportAndFrameExtractorSucceedWhenAudioOutlastsLastVideoFrame() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("Reel-Britta-VFR-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let sourceURL = directory.appendingPathComponent("Greendale-vfr-tail.mp4")
+        try await Self.writeVFRVideoWithLongerAudio(to: sourceURL, width: 320, height: 180)
+
+        let asset = AVURLAsset(url: sourceURL)
+        let durationSeconds = CMTimeGetSeconds(try await asset.load(.duration))
+        XCTAssertGreaterThanOrEqual(durationSeconds, 2.5)
+        let videoTrackRange = await VideoFrameExtractor.loadVideoTrackRange(for: asset)
+        let unwrappedRange = try XCTUnwrap(videoTrackRange)
+        XCTAssertLessThan(CMTimeGetSeconds(unwrappedRange.end), durationSeconds - 1.0)
+
+        let edit = try XCTUnwrap(TimelineEdit(sourceDuration: durationSeconds))
+        let outputURL = directory.appendingPathComponent("Greendale-vfr-tail.gif")
+        try await GIFExporter.export(sourceURL: sourceURL, outputURL: outputURL, edit: edit)
+
+        let source = try XCTUnwrap(CGImageSourceCreateWithURL(outputURL as CFURL, nil))
+        XCTAssertEqual(CGImageSourceGetCount(source), GIFExport.frames(edit: edit).times.count)
+
+        let (exact, fallback) = VideoFrameExtractor.makeGenerators(for: asset)
+        let tailFrame = try await VideoFrameExtractor.copyImage(
+            exactGenerator: exact,
+            fallbackGenerator: fallback,
+            at: 2.5,
+            videoTrackRange: videoTrackRange
+        )
+        XCTAssertEqual(tailFrame.width, 320)
+        XCTAssertEqual(tailFrame.height, 180)
+    }
+
+    private static func writeVFRVideoWithLongerAudio(
+        to outputURL: URL,
+        width: Int,
+        height: Int
+    ) async throws {
+        let writer = try AVAssetWriter(outputURL: outputURL, fileType: .mp4)
+        let videoInput = AVAssetWriterInput(
+            mediaType: .video,
+            outputSettings: [
+                AVVideoCodecKey: AVVideoCodecType.h264,
+                AVVideoWidthKey: width,
+                AVVideoHeightKey: height,
+            ]
+        )
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+            assetWriterInput: videoInput,
+            sourcePixelBufferAttributes: [
+                kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA),
+                kCVPixelBufferWidthKey as String: width,
+                kCVPixelBufferHeightKey as String: height,
+            ]
+        )
+        let audioInput = AVAssetWriterInput(
+            mediaType: .audio,
+            outputSettings: [
+                AVFormatIDKey: kAudioFormatMPEG4AAC,
+                AVSampleRateKey: 48_000,
+                AVNumberOfChannelsKey: 1,
+                AVEncoderBitRateKey: 64_000,
+            ]
+        )
+        XCTAssertTrue(writer.canAdd(videoInput))
+        XCTAssertTrue(writer.canAdd(audioInput))
+        writer.add(videoInput)
+        writer.add(audioInput)
+        XCTAssertTrue(writer.startWriting())
+        writer.startSession(atSourceTime: .zero)
+
+        let pixelBuffer = try makeStripedPixelBuffer(width: width, height: height)
+        for frameSeconds in [0.0, 0.5] {
+            while !videoInput.isReadyForMoreMediaData {
+                try await Task.sleep(for: .milliseconds(1))
+            }
+            XCTAssertTrue(
+                adaptor.append(
+                    pixelBuffer,
+                    withPresentationTime: CMTime(seconds: frameSeconds, preferredTimescale: 600)
+                )
+            )
+        }
+        videoInput.markAsFinished()
+
+        for step in 0..<30 {
+            while !audioInput.isReadyForMoreMediaData {
+                try await Task.sleep(for: .milliseconds(1))
+            }
+            let sampleBuffer = try makeSilentAudioSampleBuffer(
+                sampleRate: 48_000,
+                frameCount: 4_800,
+                pts: CMTime(value: Int64(step) * 4_800, timescale: 48_000)
+            )
+            XCTAssertTrue(audioInput.append(sampleBuffer))
+        }
+        audioInput.markAsFinished()
+
+        await writer.finishWriting()
+        XCTAssertEqual(writer.status, .completed)
+    }
+
+    private static func makeSilentAudioSampleBuffer(
+        sampleRate: Double,
+        frameCount: Int,
+        pts: CMTime
+    ) throws -> CMSampleBuffer {
+        var asbd = AudioStreamBasicDescription(
+            mSampleRate: sampleRate,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: 4,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 4,
+            mChannelsPerFrame: 1,
+            mBitsPerChannel: 32,
+            mReserved: 0
+        )
+        var formatDescription: CMAudioFormatDescription?
+        let fmtStatus = CMAudioFormatDescriptionCreate(
+            allocator: kCFAllocatorDefault,
+            asbd: &asbd,
+            layoutSize: 0,
+            layout: nil,
+            magicCookieSize: 0,
+            magicCookie: nil,
+            extensions: nil,
+            formatDescriptionOut: &formatDescription
+        )
+        XCTAssertEqual(fmtStatus, noErr)
+        let format = try XCTUnwrap(formatDescription)
+
+        let byteCount = frameCount * 4
+        var blockBuffer: CMBlockBuffer?
+        let blockStatus = CMBlockBufferCreateWithMemoryBlock(
+            allocator: kCFAllocatorDefault,
+            memoryBlock: nil,
+            blockLength: byteCount,
+            blockAllocator: kCFAllocatorDefault,
+            customBlockSource: nil,
+            offsetToData: 0,
+            dataLength: byteCount,
+            flags: 0,
+            blockBufferOut: &blockBuffer
+        )
+        XCTAssertEqual(blockStatus, kCMBlockBufferNoErr)
+        let block = try XCTUnwrap(blockBuffer)
+        XCTAssertEqual(CMBlockBufferFillDataBytes(with: 0, blockBuffer: block, offsetIntoDestination: 0, dataLength: byteCount), kCMBlockBufferNoErr)
+
+        var sampleBuffer: CMSampleBuffer?
+        let sampleStatus = CMAudioSampleBufferCreateReadyWithPacketDescriptions(
+            allocator: kCFAllocatorDefault,
+            dataBuffer: block,
+            formatDescription: format,
+            sampleCount: frameCount,
+            presentationTimeStamp: pts,
+            packetDescriptions: nil,
+            sampleBufferOut: &sampleBuffer
+        )
+        XCTAssertEqual(sampleStatus, noErr)
+        return try XCTUnwrap(sampleBuffer)
+    }
+
     private static func writeStripedVideo(
         to outputURL: URL,
         width: Int,

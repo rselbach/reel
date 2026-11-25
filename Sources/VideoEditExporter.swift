@@ -68,6 +68,73 @@ enum VideoEditExporter {
     }
 }
 
+enum VideoFrameExtractor {
+    static func clampedTime(_ seconds: Double, videoTrackRange: CMTimeRange?) -> CMTime {
+        let clampedSeconds = max(0, seconds.isFinite ? seconds : 0)
+        let requested = CMTime(seconds: clampedSeconds, preferredTimescale: 600)
+        guard
+            let range = videoTrackRange,
+            range.isValid,
+            !range.isIndefinite,
+            CMTimeCompare(range.duration, .zero) > 0
+        else {
+            return requested
+        }
+        if CMTimeCompare(requested, range.start) < 0 {
+            return range.start
+        }
+        if CMTimeCompare(requested, range.end) > 0 {
+            return range.end
+        }
+        return requested
+    }
+
+    static func loadVideoTrackRange(for asset: AVAsset) async -> CMTimeRange? {
+        guard let track = try? await asset.loadTracks(withMediaType: .video).first else {
+            return nil
+        }
+        return try? await track.load(.timeRange)
+    }
+
+    static func makeGenerators(
+        for asset: AVAsset,
+        maximumSize: CGSize? = nil
+    ) -> (exact: AVAssetImageGenerator, fallback: AVAssetImageGenerator) {
+        let exact = AVAssetImageGenerator(asset: asset)
+        exact.appliesPreferredTrackTransform = true
+        exact.requestedTimeToleranceBefore = .zero
+        exact.requestedTimeToleranceAfter = .zero
+
+        let fallback = AVAssetImageGenerator(asset: asset)
+        fallback.appliesPreferredTrackTransform = true
+        fallback.requestedTimeToleranceBefore = .positiveInfinity
+        fallback.requestedTimeToleranceAfter = .zero
+
+        if let maximumSize {
+            exact.maximumSize = maximumSize
+            fallback.maximumSize = maximumSize
+        }
+        return (exact, fallback)
+    }
+
+    static func copyImage(
+        exactGenerator: AVAssetImageGenerator,
+        fallbackGenerator: AVAssetImageGenerator,
+        at seconds: Double,
+        videoTrackRange: CMTimeRange?
+    ) async throws -> CGImage {
+        let target = clampedTime(seconds, videoTrackRange: videoTrackRange)
+        do {
+            return try await exactGenerator.image(at: target).image
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            try Task.checkCancellation()
+            return try await fallbackGenerator.image(at: target).image
+        }
+    }
+}
+
 enum GIFExporter {
     enum ExportError: LocalizedError {
         case destinationUnavailable
@@ -138,13 +205,12 @@ enum GIFExporter {
         onProgress: @escaping @MainActor @Sendable (Double) -> Void
     ) async throws {
         let asset = AVURLAsset(url: sourceURL)
-        let generator = AVAssetImageGenerator(asset: asset)
-        generator.appliesPreferredTrackTransform = true
-        generator.requestedTimeToleranceBefore = .zero
-        generator.requestedTimeToleranceAfter = .zero
-        if edit.zoomScenes.isEmpty {
-            generator.maximumSize = CGSize(width: maxDimension, height: maxDimension)
-        }
+        let videoTrackRange = await VideoFrameExtractor.loadVideoTrackRange(for: asset)
+        let maximumSize = edit.zoomScenes.isEmpty ? CGSize(width: maxDimension, height: maxDimension) : nil
+        let (generator, fallbackGenerator) = VideoFrameExtractor.makeGenerators(
+            for: asset,
+            maximumSize: maximumSize
+        )
 
         let sampling = GIFExport.frames(edit: edit)
         let imageContext = CIContext(options: [.cacheIntermediates: false])
@@ -177,15 +243,19 @@ enum GIFExporter {
 
         for (index, seconds) in sampling.times.enumerated() {
             try Task.checkCancellation()
-            let time = CMTime(seconds: seconds, preferredTimescale: 600)
-            let frame = try await generator.image(at: time)
+            let frameImage = try await VideoFrameExtractor.copyImage(
+                exactGenerator: generator,
+                fallbackGenerator: fallbackGenerator,
+                at: seconds,
+                videoTrackRange: videoTrackRange
+            )
             try Task.checkCancellation()
 
             let renderedFrame: CGImage
             if edit.zoomScenes.isEmpty {
-                renderedFrame = frame.image
+                renderedFrame = frameImage
             } else {
-                let sourceImage = CIImage(cgImage: frame.image)
+                let sourceImage = CIImage(cgImage: frameImage)
                 let targetSize = outputSize(for: sourceImage.extent.size, maxDimension: maxDimension)
                 let rendered = ZoomImageRenderer.render(
                     sourceImage,

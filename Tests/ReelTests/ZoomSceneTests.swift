@@ -728,6 +728,46 @@ final class ZoomSceneTests: XCTestCase {
         }
     }
 
+    func testExportPlanPreservesPreferredTransformForMultiCutAndZoomedAssets() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("Reel-Annie-Transform-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let sourceURL = directory.appendingPathComponent("Greendale-rotated.mp4")
+        let rotation = CGAffineTransform(rotationAngle: .pi / 2)
+        try await Self.writeStripedFixture(to: sourceURL, width: 640, height: 360, preferredTransform: rotation)
+
+        let asset = AVURLAsset(url: sourceURL)
+        let durationSeconds = CMTimeGetSeconds(try await asset.load(.duration))
+
+        var multiCutEdit = try XCTUnwrap(TimelineEdit(sourceDuration: durationSeconds))
+        _ = try XCTUnwrap(multiCutEdit.splitClip(at: 0.8))
+        let middleID = try XCTUnwrap(multiCutEdit.splitClip(at: 1.6))
+        XCTAssertTrue(multiCutEdit.deleteClip(id: middleID))
+
+        let unzoomedPlan = try await ZoomVideoComposition.exportPlan(asset: asset, edit: multiCutEdit)
+        let unzoomedTracks = try await unzoomedPlan.asset.loadTracks(withMediaType: .video)
+        let unzoomedVideoTrack = try XCTUnwrap(unzoomedTracks.first)
+        let unzoomedTransform = try await unzoomedVideoTrack.load(.preferredTransform)
+        XCTAssertEqual(unzoomedTransform.a, rotation.a, accuracy: 0.001)
+        XCTAssertEqual(unzoomedTransform.b, rotation.b, accuracy: 0.001)
+        XCTAssertEqual(unzoomedTransform.c, rotation.c, accuracy: 0.001)
+        XCTAssertEqual(unzoomedTransform.d, rotation.d, accuracy: 0.001)
+
+        var zoomedEdit = multiCutEdit
+        try zoomedEdit.addZoomScene(span: TimelineSpan(start: 0.2, end: 0.7))
+        let zoomedPlan = try await ZoomVideoComposition.exportPlan(asset: asset, edit: zoomedEdit)
+        let zoomedTracks = try await zoomedPlan.asset.loadTracks(withMediaType: .video)
+        let zoomedVideoTrack = try XCTUnwrap(zoomedTracks.first)
+        let zoomedTransform = try await zoomedVideoTrack.load(.preferredTransform)
+        XCTAssertEqual(zoomedTransform.a, rotation.a, accuracy: 0.001)
+        XCTAssertEqual(zoomedTransform.b, rotation.b, accuracy: 0.001)
+        XCTAssertEqual(zoomedTransform.c, rotation.c, accuracy: 0.001)
+        XCTAssertEqual(zoomedTransform.d, rotation.d, accuracy: 0.001)
+        XCTAssertEqual(zoomedPlan.videoComposition?.renderSize, CGSize(width: 360, height: 640))
+    }
+
     private static func stripedImage(width: Int, height: Int) -> CIImage {
         let third = CGFloat(width) / 3
         let extent = CGRect(x: 0, y: 0, width: width, height: height)
@@ -743,9 +783,12 @@ final class ZoomSceneTests: XCTestCase {
         return red.composited(over: green.composited(over: blue)).cropped(to: extent)
     }
 
-    private static func writeStripedFixture(to outputURL: URL) async throws {
-        let width = 300
-        let height = 180
+    private static func writeStripedFixture(
+        to outputURL: URL,
+        width: Int = 300,
+        height: Int = 180,
+        preferredTransform: CGAffineTransform = .identity
+    ) async throws {
         let frameRate: Int32 = 30
         let writer = try AVAssetWriter(outputURL: outputURL, fileType: .mp4)
         let input = AVAssetWriterInput(
@@ -757,6 +800,7 @@ final class ZoomSceneTests: XCTestCase {
                 AVVideoCompressionPropertiesKey: [AVVideoMaxKeyFrameIntervalKey: 30],
             ]
         )
+        input.transform = preferredTransform
         let adaptor = AVAssetWriterInputPixelBufferAdaptor(
             assetWriterInput: input,
             sourcePixelBufferAttributes: [
