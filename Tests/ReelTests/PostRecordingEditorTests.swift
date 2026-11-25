@@ -274,6 +274,76 @@ final class PostRecordingEditorTests: XCTestCase {
         XCTAssertEqual(tailFrame.height, 180)
     }
 
+    @MainActor
+    func testTimeObserverPausesClampingDuringZoomFocusEditingAndExportRejectsSourceOverwrite() throws {
+        XCTAssertFalse(
+            PostRecordingLogic.shouldSyncTimeObserver(
+                isCleanedUp: false,
+                isScrubbing: false,
+                playbackIntent: .paused,
+                isEditingZoomFocus: true
+            )
+        )
+        XCTAssertTrue(
+            PostRecordingLogic.shouldSyncTimeObserver(
+                isCleanedUp: false,
+                isScrubbing: false,
+                playbackIntent: .playing,
+                isEditingZoomFocus: true
+            )
+        )
+        XCTAssertTrue(
+            PostRecordingLogic.shouldSyncTimeObserver(
+                isCleanedUp: false,
+                isScrubbing: false,
+                playbackIntent: .paused,
+                isEditingZoomFocus: false
+            )
+        )
+        XCTAssertFalse(
+            PostRecordingLogic.shouldSyncTimeObserver(
+                isCleanedUp: false,
+                isScrubbing: true,
+                playbackIntent: .paused,
+                isEditingZoomFocus: false
+            )
+        )
+        XCTAssertFalse(
+            PostRecordingLogic.shouldSyncTimeObserver(
+                isCleanedUp: true,
+                isScrubbing: false,
+                playbackIntent: .playing,
+                isEditingZoomFocus: false
+            )
+        )
+
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("Reel-Pierce-Overwrite-\(UUID().uuidString)", isDirectory: true)
+        let realDir = root.appendingPathComponent("real", isDirectory: true)
+        let linkDir = root.appendingPathComponent("link", isDirectory: true)
+        try FileManager.default.createDirectory(at: realDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createSymbolicLink(at: linkDir, withDestinationURL: realDir)
+
+        let sourceURL = realDir.appendingPathComponent("Greendale-take.mp4")
+        let symlinkURL = linkDir.appendingPathComponent("Greendale-take.mp4")
+        let separateURL = realDir.appendingPathComponent("Greendale-take-720p.mp4")
+        try Data("video".utf8).write(to: sourceURL)
+
+        XCTAssertTrue(PostRecordingLogic.isSameFile(sourceURL, symlinkURL))
+        XCTAssertFalse(PostRecordingLogic.isSameFile(sourceURL, separateURL))
+
+        let delegate = ExportSavePanelDelegate(sourceURL: sourceURL)
+        let panel = NSSavePanel()
+        XCTAssertThrowsError(try delegate.panel(panel, validate: sourceURL)) { error in
+            XCTAssertEqual(error as? PostRecordingExportError, .cannotOverwriteSource)
+        }
+        XCTAssertThrowsError(try delegate.panel(panel, validate: symlinkURL)) { error in
+            XCTAssertEqual(error as? PostRecordingExportError, .cannotOverwriteSource)
+        }
+        XCTAssertNoThrow(try delegate.panel(panel, validate: separateURL))
+    }
+
     private static func writeVFRVideoWithLongerAudio(
         to outputURL: URL,
         width: Int,
@@ -388,7 +458,9 @@ final class PostRecordingEditorTests: XCTestCase {
         )
         XCTAssertEqual(blockStatus, kCMBlockBufferNoErr)
         let block = try XCTUnwrap(blockBuffer)
-        XCTAssertEqual(CMBlockBufferFillDataBytes(with: 0, blockBuffer: block, offsetIntoDestination: 0, dataLength: byteCount), kCMBlockBufferNoErr)
+        XCTAssertEqual(
+            CMBlockBufferFillDataBytes(with: 0, blockBuffer: block, offsetIntoDestination: 0, dataLength: byteCount),
+            kCMBlockBufferNoErr)
 
         var sampleBuffer: CMSampleBuffer?
         let sampleStatus = CMAudioSampleBufferCreateReadyWithPacketDescriptions(

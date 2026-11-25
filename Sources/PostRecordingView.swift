@@ -198,6 +198,46 @@ enum PostRecordingLogic {
             && previous.zoomScenes.map(\.id) == current.zoomScenes.map(\.id)
             && previous.zoomScenes.map(\.span) == current.zoomScenes.map(\.span)
     }
+
+    static func shouldSyncTimeObserver(
+        isCleanedUp: Bool,
+        isScrubbing: Bool,
+        playbackIntent: PlaybackIntent,
+        isEditingZoomFocus: Bool
+    ) -> Bool {
+        !isCleanedUp && !isScrubbing && !(playbackIntent == .paused && isEditingZoomFocus)
+    }
+
+    static func isSameFile(_ lhs: URL, _ rhs: URL) -> Bool {
+        lhs.resolvingSymlinksInPath().standardizedFileURL
+            == rhs.resolvingSymlinksInPath().standardizedFileURL
+    }
+}
+
+enum PostRecordingExportError: LocalizedError, Equatable {
+    case cannotOverwriteSource
+
+    var errorDescription: String? {
+        switch self {
+        case .cannotOverwriteSource:
+            return "Choose a different file name. Exporting cannot overwrite the open recording."
+        }
+    }
+}
+
+@MainActor
+final class ExportSavePanelDelegate: NSObject, NSOpenSavePanelDelegate {
+    let sourceURL: URL
+
+    init(sourceURL: URL) {
+        self.sourceURL = sourceURL
+    }
+
+    func panel(_ sender: Any, validate url: URL) throws {
+        if PostRecordingLogic.isSameFile(url, sourceURL) {
+            throw PostRecordingExportError.cannotOverwriteSource
+        }
+    }
 }
 
 enum ShareTempStorage {
@@ -704,11 +744,11 @@ struct PostRecordingView: View {
         }
         guard !isExporting else { throw CancellationError() }
 
+        isExporting = true
+        exportError = nil
+        exportProgress = 0
         let fileName = shareFileName
         let task = Task { @MainActor () throws -> URL in
-            isExporting = true
-            exportError = nil
-            exportProgress = 0
             defer {
                 isExporting = false
                 exportProgress = nil
@@ -846,7 +886,15 @@ struct PostRecordingView: View {
         let interval = CMTime(seconds: 0.1, preferredTimescale: 600)
         timeObserver = newPlayer.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak newPlayer] time in
             MainActor.assumeIsolated {
-                guard !isCleanedUp, !isScrubbing, let newPlayer else { return }
+                guard
+                    PostRecordingLogic.shouldSyncTimeObserver(
+                        isCleanedUp: isCleanedUp,
+                        isScrubbing: isScrubbing,
+                        playbackIntent: playbackIntent,
+                        isEditingZoomFocus: isEditingZoomFocus
+                    ),
+                    let newPlayer
+                else { return }
                 let seconds = CMTimeGetSeconds(time)
                 guard seconds.isFinite, let edit else { return }
                 if newPlayer.rate < 0 {
@@ -1252,6 +1300,10 @@ struct PostRecordingView: View {
                 exportTask = nil
             }
             guard let outputURL = await selectExportURL(for: format) else { return }
+            guard !PostRecordingLogic.isSameFile(outputURL, videoURL) else {
+                exportError = PostRecordingExportError.cannotOverwriteSource.localizedDescription
+                return
+            }
             exportProgress = 0
 
             do {
@@ -1296,6 +1348,9 @@ struct PostRecordingView: View {
 
     private func selectExportURL(for format: ExportFormat) async -> URL? {
         let panel = NSSavePanel()
+        let delegate = ExportSavePanelDelegate(sourceURL: videoURL)
+        panel.delegate = delegate
+        defer { _ = delegate }
         panel.allowedContentTypes = [format.contentType]
         let originalName = videoURL.deletingPathExtension().lastPathComponent
         panel.nameFieldStringValue = "\(originalName)-\(format.suffix).\(format.fileExtension)"
