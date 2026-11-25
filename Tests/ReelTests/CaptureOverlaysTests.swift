@@ -308,4 +308,54 @@ final class CaptureOverlaysTests: XCTestCase {
             RecordingDialogLogic.visibleWindowSelection(selectedWindowID: nil, visibleWindowIDs: visibleIDs)
         )
     }
+
+    @MainActor
+    func testCameraOverlayCornerHandlesSitInsideVisibleClipShapeForAllShapes() {
+        for shape in AppSettings.CameraOverlayShape.allCases {
+            for side: CGFloat in [120, 200, 288, 360] {
+                let bounds = CGRect(x: 0, y: 0, width: side, height: side)
+                let clipPath = CameraOverlayClipShape(shape: shape).path(in: bounds)
+
+                for corner in CameraOverlayResizeLogic.Corner.allCases {
+                    let center = CameraOverlayResizeLogic.cornerHandleCenter(
+                        for: corner,
+                        in: bounds,
+                        shape: shape
+                    )
+                    XCTAssertTrue(
+                        clipPath.contains(center),
+                        "handle center \(center) must sit inside \(shape) clip shape of side \(side)"
+                    )
+                    XCTAssertEqual(
+                        CameraOverlayResizeLogic.corner(at: center, in: bounds, shape: shape),
+                        corner
+                    )
+                }
+
+                XCTAssertNil(
+                    CameraOverlayResizeLogic.corner(
+                        at: CGPoint(x: bounds.midX, y: bounds.midY),
+                        in: bounds,
+                        shape: shape
+                    )
+                )
+                XCTAssertNil(
+                    CameraOverlayResizeLogic.corner(
+                        at: CGPoint(x: bounds.midX, y: bounds.minY + 4),
+                        in: bounds,
+                        shape: shape
+                    )
+                )
+            }
+
+            let tinyBounds = CGRect(x: 0, y: 0, width: 32, height: 32)
+            XCTAssertNil(
+                CameraOverlayResizeLogic.corner(
+                    at: CGPoint(x: 8, y: 8),
+                    in: tinyBounds,
+                    shape: shape
+                )
+            )
+        }
+    }
 }

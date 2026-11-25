@@ -7,31 +7,69 @@ enum CameraOverlayResizeLogic {
     static let minFraction: CGFloat = 0.08
     static let maxFraction: CGFloat = 0.5
     /// Size of the square corner regions that start a resize instead of a move.
-    static let cornerHitSize: CGFloat = 18
+    static let cornerHitSize: CGFloat = 22
+    /// Pulls corner handles inward from the shape's diagonal perimeter so they
+    /// sit over opaque pixels instead of transparent window corners.
+    static let handleInsetFromPerimeter: CGFloat = 6
 
-    enum Corner {
+    enum Corner: CaseIterable, Hashable {
         case bottomLeft
         case bottomRight
         case topLeft
         case topRight
     }
 
+    static func cornerHandleCenter(
+        for corner: Corner,
+        in bounds: CGRect,
+        shape: AppSettings.CameraOverlayShape
+    ) -> CGPoint {
+        let side = min(bounds.width, bounds.height)
+        let radius = CameraOverlayLayout.cornerRadius(side: side, shape: shape)
+        let inset = radius * (1 - 1 / CGFloat(2).squareRoot()) + handleInsetFromPerimeter
+
+        switch corner {
+        case .bottomLeft:
+            return CGPoint(x: bounds.minX + inset, y: bounds.minY + inset)
+        case .bottomRight:
+            return CGPoint(x: bounds.maxX - inset, y: bounds.minY + inset)
+        case .topLeft:
+            return CGPoint(x: bounds.minX + inset, y: bounds.maxY - inset)
+        case .topRight:
+            return CGPoint(x: bounds.maxX - inset, y: bounds.maxY - inset)
+        }
+    }
+
     /// Which resize corner (if any) a point in view coordinates (origin
     /// bottom-left) falls in. Returns nil in the middle and along edges, and
     /// when the bounds are so small the corner regions would overlap.
-    static func corner(at point: CGPoint, in bounds: CGRect, hitSize: CGFloat = cornerHitSize) -> Corner? {
-        let nearLeft = point.x <= bounds.minX + hitSize
-        let nearRight = point.x >= bounds.maxX - hitSize
-        let nearBottom = point.y <= bounds.minY + hitSize
-        let nearTop = point.y >= bounds.maxY - hitSize
-
-        switch (nearLeft, nearRight, nearBottom, nearTop) {
-        case (true, false, true, false): return .bottomLeft
-        case (false, true, true, false): return .bottomRight
-        case (true, false, false, true): return .topLeft
-        case (false, true, false, true): return .topRight
-        default: return nil
+    static func corner(
+        at point: CGPoint,
+        in bounds: CGRect,
+        shape: AppSettings.CameraOverlayShape = .roundedSquare,
+        hitSize: CGFloat = cornerHitSize
+    ) -> Corner? {
+        guard hitSize > 0 else { return nil }
+        let sampleCenter = cornerHandleCenter(for: .bottomLeft, in: bounds, shape: shape)
+        let centerInset = sampleCenter.x - bounds.minX
+        guard centerInset + hitSize / 2 < min(bounds.width, bounds.height) / 2 else {
+            return nil
         }
+
+        let halfHit = hitSize / 2
+        for candidate in Corner.allCases {
+            let center = cornerHandleCenter(for: candidate, in: bounds, shape: shape)
+            let hitRect = CGRect(
+                x: center.x - halfHit,
+                y: center.y - halfHit,
+                width: hitSize,
+                height: hitSize
+            )
+            if hitRect.contains(point) {
+                return candidate
+            }
+        }
+        return nil
     }
 
     /// Effective min/max overlay side lengths for a given drag area. Clamping
@@ -155,14 +193,21 @@ final class CameraOverlayWindow: NSWindow {
     private var didResizeDrag = false
     var dragBounds: CGRect = .zero
     var overlaySize: CGFloat = 0
+    let shape: AppSettings.CameraOverlayShape
     var onPositionChanged: ((CGFloat, CGFloat) -> Void)?
     var onSizeChanged: ((CGFloat) -> Void)?
     /// Fired once when a corner-drag resize ends, for persisting the size.
     var onSizeChangeEnded: ((CGFloat) -> Void)?
 
-    init(contentRect: NSRect, dragBounds: CGRect, overlaySize: CGFloat) {
+    init(
+        contentRect: NSRect,
+        dragBounds: CGRect,
+        overlaySize: CGFloat,
+        shape: AppSettings.CameraOverlayShape = .roundedSquare
+    ) {
         self.dragBounds = dragBounds
         self.overlaySize = overlaySize
+        self.shape = shape
 
         super.init(
             contentRect: contentRect,
@@ -196,7 +241,8 @@ final class CameraOverlayWindow: NSWindow {
         // A press near a corner starts a resize; anywhere else moves.
         resizingCorner = CameraOverlayResizeLogic.corner(
             at: event.locationInWindow,
-            in: CGRect(origin: .zero, size: frame.size)
+            in: CGRect(origin: .zero, size: frame.size),
+            shape: shape
         )
     }
 
@@ -370,7 +416,8 @@ struct CameraOverlayContent: View {
         let flippedPoint = CGPoint(x: point.x, y: size.height - point.y)
         let corner = CameraOverlayResizeLogic.corner(
             at: flippedPoint,
-            in: CGRect(origin: .zero, size: size)
+            in: CGRect(origin: .zero, size: size),
+            shape: shape
         )
 
         let position: NSCursor.FrameResizePosition?
@@ -392,12 +439,20 @@ private struct ResizeChrome: View {
     let shape: AppSettings.CameraOverlayShape
 
     var body: some View {
-        ZStack {
-            outline
-            cornerDot.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            cornerDot.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
-            cornerDot.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
-            cornerDot.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+        GeometryReader { geometry in
+            let bounds = CGRect(origin: .zero, size: geometry.size)
+            ZStack {
+                outline
+                ForEach(CameraOverlayResizeLogic.Corner.allCases, id: \.self) { corner in
+                    let center = CameraOverlayResizeLogic.cornerHandleCenter(
+                        for: corner,
+                        in: bounds,
+                        shape: shape
+                    )
+                    cornerDot
+                        .position(x: center.x, y: geometry.size.height - center.y)
+                }
+            }
         }
         .allowsHitTesting(false)
     }
@@ -412,7 +467,6 @@ private struct ResizeChrome: View {
             .fill(Color.white)
             .frame(width: 7, height: 7)
             .shadow(color: .black.opacity(0.4), radius: 1)
-            .padding(4)
     }
 }
 
@@ -453,7 +507,12 @@ final class CameraOverlayController {
         )
 
         let windowFrame = CGRect(origin: windowOrigin, size: CGSize(width: overlaySize, height: overlaySize))
-        let window = CameraOverlayWindow(contentRect: windowFrame, dragBounds: bounds, overlaySize: overlaySize)
+        let window = CameraOverlayWindow(
+            contentRect: windowFrame,
+            dragBounds: bounds,
+            overlaySize: overlaySize,
+            shape: shape
+        )
         window.onPositionChanged = onPositionChanged
         window.onSizeChanged = onSizeChanged
         window.onSizeChangeEnded = onSizeChangeEnded
