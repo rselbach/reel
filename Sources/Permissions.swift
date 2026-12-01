@@ -10,6 +10,7 @@ enum PermissionText {
     static let grant = "Grant..."
     static let granted = "Granted"
     static let relaunch = "Relaunch Reel"
+    static let relaunchToApply = "Relaunch Reel to Apply Screen Recording Permission"
     static let relaunchShort = "Relaunch"
     static let dragHint = "Drag the Reel icon above into the list in System Settings, or turn on Reel if it's listed."
     static let toggleHint = "Turn on Reel in the list in System Settings."
@@ -196,6 +197,9 @@ final class PermissionCenter: ObservableObject {
             beginGuide: { try await guide.begin($0, beside: $1) },
             endGuideHandler: { guide.end() }
         )
+        guide.onEnd = { [weak self] in
+            self?.guiding = nil
+        }
     }
 
     init(

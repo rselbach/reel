@@ -8,6 +8,10 @@ private let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "com.rsel
 
 enum AppMenuText {
     static let startRecording = "Start Recording..."
+    static let selectingRegion = "Selecting Area..."
+    static let startingRecording = "Starting Recording..."
+    static let cancelSelection = "Cancel Selection"
+    static let cancelCountdown = "Cancel Countdown"
     static let recordingInProgress = "● Recording..."
     static let finishingRecording = "Finishing Recording..."
     static let stopRecording = "Stop Recording"
@@ -15,8 +19,10 @@ enum AppMenuText {
     static let pauseRecording = "Pause Recording"
     static let resumeRecording = "Resume Recording"
     static let recordingPaused = "❚❚ Paused"
-    static let recordingToolTip = "Reel — click to stop recording"
-    static let pausedToolTip = "Reel — paused, click to stop recording"
+    static let recordingToolTip = "Reel — click to stop recording, right-click for pause & discard"
+    static let pausedToolTip = "Reel — paused, click for recording controls"
+    static let startingToolTip = "Reel — starting recording, click to cancel"
+    static let recordingDiscarded = "Recording discarded"
     static let discardConfirmationTitle = "Discard this recording?"
     static let discardConfirmationMessage = "The take will be moved to the Trash."
     static let discard = "Discard"
@@ -24,9 +30,19 @@ enum AppMenuText {
     static let aboutReel = "About Reel"
     static let checkForUpdates = "Check for Updates..."
     static let settings = "Settings..."
+    static let openShortcutsSettings = "Open Shortcuts Settings..."
+    static let openSystemSettings = "Open System Settings..."
+    static let chooseOutputFolder = "Choose Output Folder..."
+    static let dismissError = "Dismiss Error"
     static let quitReel = "Quit Reel"
     static let openRecordingsFolder = "Open Recordings Folder"
     static let recentRecordings = "Recent Recordings"
+    static let clearRecent = "Clear Recent"
+    static let revealInFinder = "Reveal in Finder"
+    static let cancelExportTitle = "Cancel in-progress export?"
+    static let cancelExportMessage = "Closing this window will cancel the active export."
+    static let keepExporting = "Keep Exporting"
+    static let closeAndCancelExport = "Close & Cancel"
     static let couldNotOpenRecording = "Could not open recording"
     static let couldNotOpenRecordingsFolder = "Could not open recordings folder"
     static let hotkeyError = "Hotkey Error"
@@ -43,6 +59,9 @@ enum MainMenuText {
     static let hideReel = "Hide Reel"
     static let hideOthers = "Hide Others"
     static let showAll = "Show All"
+    static let file = "File"
+    static let newRecording = "New Recording"
+    static let closeWindow = "Close Window"
     static let edit = "Edit"
     static let undo = "Undo"
     static let redo = "Redo"
@@ -78,14 +97,25 @@ enum PreviewPlacement {
 /// chain to the window, which answers them from the preview's own history
 /// instead of from its empty undo manager.
 final class PreviewWindow: NSWindow {
+    static let previewCopyRequestedNotification = Notification.Name("reelPreviewCopyRequested")
+
     var undoCommands = PreviewUndoCommands()
     var shareSource = PreviewShareSource()
+    /// Set to true while PostRecordingView has an export in flight so
+    /// windowShouldClose can confirm before aborting it.
+    var isPreviewExporting = false
+    /// Optional dynamic export-state hook for callers that prefer a closure.
+    var isExportingProvider: (() -> Bool)?
     /// Kept while drags are in flight; each file promise holds its delegate
     /// weakly.
     private var promisedRecordings: [UUID: PromisedRecording] = [:]
     private var draggingSessionPromises: [ObjectIdentifier: UUID] = [:]
 
     var activePromisedRecordingCount: Int { promisedRecordings.count }
+
+    var hasInFlightExport: Bool {
+        isPreviewExporting || (isExportingProvider?() ?? false) || activePromisedRecordingCount > 0
+    }
 
     func registerPromisedRecording(
         copyFile: @escaping PromisedRecording.FileCopier = PromisedRecording.replaceAndCopyItem
@@ -122,12 +152,22 @@ final class PreviewWindow: NSWindow {
         undoCommands.redo()
     }
 
+    @objc func copy(_ sender: Any?) {
+        if let text = firstResponder as? NSText {
+            text.copy(sender)
+            return
+        }
+        NotificationCenter.default.post(name: Self.previewCopyRequestedNotification, object: self)
+    }
+
     override func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         switch menuItem.action {
         case #selector(undo(_:)):
             return undoCommands.canUndo()
         case #selector(redo(_:)):
             return undoCommands.canRedo()
+        case #selector(copy(_:)):
+            return true
         default:
             return super.validateMenuItem(menuItem)
         }
@@ -220,15 +260,19 @@ final class PromisedRecording: NSObject, NSFilePromiseProviderDelegate {
 }
 
 enum StatusItemClickLogic {
-    /// Left-click stops an active recording immediately (stop latency matters
-    /// at the end of a take); right-click, any click while idle, or a click
-    /// while finalization is in flight opens the menu.
+    /// Left-click stops an active, unpaused recording immediately (stop
+    /// latency matters at the end of a take). When paused, left-click opens
+    /// the recording menu instead of terminating the take. Right-click,
+    /// non-mouse activation (keyboard/VoiceOver), idle, or stopping states
+    /// always open the menu.
     static func shouldStopRecording(
         isRecording: Bool,
+        isPaused: Bool = false,
         isRightClick: Bool,
+        isMouseClick: Bool = true,
         isStopping: Bool = false
     ) -> Bool {
-        isRecording && !isStopping && !isRightClick
+        isRecording && !isPaused && !isStopping && isMouseClick && !isRightClick
     }
 }
 
@@ -255,16 +299,30 @@ enum RecordingToggleLogic {
     }
 }
 
+enum PendingStartKind: Equatable {
+    case selectingRegion
+    case countdown
+}
+
 enum RecordingMenuState: Equatable {
     case idle
+    case pending(PendingStartKind)
     case recording(isPaused: Bool)
     case stopping
 
-    init(isRecording: Bool, isPaused: Bool, isStopping: Bool) {
+    init(
+        isRecording: Bool,
+        isPaused: Bool,
+        isStopping: Bool,
+        hasPendingStart: Bool = false,
+        isSelectingRegion: Bool = false
+    ) {
         if isStopping {
             self = .stopping
         } else if isRecording {
             self = .recording(isPaused: isPaused)
+        } else if hasPendingStart {
+            self = .pending(isSelectingRegion ? .selectingRegion : .countdown)
         } else {
             self = .idle
         }
@@ -326,8 +384,25 @@ struct MenuShortcut: Equatable {
     }
 }
 
+enum MenuTextFormat {
+    /// Collapses newlines and excess whitespace, then truncates with an
+    /// ellipsis so long error messages or window titles never stretch a menu.
+    static func truncated(_ text: String, maxLength: Int = 60) -> String {
+        let collapsed =
+            text
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        guard maxLength > 1, collapsed.count > maxLength else {
+            return collapsed
+        }
+        return String(collapsed.prefix(maxLength - 1)) + "…"
+    }
+}
+
 enum QuickRecordTitle {
     static let prefix = "Record "
+    static let maxLabelLength = 48
 
     /// The menu item that records what the toggle shortcut is pointed at,
     /// without the picker. Returns nil when nothing is selected yet, in which
@@ -340,9 +415,9 @@ enum QuickRecordTitle {
     ) -> String? {
         switch mode {
         case .display:
-            return displayLabel.map { prefix + $0 }
+            return displayLabel.map { prefix + MenuTextFormat.truncated($0, maxLength: maxLabelLength) }
         case .window:
-            return windowLabel.map { prefix + $0 }
+            return windowLabel.map { prefix + MenuTextFormat.truncated($0, maxLength: maxLabelLength) }
         case .region:
             guard let regionOutputSize else { return nil }
             let width = Int(regionOutputSize.width.rounded())
@@ -356,20 +431,22 @@ enum QuickRecordTitle {
 /// so a forgotten pause does not pass for a live recording.
 enum StatusItemState: Equatable {
     case idle
+    case starting
     case recording
     case paused
 
-    init(isRecording: Bool, isPaused: Bool) {
-        switch (isRecording, isPaused) {
-        case (false, _): self = .idle
-        case (true, false): self = .recording
-        case (true, true): self = .paused
+    init(isRecording: Bool, isPaused: Bool, isStarting: Bool = false) {
+        switch (isRecording, isPaused, isStarting) {
+        case (true, true, _): self = .paused
+        case (true, false, _): self = .recording
+        case (false, _, true): self = .starting
+        case (false, _, false): self = .idle
         }
     }
 
     var symbolName: String {
         switch self {
-        case .idle: return "record.circle"
+        case .idle, .starting: return "record.circle"
         case .recording: return "record.circle.fill"
         case .paused: return "pause.circle.fill"
         }
@@ -378,22 +455,38 @@ enum StatusItemState: Equatable {
     var tint: NSColor? {
         switch self {
         case .idle: return nil
+        case .starting: return .systemOrange
         case .recording: return .red
         case .paused: return .systemOrange
         }
     }
+
+    var accessibilityDescription: String {
+        switch self {
+        case .idle: return "Reel"
+        case .starting: return "Reel — Starting"
+        case .recording: return "Reel — Recording"
+        case .paused: return "Reel — Paused"
+        }
+    }
 }
 
-/// Short system sounds confirming a take started or ended, for when the menu
-/// bar is not being watched.
-enum RecordingCue {
+/// Short system sounds confirming take transitions, for when the menu bar is
+/// not being watched.
+enum RecordingCue: Equatable {
     case start
     case stop
+    case discard
+    case pause
+    case resume
 
     var soundName: String {
         switch self {
         case .start: return "Tink"
         case .stop: return "Bottle"
+        case .discard: return "Funk"
+        case .pause: return "Pop"
+        case .resume: return "Purr"
         }
     }
 
@@ -405,6 +498,151 @@ enum RecordingCue {
             return
         }
         sound.play()
+    }
+}
+
+enum DiscardConfirmationLogic {
+    /// Takes longer than this many seconds require confirmation even when
+    /// triggered via the global discard shortcut, preventing accidental loss
+    /// of longer recordings.
+    static let shortcutConfirmThreshold: TimeInterval = 10
+
+    static func requiresConfirmation(fromShortcut: Bool, elapsedSeconds: TimeInterval) -> Bool {
+        if !fromShortcut {
+            return true
+        }
+        return elapsedSeconds > shortcutConfirmThreshold
+    }
+}
+
+enum ErrorAlertAction: Equatable {
+    case openSystemSettings(PrivacyPermission)
+    case chooseOutputFolder
+    case openShortcutsSettings
+
+    var buttonTitle: String {
+        switch self {
+        case .openSystemSettings: return AppMenuText.openSystemSettings
+        case .chooseOutputFolder: return AppMenuText.chooseOutputFolder
+        case .openShortcutsSettings: return AppMenuText.openShortcutsSettings
+        }
+    }
+
+    static func inferred(from message: String) -> ErrorAlertAction? {
+        let lower = message.lowercased()
+        let isPermissionIssue =
+            lower.contains("permission") || lower.contains("access") || lower.contains("denied")
+            || lower.contains("system settings")
+        if isPermissionIssue {
+            if lower.contains("microphone") || lower.contains("audio input") {
+                return .openSystemSettings(.microphone)
+            }
+            if lower.contains("camera") {
+                return .openSystemSettings(.camera)
+            }
+            if lower.contains("screen recording") {
+                return .openSystemSettings(.screenRecording)
+            }
+        }
+        if lower.contains("free space") || lower.contains("disk") || lower.contains("not writable")
+            || lower.contains("output directory") || lower.contains("output folder")
+            || lower.contains("could not create")
+        {
+            return .chooseOutputFolder
+        }
+        return nil
+    }
+}
+
+/// Brief non-activating floating HUD for status feedback such as discarding a
+/// take via global shortcut.
+@MainActor
+final class StatusToastHUD {
+    private var panel: NSPanel?
+    private var dismissTask: Task<Void, Never>?
+
+    func show(message: String, duration: Duration = .milliseconds(1600)) {
+        dismissTask?.cancel()
+        panel?.orderOut(nil)
+
+        let label = NSTextField(labelWithString: message)
+        label.font = .systemFont(ofSize: 14, weight: .semibold)
+        label.textColor = .labelColor
+        label.alignment = .center
+        label.sizeToFit()
+
+        let paddingX: CGFloat = 20
+        let paddingY: CGFloat = 12
+        let size = NSSize(
+            width: max(180, label.frame.width + paddingX * 2),
+            height: label.frame.height + paddingY * 2
+        )
+
+        let screenFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+        let origin = NSPoint(
+            x: screenFrame.midX - size.width / 2,
+            y: screenFrame.minY + 80
+        )
+
+        let panel = NSPanel(
+            contentRect: NSRect(origin: origin, size: size),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.ignoresMouseEvents = true
+        panel.level = .statusBar
+        panel.collectionBehavior = [.canJoinAllSpaces, .transient, .ignoresCycle]
+
+        let visualEffect = NSVisualEffectView(frame: NSRect(origin: .zero, size: size))
+        visualEffect.material = .hudWindow
+        visualEffect.state = .active
+        visualEffect.wantsLayer = true
+        visualEffect.layer?.cornerRadius = 12
+        visualEffect.layer?.masksToBounds = true
+
+        label.frame = NSRect(
+            x: (size.width - label.frame.width) / 2,
+            y: (size.height - label.frame.height) / 2,
+            width: label.frame.width,
+            height: label.frame.height
+        )
+        visualEffect.addSubview(label)
+        panel.contentView = visualEffect
+
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        panel.alphaValue = reduceMotion ? 1 : 0
+        panel.orderFrontRegardless()
+        self.panel = panel
+
+        if !reduceMotion {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.15
+                panel.animator().alphaValue = 1
+            }
+        }
+
+        dismissTask = Task { @MainActor [weak self, weak panel] in
+            try? await Task.sleep(for: duration)
+            guard !Task.isCancelled, let panel else { return }
+            if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                panel.orderOut(nil)
+                if self?.panel === panel { self?.panel = nil }
+            } else {
+                NSAnimationContext.runAnimationGroup { context in
+                    context.duration = 0.25
+                    panel.animator().alphaValue = 0
+                } completionHandler: {
+                    Task { @MainActor in
+                        panel.orderOut(nil)
+                        if self?.panel === panel { self?.panel = nil }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -474,14 +712,17 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var welcomeWindow: NSWindow?
     private var permissionCenter: PermissionCenter!
     private var isCountdownActive = false
+    private var isSelectingRegion = false
     private var activeCountdown: CountdownOverlay?
     private var recordingStartTask: Task<Void, Never>?
+    private var lastRecordingOverrides: RecordingOverrides = .none
     private var isPresentingRecordingDialog = false
     private var activeStopCount = 0
     private var isStoppingRecording: Bool { activeStopCount > 0 }
     private var hotkeyObserver: NSObjectProtocol?
     private var cameraOverlayController: CameraOverlayController?
     private var captureBoundsIndicator: CaptureBoundsIndicator?
+    private var discardToastHUD: StatusToastHUD?
     private var recordingTimer: Timer?
     private var recordingStartedAt: Date?
     /// Time spent paused, excluded from the elapsed readout so it reflects
@@ -494,6 +735,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     // Info.plist and starting the updater misbehaves, so it stays nil in
     // unbundled dev builds.
     private var updaterController: SPUStandardUpdaterController?
+    /// Hook for unit tests to simulate user confirmation when closing a
+    /// PreviewWindow during an in-flight export.
+    var confirmCancelExportHandler: (() -> Bool)?
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         let reply = AppTerminationLogic.reply(
@@ -624,9 +868,23 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         appMenu.addItem(
             withTitle: AppMenuText.quitReel, action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
 
+        let fileMenu = NSMenu(title: MainMenuText.file)
+        fileMenu.addItem(
+            withTitle: MainMenuText.newRecording,
+            action: #selector(showRecordingDialog),
+            keyEquivalent: "n"
+        )
+        fileMenu.addItem(.separator())
+        fileMenu.addItem(
+            withTitle: MainMenuText.closeWindow,
+            action: #selector(NSWindow.performClose(_:)),
+            keyEquivalent: "w"
+        )
+
         let editMenu = NSMenu(title: MainMenuText.edit)
-        editMenu.addItem(withTitle: MainMenuText.undo, action: Selector(("undo:")), keyEquivalent: "z")
-        let redo = editMenu.addItem(withTitle: MainMenuText.redo, action: Selector(("redo:")), keyEquivalent: "z")
+        editMenu.addItem(withTitle: MainMenuText.undo, action: #selector(PreviewWindow.undo(_:)), keyEquivalent: "z")
+        let redo = editMenu.addItem(
+            withTitle: MainMenuText.redo, action: #selector(PreviewWindow.redo(_:)), keyEquivalent: "z")
         redo.keyEquivalentModifierMask = [.command, .shift]
         editMenu.addItem(.separator())
         editMenu.addItem(withTitle: MainMenuText.cut, action: #selector(NSText.cut(_:)), keyEquivalent: "x")
@@ -639,8 +897,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         windowMenu.addItem(
             withTitle: MainMenuText.minimize, action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
         windowMenu.addItem(withTitle: MainMenuText.zoom, action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
-        windowMenu.addItem(
-            withTitle: MainMenuText.close, action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         windowMenu.addItem(.separator())
         windowMenu.addItem(
             withTitle: MainMenuText.bringAllToFront,
@@ -649,7 +905,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         )
 
         let mainMenu = NSMenu()
-        for submenu in [appMenu, editMenu, windowMenu] {
+        for submenu in [appMenu, fileMenu, editMenu, windowMenu] {
             let item = NSMenuItem()
             item.submenu = submenu
             mainMenu.addItem(item)
@@ -667,7 +923,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     self?.grant(permission)
                 },
                 onDismiss: { [weak self] in
-                    self?.welcomeWindow?.close()
+                    guard let self else { return }
+                    let readyToRecord = self.permissionCenter.state(of: .screenRecording) == .granted
+                    self.welcomeWindow?.close()
+                    if readyToRecord {
+                        self.showRecordingDialog()
+                    }
+                },
+                onOpenShortcutsSettings: { [weak self] in
+                    self?.showPreferences(pane: .shortcuts)
                 }
             )
             welcomeWindow = makeWindow(
@@ -720,11 +984,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             case .pauseRecording:
                 self?.screenRecorder.togglePause()
             case .discardRecording:
-                // No confirmation on the shortcut: it is a deliberate chord,
-                // and a modal here would land in the middle of a demo. The
-                // menu item, which sits next to Stop Recording and is easy to
-                // mis-click, does confirm.
-                self?.discardRecording(confirmed: true)
+                self?.discardRecording(fromShortcut: true)
             }
         }
 
@@ -732,10 +992,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self?.showHotkeyDisabledAlert(message: message)
         }
 
+        HotkeyManager.shared.onRegistrationStateChanged = { [weak self] in
+            self?.rebuildMenu()
+            self?.applyStatusItemAppearance()
+        }
+
         HotkeyManager.shared.start()
     }
 
-    private func handleToggleRecording() {
+    private func handleToggleRecording(overrides: RecordingOverrides = .none) {
         switch RecordingToggleLogic.action(
             isRecording: screenRecorder.isRecording,
             hasPendingStart: recordingStartTask != nil,
@@ -759,9 +1024,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     isStopping: isStoppingRecording
                 )
             else { return }
+            lastRecordingOverrides = overrides
             recordingStartTask = Task { @MainActor [weak self] in
                 guard let self else { return }
-                defer { self.recordingStartTask = nil }
+                defer {
+                    self.recordingStartTask = nil
+                    self.rebuildMenu()
+                    self.applyStatusItemAppearance()
+                }
 
                 // Check permission and available displays before starting.
                 guard self.screenRecorder.hasPermission,
@@ -782,8 +1052,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 }
 
                 self.dismissRecordingDialog()
-                await self.startCurrentTarget(overrides: .none)
+                await self.startCurrentTarget(overrides: overrides)
             }
+            rebuildMenu()
+            applyStatusItemAppearance()
         }
     }
 
@@ -793,7 +1065,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         activeCountdown?.cancel()
         recordingStartTask?.cancel()
         hideCameraOverlay()
+        hideCaptureBounds()
         screenRecorder.discardCameraPreview()
+        rebuildMenu()
+        applyStatusItemAppearance()
     }
 
     /// Surfaces start failures (and degraded starts, e.g. mic didn't come up)
@@ -827,8 +1102,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             alert.messageText = AppMenuText.hotkeyError
             alert.informativeText = message
             alert.alertStyle = .warning
+            alert.addButton(withTitle: AppMenuText.openShortcutsSettings)
             alert.addButton(withTitle: "OK")
-            alert.runModal()
+            if alert.runModal() == .alertFirstButtonReturn {
+                showPreferences(pane: .shortcuts)
+            }
         }
     }
 
@@ -845,16 +1123,21 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     /// The status item has no permanent menu so left-clicks can act directly
-    /// (stop an active recording); the menu is attached only while shown.
+    /// (stop an active, unpaused recording); the menu is attached only while
+    /// shown. Paused clicks, right-clicks, and keyboard/VoiceOver activations
+    /// always open the menu so Pause/Resume/Discard are always reachable.
     @objc private func statusItemClicked() {
         let event = NSApp.currentEvent
         let isRightClick =
             event?.type == .rightMouseUp
             || (event?.modifierFlags.contains(.control) ?? false)
+        let isMouseClick = event?.type == .leftMouseUp || event?.type == .rightMouseUp
 
         if StatusItemClickLogic.shouldStopRecording(
             isRecording: screenRecorder.isRecording,
+            isPaused: screenRecorder.isPaused,
             isRightClick: isRightClick,
+            isMouseClick: isMouseClick,
             isStopping: isStoppingRecording
         ) {
             stopRecording()
@@ -876,6 +1159,23 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func addPermissionItems(to menu: NSMenu) {
+        if permissionCenter.state(of: .screenRecording) == .needsRelaunch {
+            let header = NSMenuItem(title: PermissionText.relaunchHint, action: nil, keyEquivalent: "")
+            header.isEnabled = false
+            menu.addItem(header)
+
+            if AppRelauncher.isAvailable {
+                menu.addItem(
+                    NSMenuItem(
+                        title: PermissionText.relaunchToApply,
+                        action: #selector(relaunchFromMenu),
+                        keyEquivalent: ""
+                    )
+                )
+            }
+            return
+        }
+
         let header = NSMenuItem(title: PermissionText.required, action: nil, keyEquivalent: "")
         header.isEnabled = false
         menu.addItem(header)
@@ -896,7 +1196,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         switch RecordingMenuState(
             isRecording: screenRecorder.isRecording,
             isPaused: screenRecorder.isPaused,
-            isStopping: isStoppingRecording
+            isStopping: isStoppingRecording,
+            hasPendingStart: recordingStartTask != nil || screenRecorder.isStarting,
+            isSelectingRegion: isSelectingRegion
         ) {
         case .idle:
             let startItem = NSMenuItem(
@@ -912,6 +1214,20 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let quickItem = NSMenuItem(title: quickTitle, action: #selector(recordRememberedTarget), keyEquivalent: "")
             showShortcut(of: .toggleRecording, on: quickItem)
             menu.addItem(quickItem)
+        case .pending(let kind):
+            let statusTitle = kind == .selectingRegion ? AppMenuText.selectingRegion : AppMenuText.startingRecording
+            let statusHeader = NSMenuItem(title: statusTitle, action: nil, keyEquivalent: "")
+            statusHeader.isEnabled = false
+            menu.addItem(statusHeader)
+
+            let cancelTitle = kind == .selectingRegion ? AppMenuText.cancelSelection : AppMenuText.cancelCountdown
+            let cancelItem = NSMenuItem(
+                title: cancelTitle,
+                action: #selector(cancelPendingStartFromMenu),
+                keyEquivalent: ""
+            )
+            showShortcut(of: .toggleRecording, on: cancelItem)
+            menu.addItem(cancelItem)
         case .stopping:
             let stoppingItem = NSMenuItem(title: AppMenuText.finishingRecording, action: nil, keyEquivalent: "")
             stoppingItem.isEnabled = false
@@ -943,9 +1259,16 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func showShortcut(of action: HotkeyAction, on item: NSMenuItem) {
-        guard let combo = AppSettings.shared.hotkey(for: action), let shortcut = MenuShortcut(combo) else { return }
+        guard !HotkeyManager.shared.failedActions.contains(action),
+            let combo = AppSettings.shared.hotkey(for: action),
+            let shortcut = MenuShortcut(combo)
+        else { return }
         item.keyEquivalent = shortcut.key
         item.keyEquivalentModifierMask = shortcut.modifiers
+    }
+
+    @objc private func cancelPendingStartFromMenu() {
+        cancelPendingRecordingStart()
     }
 
     @objc private func recordRememberedTarget() {
@@ -958,20 +1281,74 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             NSMenuItem(
                 title: AppMenuText.openRecordingsFolder, action: #selector(openRecordingsFolder), keyEquivalent: ""))
 
-        let recents = AppSettings.shared.existingRecentRecordings
+        let fileManager = FileManager.default
+        let storedPaths = AppSettings.shared.recentRecordingPaths
+        let existingPaths = storedPaths.filter { fileManager.fileExists(atPath: $0) }
+        if existingPaths.count != storedPaths.count {
+            AppSettings.shared.recentRecordingPaths = existingPaths
+        }
+        let recents = existingPaths.map { URL(fileURLWithPath: $0) }
         guard !recents.isEmpty else { return }
 
         let submenu = NSMenu()
         for url in recents {
+            let fullPath = url.path(percentEncoded: false)
             let item = NSMenuItem(
                 title: url.lastPathComponent, action: #selector(openRecentRecording(_:)), keyEquivalent: "")
             item.representedObject = url
             item.target = self
+            item.toolTip = fullPath
             submenu.addItem(item)
+
+            let revealItem = NSMenuItem(
+                title: "\(AppMenuText.revealInFinder): \(url.lastPathComponent)",
+                action: #selector(revealRecentRecording(_:)),
+                keyEquivalent: ""
+            )
+            revealItem.keyEquivalentModifierMask = [.option]
+            revealItem.isAlternate = true
+            revealItem.representedObject = url
+            revealItem.target = self
+            revealItem.toolTip = fullPath
+            submenu.addItem(revealItem)
         }
+        submenu.addItem(.separator())
+        let clearItem = NSMenuItem(
+            title: AppMenuText.clearRecent,
+            action: #selector(clearRecentRecordings),
+            keyEquivalent: ""
+        )
+        clearItem.target = self
+        submenu.addItem(clearItem)
+
         let parent = NSMenuItem(title: AppMenuText.recentRecordings, action: nil, keyEquivalent: "")
         menu.addItem(parent)
         menu.setSubmenu(submenu, for: parent)
+    }
+
+    @objc private func revealRecentRecording(_ sender: NSMenuItem) {
+        guard let url = sender.representedObject as? URL else { return }
+        let path = url.path(percentEncoded: false)
+        guard FileManager.default.fileExists(atPath: path) else {
+            AppSettings.shared.forgetRecentRecording(url)
+            rebuildMenu()
+            showErrorAlert(
+                title: AppMenuText.couldNotRevealRecording,
+                message: "Could not reveal \(path). The file may have been moved or deleted."
+            )
+            return
+        }
+        if !NSWorkspace.shared.selectFile(path, inFileViewerRootedAtPath: "") {
+            showErrorAlert(
+                title: AppMenuText.couldNotRevealRecording,
+                message: "Finder could not reveal the recording at \(path)."
+            )
+        }
+    }
+
+    @objc private func clearRecentRecordings() {
+        AppSettings.shared.recentRecordingPaths = []
+        rebuildMenu()
     }
 
     @objc private func openRecordingsFolder() {
@@ -1013,20 +1390,71 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func addErrorItems(to menu: NSMenu) {
+        let failedHotkeys = HotkeyAction.allCases.filter { HotkeyManager.shared.failedActions.contains($0) }
+        if !failedHotkeys.isEmpty {
+            menu.addItem(NSMenuItem.separator())
+            let names = failedHotkeys.map(\.displayName).joined(separator: ", ")
+            let conflictItem = NSMenuItem(
+                title: MenuTextFormat.truncated("Shortcut conflict: \(names) — Fix in Settings...", maxLength: 64),
+                action: #selector(openShortcutsSettings),
+                keyEquivalent: ""
+            )
+            conflictItem.toolTip = "Global shortcut conflict for \(names). Click to open Shortcuts Settings."
+            conflictItem.image = NSImage(
+                systemSymbolName: "exclamationmark.triangle.fill",
+                accessibilityDescription: "Shortcut conflict"
+            )
+            menu.addItem(conflictItem)
+        }
+
         // Without permission the header already says what is wrong; the raw
         // ScreenCaptureKit error beneath it would add nothing.
         if screenRecorder.hasPermission, let error = screenRecorder.errorMessage {
             menu.addItem(NSMenuItem.separator())
-            let errorItem = NSMenuItem(title: error, action: nil, keyEquivalent: "")
+            let errorItem = NSMenuItem(
+                title: MenuTextFormat.truncated(error, maxLength: 64),
+                action: nil,
+                keyEquivalent: ""
+            )
+            errorItem.toolTip = error
             errorItem.isEnabled = false
             menu.addItem(errorItem)
+            menu.addItem(
+                NSMenuItem(
+                    title: AppMenuText.dismissError,
+                    action: #selector(dismissRecorderError),
+                    keyEquivalent: ""
+                )
+            )
         }
         if let launchError = AppSettings.shared.launchAtLoginError {
             menu.addItem(NSMenuItem.separator())
-            let launchErrorItem = NSMenuItem(title: launchError, action: nil, keyEquivalent: "")
+            let launchErrorItem = NSMenuItem(
+                title: MenuTextFormat.truncated(launchError, maxLength: 64),
+                action: nil,
+                keyEquivalent: ""
+            )
+            launchErrorItem.toolTip = launchError
             launchErrorItem.isEnabled = false
             menu.addItem(launchErrorItem)
+            menu.addItem(
+                NSMenuItem(
+                    title: AppMenuText.dismissError,
+                    action: #selector(dismissLaunchAtLoginError),
+                    keyEquivalent: ""
+                )
+            )
         }
+    }
+
+    @objc private func dismissRecorderError() {
+        screenRecorder.errorMessage = nil
+        rebuildMenu()
+    }
+
+    @objc private func dismissLaunchAtLoginError() {
+        AppSettings.shared.launchAtLoginError = nil
+        rebuildMenu()
     }
 
     private func addStandardItems(to menu: NSMenu) {
@@ -1097,12 +1525,34 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return false
     }
 
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        guard let previewWindow = sender as? PreviewWindow,
+            previewWindow.hasInFlightExport
+        else {
+            return true
+        }
+        return confirmCancelExportHandler?() ?? confirmCancelInFlightExport()
+    }
+
+    private func confirmCancelInFlightExport() -> Bool {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = AppMenuText.cancelExportTitle
+        alert.informativeText = AppMenuText.cancelExportMessage
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: AppMenuText.keepExporting)
+        alert.addButton(withTitle: AppMenuText.closeAndCancelExport)
+        return alert.runModal() == .alertSecondButtonReturn
+    }
+
     func windowWillClose(_ notification: Notification) {
         guard let window = notification.object as? NSWindow else { return }
 
         if let previewWindow = window as? PreviewWindow {
             previewWindow.undoCommands.reset()
             previewWindow.shareSource.reset()
+            previewWindow.isPreviewExporting = false
+            previewWindow.isExportingProvider = nil
         }
 
         if window === settingsWindow {
@@ -1178,14 +1628,52 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    private func showErrorAlert(title: String, message: String) {
+    private func showErrorAlert(
+        title: String,
+        message: String,
+        action: ErrorAlertAction? = nil
+    ) {
+        let resolvedAction = action ?? ErrorAlertAction.inferred(from: message)
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.messageText = title
         alert.informativeText = message
         alert.alertStyle = .warning
-        alert.addButton(withTitle: "OK")
-        alert.runModal()
+        if let resolvedAction {
+            alert.addButton(withTitle: resolvedAction.buttonTitle)
+            alert.addButton(withTitle: "OK")
+            if alert.runModal() == .alertFirstButtonReturn {
+                performErrorAlertAction(resolvedAction)
+            }
+        } else {
+            alert.addButton(withTitle: "OK")
+            alert.runModal()
+        }
+    }
+
+    private func performErrorAlertAction(_ action: ErrorAlertAction) {
+        switch action {
+        case .openSystemSettings(let permission):
+            if let url = permission.settingsURL {
+                NSWorkspace.shared.open(url)
+            }
+        case .chooseOutputFolder:
+            chooseOutputFolderFromAlert()
+        case .openShortcutsSettings:
+            showPreferences(pane: .shortcuts)
+        }
+    }
+
+    private func chooseOutputFolderFromAlert() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.directoryURL = AppSettings.shared.outputDirectory
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        AppSettings.shared.outputDirectory = url
+        screenRecorder.errorMessage = nil
+        rebuildMenu()
     }
 
     @objc private func stopRecording() {
@@ -1203,9 +1691,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func updatePauseState(_ isPaused: Bool) {
         if isPaused {
             pausedAt = Date()
+            if screenRecorder.isRecording {
+                RecordingCue.pause.play()
+            }
         } else if let pausedAt {
             pausedTotal += Date().timeIntervalSince(pausedAt)
             self.pausedAt = nil
+            if screenRecorder.isRecording {
+                RecordingCue.resume.play()
+            }
         }
 
         applyStatusItemAppearance()
@@ -1214,14 +1708,19 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc private func discardRecordingFromMenu() {
-        discardRecording(confirmed: false)
+        discardRecording(fromShortcut: false)
     }
 
-    /// Ends the take and deletes it. Callers that already represent an
-    /// unambiguous request — the global shortcut — pass confirmed.
-    private func discardRecording(confirmed: Bool) {
+    /// Ends the take and deletes it. Menu discards and longer takes (>10s)
+    /// confirm before trashing; short takes discarded via shortcut skip the
+    /// modal and show a brief confirmation HUD.
+    private func discardRecording(fromShortcut: Bool) {
         guard screenRecorder.isRecording, !isStoppingRecording else { return }
-        guard confirmed || confirmDiscard() else { return }
+        let needsConfirmation = DiscardConfirmationLogic.requiresConfirmation(
+            fromShortcut: fromShortcut,
+            elapsedSeconds: currentRecordingElapsedSeconds()
+        )
+        guard !needsConfirmation || confirmDiscard() else { return }
 
         Task { @MainActor in
             guard !isStoppingRecording else { return }
@@ -1232,12 +1731,20 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 rebuildMenu()
             }
             hideCameraOverlay()
+            hideCaptureBounds()
             guard await screenRecorder.discardRecording() else { return }
-            RecordingCue.stop.play()
+            RecordingCue.discard.play()
+            showDiscardToast()
             if let message = screenRecorder.errorMessage {
                 showErrorAlert(title: AppMenuText.recordingWarning, message: message)
             }
         }
+    }
+
+    private func showDiscardToast() {
+        let hud = discardToastHUD ?? StatusToastHUD()
+        discardToastHUD = hud
+        hud.show(message: AppMenuText.recordingDiscarded)
     }
 
     private func confirmDiscard() -> Bool {
@@ -1303,6 +1810,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         weak var window: NSWindow?
         let undoCommands = PreviewUndoCommands()
         let shareSource = PreviewShareSource()
+        let takeOverrides = lastRecordingOverrides
         let previewView = PostRecordingView(
             videoURL: url,
             undoCommands: undoCommands,
@@ -1324,7 +1832,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             },
             onRecordAgain: { [weak self] in
                 self?.closePreview(window) {
-                    self?.handleToggleRecording()
+                    self?.handleToggleRecording(overrides: takeOverrides)
                 }
             },
             onChangeTarget: { [weak self] in
@@ -1403,6 +1911,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         Task { @MainActor [weak self] in
             guard let self else { return }
             defer { self.isPresentingRecordingDialog = false }
+            if !self.screenRecorder.isRecording {
+                self.screenRecorder.errorMessage = nil
+                self.rebuildMenu()
+            }
             await self.screenRecorder.refreshWindows()
             guard
                 RecordingStartGuard.canStart(
@@ -1456,15 +1968,17 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private var quickRecordTitle: String? {
-        QuickRecordTitle.text(
+        let validWindowLabel: String? = screenRecorder.selectedWindow.flatMap { window in
+            guard quartzWindowBounds(windowID: window.windowID) != nil else { return nil }
+            return RecordingDialogLogic.windowTitle(
+                appName: window.owningApplication?.applicationName,
+                windowTitle: window.title
+            )
+        }
+        return QuickRecordTitle.text(
             mode: screenRecorder.recordingMode,
             displayLabel: selectedDisplayLabel,
-            windowLabel: screenRecorder.selectedWindow.map { window in
-                RecordingDialogLogic.windowTitle(
-                    appName: window.owningApplication?.applicationName,
-                    windowTitle: window.title
-                )
-            },
+            windowLabel: validWindowLabel,
             regionOutputSize: screenRecorder.selectedRegionOutputSize
         )
     }
@@ -1508,9 +2022,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 isStopping: isStoppingRecording
             )
         else { return }
+        lastRecordingOverrides = overrides
         recordingStartTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            defer { self.recordingStartTask = nil }
+            defer {
+                self.isSelectingRegion = false
+                self.recordingStartTask = nil
+                self.rebuildMenu()
+                self.applyStatusItemAppearance()
+            }
             guard !self.screenRecorder.isRecording, !self.screenRecorder.isStarting, !self.isStoppingRecording else {
                 return
             }
@@ -1523,8 +2043,21 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 self.screenRecorder.selectedWindow = window
                 self.screenRecorder.recordingMode = .window
             case .region:
-                guard let region = await RegionSelector().select(),
-                    !Task.isCancelled,
+                self.isSelectingRegion = true
+                self.rebuildMenu()
+                self.applyStatusItemAppearance()
+                let region = await RegionSelector().select()
+                self.isSelectingRegion = false
+                guard let region else {
+                    if !Task.isCancelled {
+                        self.recordingStartTask = nil
+                        self.rebuildMenu()
+                        self.applyStatusItemAppearance()
+                        self.showRecordingDialog()
+                    }
+                    return
+                }
+                guard !Task.isCancelled,
                     !self.screenRecorder.isRecording,
                     !self.screenRecorder.isStarting,
                     !self.isStoppingRecording
@@ -1536,8 +2069,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 self.screenRecorder.recordingMode = .region
             }
 
+            self.rebuildMenu()
+            self.applyStatusItemAppearance()
             await self.startCurrentTarget(overrides: overrides)
         }
+        rebuildMenu()
+        applyStatusItemAppearance()
     }
 
     private func startCurrentTarget(overrides: RecordingOverrides) async {
@@ -1553,6 +2090,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         guard await screenRecorder.startRecording(overrides: overrides) else {
             hideCameraOverlay()
+            hideCaptureBounds()
             if !Task.isCancelled {
                 reportStartOutcome()
             }
@@ -1562,6 +2100,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         guard !Task.isCancelled else {
             hideCameraOverlay()
+            hideCaptureBounds()
             await screenRecorder.discardRecording()
             rebuildMenu()
             return
@@ -1581,11 +2120,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             isCountdownActive = false
         }
 
+        showCaptureBoundsForCountdownIfNeeded()
         if await screenRecorder.prepareCameraPreview(overrides: overrides) {
             showCameraOverlayForCountdown()
         }
         guard !Task.isCancelled else {
             hideCameraOverlay()
+            hideCaptureBounds()
             screenRecorder.discardCameraPreview()
             return false
         }
@@ -1599,6 +2140,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         guard shouldStart, !Task.isCancelled else {
             hideCameraOverlay()
+            hideCaptureBounds()
             screenRecorder.discardCameraPreview()
             return false
         }
@@ -1715,6 +2257,21 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    /// Shows the capture outline during countdown for window and region
+    /// recordings (including Last Area) so the user can see what will be
+    /// captured before the take begins.
+    private func showCaptureBoundsForCountdownIfNeeded() {
+        guard captureBoundsIndicator == nil,
+            screenRecorder.recordingMode != .display,
+            let frame = screenRecorder.countdownTargetFrame
+        else {
+            return
+        }
+
+        captureBoundsIndicator = CaptureBoundsIndicator()
+        captureBoundsIndicator?.show(globalQuartzFrame: frame)
+    }
+
     /// Outlines what is being captured so the user can see exactly what lands
     /// in the file. Full-display recordings are left alone: a border around
     /// the whole screen is noise rather than information.
@@ -1726,8 +2283,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return
         }
 
-        captureBoundsIndicator = CaptureBoundsIndicator()
-        captureBoundsIndicator?.show(globalQuartzFrame: frame)
+        if let existing = captureBoundsIndicator {
+            existing.update(globalQuartzFrame: frame)
+        } else {
+            captureBoundsIndicator = CaptureBoundsIndicator()
+            captureBoundsIndicator?.show(globalQuartzFrame: frame)
+        }
     }
 
     private func hideCaptureBounds() {
@@ -1736,12 +2297,26 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc private func openPreferences() {
+        showPreferences(pane: nil)
+    }
+
+    @objc private func openShortcutsSettings() {
+        showPreferences(pane: .shortcuts)
+    }
+
+    private func showPreferences(pane: SettingsPane?) {
         if settingsWindow == nil {
             settingsWindow = makeWindow(
                 title: AppMenuText.settingsWindowTitle,
                 styleMask: [.titled, .closable, .miniaturizable],
                 contentViewController: SettingsPane.makeTabViewController()
             )
+        }
+        if let pane,
+            let tabController = settingsWindow?.contentViewController as? NSTabViewController,
+            let index = SettingsPane.allCases.firstIndex(of: pane)
+        {
+            tabController.selectedTabViewItemIndex = index
         }
 
         presentWindow(settingsWindow)
@@ -1765,8 +2340,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func applyStatusItemAppearance() {
         guard let button = statusItem.button else { return }
-        let state = StatusItemState(isRecording: screenRecorder.isRecording, isPaused: screenRecorder.isPaused)
-        var image = NSImage(systemSymbolName: state.symbolName, accessibilityDescription: "Reel")
+        let state = StatusItemState(
+            isRecording: screenRecorder.isRecording,
+            isPaused: screenRecorder.isPaused,
+            isStarting: recordingStartTask != nil || screenRecorder.isStarting
+        )
+        var image = NSImage(
+            systemSymbolName: state.symbolName,
+            accessibilityDescription: state.accessibilityDescription
+        )
         // The menu bar draws template images in its own color and ignores
         // contentTintColor, so a colored state needs a non-template image.
         if let tint = state.tint, let colored = image?.withSymbolConfiguration(.init(paletteColors: [.white, tint])) {
@@ -1774,13 +2356,20 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             image = colored
         }
         button.image = image
+        button.setAccessibilityLabel(state.accessibilityDescription)
         switch state {
         case .idle:
+            let activeToggleShortcut =
+                HotkeyManager.shared.failedActions.contains(.toggleRecording)
+                ? nil
+                : AppSettings.shared.recordingHotkey
             button.toolTip =
                 quickRecordTitle.map { title in
-                    AppSettings.shared.recordingHotkey.map { "Reel — \(title) (\($0.displayString))" }
+                    activeToggleShortcut.map { "Reel — \(title) (\($0.displayString))" }
                         ?? "Reel — \(title)"
                 } ?? "Reel"
+        case .starting:
+            button.toolTip = AppMenuText.startingToolTip
         case .recording:
             button.toolTip = AppMenuText.recordingToolTip
         case .paused:
@@ -1816,10 +2405,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         statusItem.button?.title = ""
     }
 
-    private func updateElapsedTitle() {
-        guard let start = recordingStartedAt, let button = statusItem.button else { return }
+    private func currentRecordingElapsedSeconds() -> TimeInterval {
+        guard let start = recordingStartedAt else { return 0 }
         let pausedSoFar = pausedTotal + (pausedAt.map { Date().timeIntervalSince($0) } ?? 0)
-        let elapsed = Int(Date().timeIntervalSince(start) - pausedSoFar)
+        return max(0, Date().timeIntervalSince(start) - pausedSoFar)
+    }
+
+    private func updateElapsedTitle() {
+        guard recordingStartedAt != nil, let button = statusItem.button else { return }
+        let elapsed = Int(currentRecordingElapsedSeconds())
         button.attributedTitle = NSAttributedString(
             string: " " + RecordingElapsedFormat.string(seconds: elapsed),
             attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)]

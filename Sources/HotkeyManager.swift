@@ -1,5 +1,6 @@
 import AppKit
 import Carbon
+import Combine
 import os.log
 
 private let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "com.rselbach.reel", category: "HotkeyManager")
@@ -71,7 +72,7 @@ private let hotkeyEventHandler: EventHandlerUPP = { _, event, userData in
 /// unlike a CGEvent tap — needs no Accessibility permission and consumes the
 /// key combination system-wide by design.
 @MainActor
-class HotkeyManager {
+class HotkeyManager: ObservableObject {
     @MainActor
     struct RegistrationBackend {
         var installEventHandler: (HotkeyManager) -> (status: OSStatus, remove: (() -> Void)?)
@@ -117,6 +118,17 @@ class HotkeyManager {
     /// Fired once per press of a registered shortcut.
     var onTrigger: ((HotkeyAction) -> Void)?
     var onHotkeyDisabled: ((String) -> Void)?
+    /// Fired whenever per-action registration status changes so menus and UI
+    /// can reflect active vs. conflicted shortcuts.
+    var onRegistrationStateChanged: (() -> Void)?
+
+    /// Actions whose configured shortcut failed to register with Carbon.
+    @Published private(set) var failedActions: Set<HotkeyAction> = []
+
+    /// Whether `action` is currently registered with Carbon and active.
+    func isRegistered(_ action: HotkeyAction) -> Bool {
+        unregisterHandlers[action] != nil && !failedActions.contains(action)
+    }
 
     private let backend: RegistrationBackend
     private let workspaceNotificationCenter: NotificationCenter
@@ -147,15 +159,22 @@ class HotkeyManager {
 
     func start() {
         guard !isStarted else { return }
-        guard installEventHandlerIfNeeded() else { return }
+        for action in HotkeyAction.allCases {
+            combos[action] = comboProvider(action)
+        }
+        guard installEventHandlerIfNeeded() else {
+            let configured = Set(HotkeyAction.allCases.filter { combos[$0] != nil })
+            if failedActions != configured {
+                failedActions = configured
+                onRegistrationStateChanged?()
+            }
+            return
+        }
         isStarted = true
         installWorkspaceObserversIfNeeded()
 
-        for action in HotkeyAction.allCases {
-            combos[action] = comboProvider(action)
-            if suspensionCount == 0 {
-                _ = register(action)
-            }
+        for action in HotkeyAction.allCases where suspensionCount == 0 {
+            _ = register(action)
         }
     }
 
@@ -169,6 +188,10 @@ class HotkeyManager {
             self.removeEventHandler = nil
         }
         heldActions.removeAll()
+        if !failedActions.isEmpty {
+            failedActions.removeAll()
+            onRegistrationStateChanged?()
+        }
         isStarted = false
     }
 
@@ -189,7 +212,7 @@ class HotkeyManager {
         suspensionCount -= 1
         guard suspensionCount == 0, isStarted else { return }
         for action in HotkeyAction.allCases {
-            _ = register(action, notifyOnFailure: false)
+            _ = register(action, notifyOnFailure: true)
         }
     }
 
@@ -205,6 +228,7 @@ class HotkeyManager {
         guard let combo else {
             unregister(action)
             combos[action] = nil
+            setFailed(false, for: action)
             return true
         }
         guard combo.isUsableGlobalShortcut else { return false }
@@ -326,9 +350,13 @@ class HotkeyManager {
     }
 
     private func register(_ action: HotkeyAction, notifyOnFailure: Bool = true) -> Bool {
-        guard let combo = combos[action] else { return false }
+        guard let combo = combos[action] else {
+            setFailed(false, for: action)
+            return false
+        }
         guard combo.isUsableGlobalShortcut else {
             logger.warning("Refusing to register unusable global shortcut for \(action.rawValue)")
+            setFailed(true, for: action)
             return false
         }
 
@@ -337,9 +365,10 @@ class HotkeyManager {
 
         guard result.status == noErr, let unregister = result.unregister else {
             logger.error("RegisterEventHotKey failed for \(action.rawValue) (status: \(result.status))")
+            setFailed(true, for: action)
             if notifyOnFailure {
                 onHotkeyDisabled?(
-                    "Failed to register the global shortcut \(combo.displayString). It may already be in use by another app."
+                    "Failed to register the global shortcut \(combo.displayString) for \(action.displayName). It may already be in use by another app."
                 )
             }
             return false
@@ -347,7 +376,20 @@ class HotkeyManager {
 
         unregisterHandlers[action] = unregister
         heldActions.remove(action)
+        setFailed(false, for: action)
         return true
+    }
+
+    private func setFailed(_ failed: Bool, for action: HotkeyAction) {
+        let changed: Bool
+        if failed {
+            changed = failedActions.insert(action).inserted
+        } else {
+            changed = failedActions.remove(action) != nil
+        }
+        if changed {
+            onRegistrationStateChanged?()
+        }
     }
 
     private func unregister(_ action: HotkeyAction) {

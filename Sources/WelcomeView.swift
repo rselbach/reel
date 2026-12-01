@@ -5,9 +5,13 @@ enum WelcomeText {
     static let windowTitle = "Welcome to Reel"
     static let title = "Welcome to Reel"
     static let menuBarExplainer =
-        "Reel lives in your menu bar — look for the record icon near your clock. Click it to choose what to record; while recording, click it to stop."
+        "Reel lives in your menu bar — look for the record icon near your clock. Click it to choose what to record; while recording, click to stop or right-click to pause or discard."
     static let hotkeyPrefix = "Or toggle recording from anywhere with"
-    static let getStarted = "Get Started"
+    static let shortcutConflictSuffix = "conflicts with another app"
+    static let fixShortcut = "Fix in Settings..."
+    static let dragIconHint = "Drag icon into System Settings"
+    static let openRecordingPicker = "Open Recording Picker"
+    static let skipForNow = "Skip for Now"
 }
 
 /// The window shown on first launch and whenever screen recording is not in
@@ -17,15 +21,25 @@ enum WelcomeText {
 struct WelcomeView: View {
     @ObservedObject var permissions: PermissionCenter
     @ObservedObject var settings = AppSettings.shared
+    @ObservedObject var hotkeys = HotkeyManager.shared
     let onGrant: (PrivacyPermission) -> Void
     let onDismiss: () -> Void
+    var onOpenShortcutsSettings: (() -> Void)?
 
     var body: some View {
         VStack(spacing: 16) {
             // System Settings takes Reel into its screen recording list from
             // a drag of this icon.
-            DraggableAppIcon()
-                .frame(width: 96, height: 96)
+            VStack(spacing: 6) {
+                DraggableAppIcon()
+                    .frame(width: 96, height: 96)
+
+                if permissions.state(of: .screenRecording) == .missing {
+                    Text(WelcomeText.dragIconHint)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
 
             Text(WelcomeText.title)
                 .font(.title)
@@ -37,17 +51,33 @@ struct WelcomeView: View {
                 .fixedSize(horizontal: false, vertical: true)
 
             if let hotkey = settings.recordingHotkey {
-                HStack(spacing: 6) {
-                    Text(WelcomeText.hotkeyPrefix)
-                        .foregroundStyle(.secondary)
-                    Text(hotkey.displayString)
-                        .fontWeight(.semibold)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(
-                            RoundedRectangle(cornerRadius: 5)
-                                .fill(Color(nsColor: .controlBackgroundColor))
-                        )
+                if hotkeys.failedActions.contains(.toggleRecording) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                            .accessibilityHidden(true)
+                        Text("\(hotkey.displayString) \(WelcomeText.shortcutConflictSuffix)")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                        if let onOpenShortcutsSettings {
+                            Button(WelcomeText.fixShortcut, action: onOpenShortcutsSettings)
+                                .buttonStyle(.link)
+                                .font(.callout)
+                        }
+                    }
+                } else {
+                    HStack(spacing: 6) {
+                        Text(WelcomeText.hotkeyPrefix)
+                            .foregroundStyle(.secondary)
+                        Text(hotkey.displayString)
+                            .fontWeight(.semibold)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(
+                                RoundedRectangle(cornerRadius: 5)
+                                    .fill(Color(nsColor: .controlBackgroundColor))
+                            )
+                    }
                 }
             }
 
@@ -85,16 +115,16 @@ struct WelcomeView: View {
         )
     }
 
-    /// Skipping setup stays possible, but it is the default only once
-    /// recording can actually work.
+    /// Skipping setup stays possible, but continuing to the picker is the
+    /// default only once recording can actually work.
     @ViewBuilder
     private var getStartedButton: some View {
         if permissions.state(of: .screenRecording) == .granted {
-            Button(WelcomeText.getStarted, action: onDismiss)
+            Button(WelcomeText.openRecordingPicker, action: onDismiss)
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
         } else {
-            Button(WelcomeText.getStarted, action: onDismiss)
+            Button(WelcomeText.skipForNow, action: onDismiss)
         }
     }
 }

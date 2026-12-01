@@ -12,16 +12,23 @@ final class SystemSettingsGuide {
         @MainActor (TimeInterval, CAMediaTimingFunctionName, @MainActor @escaping () -> Void)
         async -> Void
 
-    private static let settingsBundleID = "com.apple.systempreferences"
+    static let settingsBundleID = "com.apple.systempreferences"
+
+    /// Called when the guide ends (explicitly or because the user abandoned
+    /// System Settings), so callers can clear guiding UI state.
+    var onEnd: (() -> Void)?
 
     private let openURL: (URL) -> Bool
     private let settingsWindowFrameProvider: () -> NSRect?
     private let sleep: (Duration) async throws -> Void
     private let shouldReduceMotion: () -> Bool
     private let animateStep: AnimationRunner
+    private let workspaceNotificationCenter: NotificationCenter
+    private let ownBundleID: String?
 
     private weak var window: NSWindow?
     private var phantom: NSPanel?
+    private var workspaceObservers: [NSObjectProtocol] = []
     private var generation: UInt64 = 0
 
     init(
@@ -31,13 +38,21 @@ final class SystemSettingsGuide {
         shouldReduceMotion: @escaping () -> Bool = { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion },
         animateStep: @escaping AnimationRunner = { duration, timing, changes in
             await SystemSettingsGuide.liveAnimate(duration: duration, timing: timing, changes: changes)
-        }
+        },
+        workspaceNotificationCenter: NotificationCenter = NSWorkspace.shared.notificationCenter,
+        ownBundleID: String? = Bundle.main.bundleIdentifier
     ) {
         self.openURL = openURL
         self.settingsWindowFrameProvider = settingsWindowFrameProvider
         self.sleep = sleep
         self.shouldReduceMotion = shouldReduceMotion
         self.animateStep = animateStep
+        self.workspaceNotificationCenter = workspaceNotificationCenter
+        self.ownBundleID = ownBundleID
+    }
+
+    isolated deinit {
+        removeWorkspaceObservers()
     }
 
     func begin(_ permission: PrivacyPermission, beside window: NSWindow) async throws {
@@ -55,6 +70,7 @@ final class SystemSettingsGuide {
         // Floating keeps the instructions in view while System Settings is
         // the active app.
         window.level = .floating
+        installWorkspaceObservers()
 
         guard let settingsFrame = await settledSettingsWindowFrame(generation: currentGeneration),
             isCurrent(currentGeneration)
@@ -79,11 +95,61 @@ final class SystemSettingsGuide {
     }
 
     func end() {
+        let wasActive = window != nil || phantom != nil || !workspaceObservers.isEmpty
         generation &+= 1
+        removeWorkspaceObservers()
         window?.level = .normal
         window = nil
         phantom?.orderOut(nil)
         phantom = nil
+        if wasActive {
+            onEnd?()
+        }
+    }
+
+    private func installWorkspaceObservers() {
+        removeWorkspaceObservers()
+        let activateObserver = workspaceNotificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            let bundleID = Self.bundleIdentifier(from: notification)
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                guard bundleID != Self.settingsBundleID else { return }
+                if let ownBundleID = self.ownBundleID, bundleID == ownBundleID {
+                    return
+                }
+                self.end()
+            }
+        }
+        let terminateObserver = workspaceNotificationCenter.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            let bundleID = Self.bundleIdentifier(from: notification)
+            MainActor.assumeIsolated {
+                guard bundleID == Self.settingsBundleID else { return }
+                self?.end()
+            }
+        }
+        workspaceObservers = [activateObserver, terminateObserver]
+    }
+
+    private func removeWorkspaceObservers() {
+        for observer in workspaceObservers {
+            workspaceNotificationCenter.removeObserver(observer)
+        }
+        workspaceObservers.removeAll()
+    }
+
+    private nonisolated static func bundleIdentifier(from notification: Notification) -> String? {
+        if let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
+            return app.bundleIdentifier
+        }
+        return notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? String
     }
 
     private func isCurrent(_ expectedGeneration: UInt64) -> Bool {
@@ -255,13 +321,25 @@ struct DraggableAppIcon: NSViewRepresentable {
 }
 
 final class AppIconDragSourceView: NSView, NSDraggingSource {
+    private var isHovered = false
+    private var hoverTrackingArea: NSTrackingArea?
+
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
-        toolTip = "Drag Reel into System Settings"
+        configureAccessibilityAndTooltip()
     }
 
     required init?(coder: NSCoder) {
         super.init(coder: coder)
+        configureAccessibilityAndTooltip()
+    }
+
+    private func configureAccessibilityAndTooltip() {
+        toolTip = "Drag Reel into System Settings"
+        setAccessibilityElement(true)
+        setAccessibilityRole(.image)
+        setAccessibilityLabel("Reel app icon")
+        setAccessibilityHelp("Drag Reel into the Screen Recording list in System Settings.")
     }
 
     override var mouseDownCanMoveWindow: Bool { false }
@@ -270,8 +348,66 @@ final class AppIconDragSourceView: NSView, NSDraggingSource {
     /// the first drag must not be spent activating Reel.
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverTrackingArea {
+            removeTrackingArea(hoverTrackingArea)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        needsDisplay = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        needsDisplay = true
+    }
+
     override func draw(_ dirtyRect: NSRect) {
-        NSApp.applicationIconImage.draw(in: bounds)
+        let iconRect = bounds.insetBy(dx: 4, dy: 4)
+        NSApp.applicationIconImage.draw(in: iconRect)
+
+        // Persistent subtle dashed border on hover + drag badge in corner so
+        // users can see the icon is draggable.
+        if isHovered {
+            let outline = NSBezierPath(roundedRect: bounds.insetBy(dx: 2, dy: 2), xRadius: 18, yRadius: 18)
+            outline.setLineDash([4, 3], count: 2, phase: 0)
+            outline.lineWidth = 1.5
+            NSColor.controlAccentColor.withAlphaComponent(0.75).setStroke()
+            outline.stroke()
+        }
+
+        let badgeSize: CGFloat = 22
+        let badgeRect = NSRect(
+            x: bounds.maxX - badgeSize - 2,
+            y: bounds.minY + 2,
+            width: badgeSize,
+            height: badgeSize
+        )
+        let badgeCircle = NSBezierPath(ovalIn: badgeRect)
+        NSColor.controlBackgroundColor.withAlphaComponent(0.95).setFill()
+        badgeCircle.fill()
+        NSColor.separatorColor.setStroke()
+        badgeCircle.lineWidth = 1
+        badgeCircle.stroke()
+
+        if let symbol = NSImage(
+            systemSymbolName: "arrow.up.right",
+            accessibilityDescription: nil
+        ) {
+            let symbolRect = badgeRect.insetBy(dx: 5, dy: 5)
+            symbol.draw(in: symbolRect)
+        }
     }
 
     override func resetCursorRects() {

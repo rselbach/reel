@@ -163,7 +163,7 @@ final class HotkeyAndPermissionsTests: XCTestCase {
     }
 
     @MainActor
-    func testHotkeyManagerSuspendAndResumeNestAndSuppressFailureAlertsOnResume() {
+    func testHotkeyManagerSuspendAndResumeNestAndSurfaceFailureAlertsOnResume() {
         var failDiscard = false
         let harness = makeTestHotkeyManager(shouldFailRegistration: { action, _ in
             action == .discardRecording && failDiscard
@@ -176,6 +176,8 @@ final class HotkeyAndPermissionsTests: XCTestCase {
 
         manager.start()
         XCTAssertEqual(harness.activeRegistrations().count, HotkeyAction.allCases.count)
+        XCTAssertTrue(manager.failedActions.isEmpty)
+        XCTAssertTrue(manager.isRegistered(.discardRecording))
         let registrationsAfterStart = harness.registerCallCount()
 
         manager.suspend()
@@ -194,12 +196,42 @@ final class HotkeyAndPermissionsTests: XCTestCase {
         XCTAssertEqual(harness.activeRegistrations()[.toggleRecording], .default)
         XCTAssertNil(harness.activeRegistrations()[.discardRecording])
         XCTAssertEqual(harness.activeRegistrations()[.pauseRecording], .pauseDefault)
-        XCTAssertTrue(disabledMessages.isEmpty, "resume must not re-fire modal error alerts")
+        XCTAssertEqual(manager.failedActions, [.discardRecording])
+        XCTAssertFalse(manager.isRegistered(.discardRecording))
+        XCTAssertTrue(manager.isRegistered(.toggleRecording))
+        XCTAssertEqual(disabledMessages.count, 1)
+        XCTAssertTrue(disabledMessages[0].contains(HotkeyAction.discardRecording.displayName))
 
         // Extra unmatched resume is a safe no-op.
         let callsAfterResume = harness.registerCallCount()
         manager.resume()
         XCTAssertEqual(harness.registerCallCount(), callsAfterResume)
+    }
+
+    @MainActor
+    func testHotkeyManagerTracksPerActionFailuresAndClearsWhenDisabled() {
+        let harness = makeTestHotkeyManager(shouldFailRegistration: { action, _ in
+            action == .toggleRecording
+        })
+        let manager = harness.manager
+        defer { manager.stop() }
+
+        var stateChanges = 0
+        var disabledMessages: [String] = []
+        manager.onRegistrationStateChanged = { stateChanges += 1 }
+        manager.onHotkeyDisabled = { disabledMessages.append($0) }
+
+        manager.start()
+        XCTAssertEqual(manager.failedActions, [.toggleRecording])
+        XCTAssertFalse(manager.isRegistered(.toggleRecording))
+        XCTAssertTrue(manager.isRegistered(.pauseRecording))
+        XCTAssertEqual(stateChanges, 1)
+        XCTAssertEqual(disabledMessages.count, 1)
+        XCTAssertTrue(disabledMessages[0].contains(HotkeyAction.toggleRecording.displayName))
+
+        XCTAssertTrue(manager.updateHotkey(nil, for: .toggleRecording))
+        XCTAssertTrue(manager.failedActions.isEmpty)
+        XCTAssertEqual(stateChanges, 2)
     }
 
     @MainActor
@@ -596,5 +628,74 @@ final class HotkeyAndPermissionsTests: XCTestCase {
 
         XCTAssertLessThan(pollCount, 5)
         XCTAssertEqual(window.frame, initialFrame)
+    }
+
+    @MainActor
+    func testSystemSettingsGuideResetsWindowLevelWhenUserAbandonsSystemSettings() async throws {
+        let workspaceCenter = NotificationCenter()
+        let window = NSWindow(
+            contentRect: NSRect(x: 120, y: 140, width: 400, height: 300),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+
+        var endCount = 0
+        let guide = SystemSettingsGuide(
+            openURL: { _ in true },
+            settingsWindowFrameProvider: { NSRect(x: 200, y: 200, width: 700, height: 600) },
+            sleep: { _ in },
+            shouldReduceMotion: { true },
+            workspaceNotificationCenter: workspaceCenter,
+            ownBundleID: "com.rselbach.reel"
+        )
+        guide.onEnd = { endCount += 1 }
+
+        try await guide.begin(.screenRecording, beside: window)
+        XCTAssertEqual(window.level, .floating)
+
+        // Activating System Settings or Reel keeps the window floating.
+        workspaceCenter.post(
+            name: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            userInfo: [NSWorkspace.applicationUserInfoKey: SystemSettingsGuide.settingsBundleID]
+        )
+        XCTAssertEqual(window.level, .floating)
+
+        workspaceCenter.post(
+            name: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            userInfo: [NSWorkspace.applicationUserInfoKey: "com.rselbach.reel"]
+        )
+        XCTAssertEqual(window.level, .floating)
+
+        // Switching to another app resets window level back to normal.
+        workspaceCenter.post(
+            name: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            userInfo: [NSWorkspace.applicationUserInfoKey: "com.greendale.studyroom"]
+        )
+        XCTAssertEqual(window.level, .normal)
+        XCTAssertEqual(endCount, 1)
+
+        // Terminating System Settings also resets window level back to normal.
+        try await guide.begin(.screenRecording, beside: window)
+        XCTAssertEqual(window.level, .floating)
+        workspaceCenter.post(
+            name: NSWorkspace.didTerminateApplicationNotification,
+            object: nil,
+            userInfo: [NSWorkspace.applicationUserInfoKey: SystemSettingsGuide.settingsBundleID]
+        )
+        XCTAssertEqual(window.level, .normal)
+        XCTAssertEqual(endCount, 2)
+    }
+
+    @MainActor
+    func testAppIconDragSourceViewConfiguresAccessibility() {
+        let view = AppIconDragSourceView(frame: NSRect(x: 0, y: 0, width: 96, height: 96))
+        XCTAssertTrue(view.isAccessibilityElement())
+        XCTAssertEqual(view.accessibilityRole(), .image)
+        XCTAssertEqual(view.accessibilityLabel(), "Reel app icon")
+        XCTAssertFalse(view.accessibilityHelp()?.isEmpty ?? true)
     }
 }

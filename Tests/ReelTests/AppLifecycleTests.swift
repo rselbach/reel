@@ -245,6 +245,44 @@ final class AppLifecycleTests: XCTestCase {
         )
     }
 
+    func testStatusItemClickLogicOpensMenuWhenPausedOrActivatedWithoutMouse() {
+        XCTAssertFalse(
+            StatusItemClickLogic.shouldStopRecording(
+                isRecording: true,
+                isPaused: true,
+                isRightClick: false,
+                isMouseClick: true
+            )
+        )
+        XCTAssertFalse(
+            StatusItemClickLogic.shouldStopRecording(
+                isRecording: true,
+                isPaused: false,
+                isRightClick: false,
+                isMouseClick: false
+            )
+        )
+        XCTAssertTrue(
+            StatusItemClickLogic.shouldStopRecording(
+                isRecording: true,
+                isPaused: false,
+                isRightClick: false,
+                isMouseClick: true
+            )
+        )
+    }
+
+    func testStatusItemStateAccessibilityDescriptionsAndStartingState() {
+        XCTAssertEqual(StatusItemState(isRecording: false, isPaused: false, isStarting: false), .idle)
+        XCTAssertEqual(StatusItemState.idle.accessibilityDescription, "Reel")
+        XCTAssertEqual(StatusItemState(isRecording: false, isPaused: false, isStarting: true), .starting)
+        XCTAssertEqual(StatusItemState.starting.accessibilityDescription, "Reel — Starting")
+        XCTAssertEqual(StatusItemState(isRecording: true, isPaused: false, isStarting: false), .recording)
+        XCTAssertEqual(StatusItemState.recording.accessibilityDescription, "Reel — Recording")
+        XCTAssertEqual(StatusItemState(isRecording: true, isPaused: true, isStarting: false), .paused)
+        XCTAssertEqual(StatusItemState.paused.accessibilityDescription, "Reel — Paused")
+    }
+
     func testRecordingToggleLogicIgnoresToggleWhileStopping() {
         XCTAssertEqual(
             RecordingToggleLogic.action(isRecording: true, hasPendingStart: false, isStopping: true),
@@ -266,6 +304,26 @@ final class AppLifecycleTests: XCTestCase {
             .idle
         )
         XCTAssertEqual(
+            RecordingMenuState(
+                isRecording: false,
+                isPaused: false,
+                isStopping: false,
+                hasPendingStart: true,
+                isSelectingRegion: false
+            ),
+            .pending(.countdown)
+        )
+        XCTAssertEqual(
+            RecordingMenuState(
+                isRecording: false,
+                isPaused: false,
+                isStopping: false,
+                hasPendingStart: true,
+                isSelectingRegion: true
+            ),
+            .pending(.selectingRegion)
+        )
+        XCTAssertEqual(
             RecordingMenuState(isRecording: true, isPaused: false, isStopping: false),
             .recording(isPaused: false)
         )
@@ -285,6 +343,129 @@ final class AppLifecycleTests: XCTestCase {
             RecordingMenuState(isRecording: false, isPaused: false, isStopping: true),
             .stopping
         )
+    }
+
+    @MainActor
+    func testPreviewWindowShouldCloseConfirmsWhenExportIsInFlight() {
+        _ = NSApplication.shared
+
+        let appDelegate = AppDelegate()
+        let previewWindow = PreviewWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 320, height: 240),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        previewWindow.isReleasedWhenClosed = false
+
+        var confirmCalls = 0
+        var shouldConfirm = false
+        appDelegate.confirmCancelExportHandler = {
+            confirmCalls += 1
+            return shouldConfirm
+        }
+
+        XCTAssertTrue(appDelegate.windowShouldClose(previewWindow))
+        XCTAssertEqual(confirmCalls, 0)
+
+        previewWindow.isPreviewExporting = true
+        XCTAssertFalse(appDelegate.windowShouldClose(previewWindow))
+        XCTAssertEqual(confirmCalls, 1)
+
+        shouldConfirm = true
+        XCTAssertTrue(appDelegate.windowShouldClose(previewWindow))
+        XCTAssertEqual(confirmCalls, 2)
+
+        previewWindow.isPreviewExporting = false
+        previewWindow.isExportingProvider = { true }
+        shouldConfirm = false
+        XCTAssertFalse(appDelegate.windowShouldClose(previewWindow))
+        XCTAssertEqual(confirmCalls, 3)
+    }
+
+    @MainActor
+    func testPreviewWindowCopyPostsNotificationWhenNoTextResponder() {
+        _ = NSApplication.shared
+
+        let previewWindow = PreviewWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 320, height: 240),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        previewWindow.isReleasedWhenClosed = false
+
+        var receivedCopyRequest = false
+        let observer = NotificationCenter.default.addObserver(
+            forName: PreviewWindow.previewCopyRequestedNotification,
+            object: previewWindow,
+            queue: .main
+        ) { _ in
+            MainActor.assumeIsolated {
+                receivedCopyRequest = true
+            }
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+
+        let copyItem = NSMenuItem(title: "Copy", action: #selector(PreviewWindow.copy(_:)), keyEquivalent: "c")
+        XCTAssertTrue(previewWindow.validateMenuItem(copyItem))
+
+        previewWindow.copy(nil)
+        XCTAssertTrue(receivedCopyRequest)
+    }
+
+    func testDiscardConfirmationLogicRequiresConfirmationForMenuAndLongShortcutTakes() {
+        XCTAssertTrue(DiscardConfirmationLogic.requiresConfirmation(fromShortcut: false, elapsedSeconds: 1))
+        XCTAssertFalse(DiscardConfirmationLogic.requiresConfirmation(fromShortcut: true, elapsedSeconds: 4))
+        XCTAssertFalse(DiscardConfirmationLogic.requiresConfirmation(fromShortcut: true, elapsedSeconds: 10))
+        XCTAssertTrue(DiscardConfirmationLogic.requiresConfirmation(fromShortcut: true, elapsedSeconds: 10.5))
+    }
+
+    func testRecordingCuesUseDistinctSoundNames() {
+        let cues: [RecordingCue] = [.start, .stop, .discard, .pause, .resume]
+        let names = cues.map(\.soundName)
+        XCTAssertEqual(Set(names).count, cues.count)
+        XCTAssertTrue(names.allSatisfy { !$0.isEmpty })
+    }
+
+    func testMenuTextFormatAndQuickRecordTitleTruncateLongLabels() {
+        let longTitle = "Greendale Community College — Study Room F Annual Paintball Planning Document"
+        let formatted = MenuTextFormat.truncated("  First line\n\nSecond line  ", maxLength: 60)
+        XCTAssertEqual(formatted, "First line Second line")
+
+        let quickTitle = QuickRecordTitle.text(
+            mode: .window,
+            displayLabel: nil,
+            windowLabel: longTitle,
+            regionOutputSize: nil
+        )
+        XCTAssertNotNil(quickTitle)
+        XCTAssertTrue(quickTitle?.hasPrefix(QuickRecordTitle.prefix) == true)
+        XCTAssertTrue(quickTitle?.hasSuffix("…") == true)
+        XCTAssertLessThanOrEqual(
+            quickTitle?.count ?? Int.max,
+            QuickRecordTitle.prefix.count + QuickRecordTitle.maxLabelLength
+        )
+    }
+
+    func testErrorAlertActionInferredFromCommonFailureMessages() {
+        XCTAssertEqual(
+            ErrorAlertAction.inferred(from: "Microphone access was denied in System Settings."),
+            .openSystemSettings(.microphone)
+        )
+        XCTAssertEqual(
+            ErrorAlertAction.inferred(from: "Camera permission is required for overlay."),
+            .openSystemSettings(.camera)
+        )
+        XCTAssertEqual(
+            ErrorAlertAction.inferred(from: "Not enough free space in /Users/troy/Movies/Reel to record."),
+            .chooseOutputFolder
+        )
+        XCTAssertEqual(
+            ErrorAlertAction.inferred(from: "Output directory is not writable: /Volumes/Greendale"),
+            .chooseOutputFolder
+        )
+        XCTAssertNil(ErrorAlertAction.inferred(from: "Unexpected encoder error."))
     }
 }
 
