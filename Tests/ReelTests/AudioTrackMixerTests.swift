@@ -55,6 +55,59 @@ final class AudioTrackMixerTests: XCTestCase {
         XCTAssertEqual(modified, after)
     }
 
+    func testMixChecksTwoTimesDiskSpaceAndPreservesOriginalWhenLow() async throws {
+        XCTAssertEqual(AudioTrackMixer.requiredFreeSpaceBytes(forFileSize: 5_000), 10_000)
+        XCTAssertTrue(AudioTrackMixer.hasSufficientDiskSpace(fileSize: 5_000, availableBytes: 10_000))
+        XCTAssertFalse(AudioTrackMixer.hasSufficientDiskSpace(fileSize: 5_000, availableBytes: 9_999))
+        XCTAssertTrue(AudioTrackMixer.hasSufficientDiskSpace(fileSize: 5_000, availableBytes: nil))
+
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("Reel-Pierce-LowDisk-\(UUID().uuidString).mp4")
+        addTeardownBlock {
+            guard FileManager.default.fileExists(atPath: url.path()) else { return }
+            try FileManager.default.removeItem(at: url)
+        }
+        try await Self.writeFixture(to: url, toneSeconds: [0, 1])
+
+        do {
+            try await AudioTrackMixer.mixAudioTracks(at: url, availableCapacity: { _ in 128 })
+            XCTFail("Expected insufficientDiskSpace error")
+        } catch let error as AudioTrackMixer.MixError {
+            guard case .insufficientDiskSpace = error else {
+                return XCTFail("Unexpected MixError: \(error)")
+            }
+            XCTAssertTrue(error.localizedDescription.contains("Not enough free disk space"))
+        }
+
+        // Original 2-track recording remains intact.
+        let tracksAfter = try await AVURLAsset(url: url).loadTracks(withMediaType: .audio)
+        XCTAssertEqual(tracksAfter.count, 2)
+    }
+
+    func testMixAppliesRelativeMicrophoneAndSystemAudioVolumeBalance() async throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("Reel-Shirley-Balance-\(UUID().uuidString).mp4")
+        addTeardownBlock {
+            guard FileManager.default.fileExists(atPath: url.path()) else { return }
+            try FileManager.default.removeItem(at: url)
+        }
+        // Track 0 (mic) has tone in second 0; Track 1 (system) has tone in second 1.
+        try await Self.writeFixture(to: url, toneSeconds: [0, 1])
+
+        try await AudioTrackMixer.mixAudioTracks(
+            at: url,
+            options: AudioTrackMixer.MixOptions(microphoneVolume: 0.0, systemAudioVolume: 1.0)
+        )
+
+        let asset = AVURLAsset(url: url)
+        let audioTracks = try await asset.loadTracks(withMediaType: .audio)
+        XCTAssertEqual(audioTracks.count, 1)
+        let loudness = try await Self.loudnessPerSecond(of: try XCTUnwrap(audioTracks.first), in: asset)
+        XCTAssertEqual(loudness.count, 2)
+        XCTAssertLessThan(loudness[0], 0.01, "muted microphone track should be silent")
+        XCTAssertGreaterThan(loudness[1], 0.1, "system audio track should remain audible")
+    }
+
     func testPipeCompletesWithoutHangingWhenReaderIsCancelled() async throws {
         let sourceURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("Reel-Troy-ReaderCancel-\(UUID().uuidString).mp4")

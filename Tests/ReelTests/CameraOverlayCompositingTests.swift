@@ -83,6 +83,79 @@ final class CameraOverlayCompositingTests: XCTestCase {
         XCTAssertNil(screenOnlyOutput)
     }
 
+    func testLetterboxedActiveContentRectAlignsClickHighlightAndFramedWindow() throws {
+        // 400x300 buffer with black pillarbox bars on left/right and white active window in x=100..<300.
+        let screen = try makeSolidBuffer(width: 400, height: 300, bgra: (0, 0, 0))
+        CVPixelBufferLockBaseAddress(screen, [])
+        if let base = CVPixelBufferGetBaseAddress(screen)?.assumingMemoryBound(to: UInt8.self) {
+            let bytesPerRow = CVPixelBufferGetBytesPerRow(screen)
+            for row in 0..<300 {
+                for col in 100..<300 {
+                    let offset = row * bytesPerRow + col * 4
+                    base[offset] = 255
+                    base[offset + 1] = 255
+                    base[offset + 2] = 255
+                    base[offset + 3] = 255
+                }
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(screen, [])
+
+        let compositor = FrameCompositor(ciContext: CIContext(options: [.workingColorSpace: NSNull()]))
+        let activeRect = CGRect(x: 100, y: 0, width: 200, height: 300)
+        // Click at normalized (0.0, 0.5) of the active window should land near x=100, NOT x=0.
+        let click = FrameCompositor.ClickHighlight(normalized: CGPoint(x: 0.0, y: 0.5), diameterFraction: 0.1)
+        let unframedOutput = try XCTUnwrap(
+            compositor.composite(
+                screenBuffer: screen,
+                camera: nil,
+                text: nil,
+                click: click,
+                windowFrame: nil,
+                bufferPool: nil,
+                activeContentRect: activeRect
+            )
+        )
+        let unframed = RenderedFrame(buffer: unframedOutput)
+        // At x=102, y=150 (just inside active left edge), yellow click tint lowers blue channel relative to red.
+        let hitPixel = unframed.pixel(x: 102, y: 150)
+        XCTAssertGreaterThan(hitPixel.red, hitPixel.blue)
+        // At x=2, y=150 (left pillarbox bar), no click highlight should appear.
+        let barPixel = unframed.pixel(x: 2, y: 150)
+        XCTAssertEqual(barPixel.red, 0)
+
+        // Framed window should crop out the black pillarbox bars and show the green background outside x=120..320.
+        let windowFrame = FrameCompositor.WindowFrame(
+            canvasSize: CGSize(width: 440, height: 340),
+            contentOrigin: CGPoint(x: 20, y: 20),
+            cornerRadius: 8,
+            shadowBlur: 0,
+            background: .solid(CIColor(red: 0, green: 1, blue: 0, alpha: 1))
+        )
+        let framedOutput = try XCTUnwrap(
+            compositor.composite(
+                screenBuffer: screen,
+                camera: nil,
+                text: nil,
+                click: nil,
+                windowFrame: windowFrame,
+                bufferPool: nil,
+                activeContentRect: activeRect
+            )
+        )
+        let framed = RenderedFrame(buffer: framedOutput)
+        // Canvas is 440 wide, active window is 200 wide -> centered at x=120..<320.
+        // So x=60, y=170 must be the green background, not a black pillarbox bar!
+        let bgPixel = framed.pixel(x: 60, y: 170)
+        XCTAssertGreaterThan(bgPixel.green, 200)
+        XCTAssertLessThan(bgPixel.red, 50)
+        // Center x=220, y=170 is the white window content.
+        let contentPixel = framed.pixel(x: 220, y: 170)
+        XCTAssertEqual(contentPixel.red, 255)
+        XCTAssertEqual(contentPixel.green, 255)
+        XCTAssertEqual(contentPixel.blue, 255)
+    }
+
     private func composite(
         shape: AppSettings.CameraOverlayShape,
         pixelsPerPoint: CGFloat

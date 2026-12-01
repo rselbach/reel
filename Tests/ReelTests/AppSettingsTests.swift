@@ -1386,7 +1386,7 @@ final class AppSettingsTests: XCTestCase {
     func testSettingsPanesSplitRecordingIntoFocusedTabs() throws {
         XCTAssertEqual(
             SettingsPane.allCases.map(\.title),
-            ["General", "Video", "Audio & Camera", "Overlays", "Shortcuts"]
+            ["General", "Video", "Audio", "Overlays", "Shortcuts"]
         )
         for pane in SettingsPane.allCases {
             XCTAssertNotNil(NSImage(systemSymbolName: pane.symbolName, accessibilityDescription: nil), pane.title)
@@ -1395,6 +1395,12 @@ final class AppSettingsTests: XCTestCase {
         let tabs = SettingsPane.makeTabViewController()
         XCTAssertEqual(tabs.tabStyle, .toolbar)
         XCTAssertEqual(tabs.tabViewItems.map(\.label), SettingsPane.allCases.map(\.title))
+
+        let recordingTabs = SettingsPane.makeTabViewController(
+            isRecording: true,
+            failedHotkeyActions: [.toggleRecording]
+        )
+        XCTAssertEqual(recordingTabs.tabViewItems.count, SettingsPane.allCases.count)
     }
 
     @MainActor
@@ -2806,5 +2812,242 @@ final class AppSettingsTests: XCTestCase {
             stdout: String(data: stdout.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? "",
             stderr: String(data: stderr.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
         )
+    }
+
+    @MainActor
+    func testDeviceFallbackLogicFormatsDisconnectedLabelsAndWarnings() {
+        XCTAssertEqual(
+            DeviceFallbackLogic.disconnectedLabel(savedName: "Troy's Blue Yeti"),
+            "Troy's Blue Yeti (Disconnected)"
+        )
+        XCTAssertEqual(
+            DeviceFallbackLogic.disconnectedLabel(savedName: "   "),
+            "Unavailable device"
+        )
+        XCTAssertEqual(
+            DeviceFallbackLogic.disconnectedLabel(savedName: nil),
+            "Unavailable device"
+        )
+        XCTAssertEqual(
+            DeviceFallbackLogic.fallbackWarning(
+                missingName: "Greendale USB Mic",
+                fallbackName: "MacBook Pro Microphone",
+                kind: "microphone"
+            ),
+            "Greendale USB Mic is disconnected. Using MacBook Pro Microphone instead."
+        )
+        XCTAssertEqual(
+            DeviceFallbackLogic.fallbackWarning(
+                missingName: nil,
+                fallbackName: "FaceTime HD Camera",
+                kind: "camera"
+            ),
+            "Saved camera is disconnected. Using FaceTime HD Camera instead."
+        )
+    }
+
+    @MainActor
+    func testDeviceNamesPersistAlongsideDeviceIDs() throws {
+        let suiteName = "com.rselbach.reel.tests.devices.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = AppSettings(defaults: defaults)
+        settings.audioDeviceID = "com.greendale.troy-mic"
+        settings.audioDeviceName = "Troy's Podcast Mic"
+        settings.cameraDeviceID = "com.greendale.abed-cam"
+        settings.cameraDeviceName = "Abed's Documentary Cam"
+
+        let reloaded = AppSettings(defaults: defaults)
+        XCTAssertEqual(reloaded.audioDeviceID, "com.greendale.troy-mic")
+        XCTAssertEqual(reloaded.audioDeviceName, "Troy's Podcast Mic")
+        XCTAssertEqual(reloaded.cameraDeviceID, "com.greendale.abed-cam")
+        XCTAssertEqual(reloaded.cameraDeviceName, "Abed's Documentary Cam")
+
+        reloaded.audioDeviceID = nil
+        XCTAssertNil(reloaded.audioDeviceName)
+    }
+
+    @MainActor
+    func testUnavailableOutputDirectoryPreservesDefaultsAndSurfacesFallbackWarning() throws {
+        let suiteName = "com.rselbach.reel.tests.outdir.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let missingPath = "/Volumes/GreendaleArchive-\(UUID().uuidString)/Takes"
+        let expectedURL = URL(fileURLWithPath: missingPath, isDirectory: true)
+        defaults.set(missingPath, forKey: "outputDirectory")
+
+        let settings = AppSettings(defaults: defaults)
+        XCTAssertEqual(settings.unavailableOutputDirectory, expectedURL)
+        XCTAssertEqual(defaults.string(forKey: "outputDirectory"), missingPath)
+        XCTAssertNotNil(settings.outputDirectoryFallbackWarning)
+        XCTAssertTrue(settings.outputDirectoryFallbackWarning?.contains("Takes") ?? false)
+
+        // When the drive comes back online, effectiveOutputDirectory resolves to it again.
+        let reconnected = settings.effectiveOutputDirectory(isWritable: { _ in true })
+        XCTAssertEqual(reconnected.url, expectedURL)
+        XCTAssertNil(reconnected.fallbackWarning)
+    }
+
+    @MainActor
+    func testTextOverlayDefaultsToBottomRightAndAlignsAllSevenPositions() throws {
+        let suiteName = "com.rselbach.reel.tests.textpos.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = AppSettings(defaults: defaults)
+        XCTAssertEqual(settings.textOverlayPosition, .bottomRight)
+        XCTAssertEqual(AppSettings.TextOverlayPosition.fromStored("Top"), .top)
+        XCTAssertEqual(AppSettings.TextOverlayPosition.fromStored("Bottom"), .bottom)
+        XCTAssertEqual(AppSettings.TextOverlayPosition.fromStored("bottomRight"), .bottomRight)
+
+        XCTAssertEqual(
+            TextOverlayLayout.xOffset(screenWidth: 1000, overlayWidth: 200, margin: 40, position: .bottomLeft),
+            40
+        )
+        XCTAssertEqual(
+            TextOverlayLayout.xOffset(screenWidth: 1000, overlayWidth: 200, margin: 40, position: .center),
+            400
+        )
+        XCTAssertEqual(
+            TextOverlayLayout.xOffset(screenWidth: 1000, overlayWidth: 200, margin: 40, position: .bottomRight),
+            760
+        )
+        XCTAssertEqual(
+            TextOverlayLayout.yOffset(screenHeight: 600, overlayHeight: 60, margin: 30, position: .topRight),
+            510
+        )
+        XCTAssertEqual(
+            TextOverlayLayout.yOffset(screenHeight: 600, overlayHeight: 60, margin: 30, position: .bottomRight),
+            30
+        )
+    }
+
+    @MainActor
+    func testAfterRecordingActionUsesStandardRevealInFinderWording() {
+        XCTAssertEqual(AfterRecordingAction.revealInFinder.displayName, "Reveal in Finder")
+    }
+
+    @MainActor
+    func testHotkeyRecorderRejectionMessagesExplainWhyShortcutWasRejected() {
+        XCTAssertEqual(
+            HotkeyRecorderLogic.rejectionMessage(keyCode: KeyCode.r, modifierFlags: [.shift]),
+            SettingsText.shortcutMissingModifier
+        )
+        XCTAssertEqual(
+            HotkeyRecorderLogic.rejectionMessage(keyCode: 255, modifierFlags: [.command]),
+            SettingsText.shortcutUnsupportedKey
+        )
+        XCTAssertNil(
+            HotkeyRecorderLogic.rejectionMessage(keyCode: KeyCode.r, modifierFlags: [.command, .shift])
+        )
+        XCTAssertNil(
+            HotkeyRecorderLogic.rejectionMessage(keyCode: KeyCode.escape, modifierFlags: [])
+        )
+    }
+
+    @MainActor
+    func testCameraOverlayNormalizedOriginPersistsClampsAndClearsOnCornerPick() throws {
+        let suiteName = "com.rselbach.reel.tests.camorigin.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = AppSettings(defaults: defaults)
+        settings.cameraOverlayNormalizedOrigin = CGPoint(x: 1.4, y: -0.2)
+        XCTAssertEqual(settings.cameraOverlayNormalizedOrigin, CGPoint(x: 1.0, y: 0.0))
+
+        settings.cameraOverlayNormalizedOrigin = CGPoint(x: 0.3, y: 0.7)
+        let reloaded = AppSettings(defaults: defaults)
+        XCTAssertEqual(reloaded.cameraOverlayNormalizedOrigin?.x ?? -1, 0.3, accuracy: 0.000_1)
+        XCTAssertEqual(reloaded.cameraOverlayNormalizedOrigin?.y ?? -1, 0.7, accuracy: 0.000_1)
+        XCTAssertEqual(reloaded.effectiveCameraNormalizedOrigin.x, 0.3, accuracy: 0.000_1)
+
+        reloaded.cameraPosition = .topLeft
+        XCTAssertNil(reloaded.cameraOverlayNormalizedOrigin)
+        XCTAssertEqual(reloaded.effectiveCameraNormalizedOrigin.x, 0.0)
+        XCTAssertEqual(reloaded.effectiveCameraNormalizedOrigin.y, 1.0)
+    }
+
+    @MainActor
+    func testAudioMixBalanceAndSeparateTracksPersistAndClamp() throws {
+        let suiteName = "com.rselbach.reel.tests.audiomix.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = AppSettings(defaults: defaults)
+        XCTAssertEqual(settings.micVolume, 1.0)
+        XCTAssertEqual(settings.systemAudioVolume, 1.0)
+        XCTAssertFalse(settings.keepSeparateAudioTracks)
+
+        settings.micVolume = 3.5
+        settings.systemAudioVolume = -0.5
+        XCTAssertEqual(settings.micVolume, 2.0)
+        XCTAssertEqual(settings.systemAudioVolume, 0.0)
+
+        settings.micVolume = 1.25
+        settings.systemAudioVolume = 0.75
+        settings.keepSeparateAudioTracks = true
+
+        let reloaded = AppSettings(defaults: defaults)
+        XCTAssertEqual(reloaded.micVolume, 1.25, accuracy: 0.000_1)
+        XCTAssertEqual(reloaded.systemAudioVolume, 0.75, accuracy: 0.000_1)
+        XCTAssertTrue(reloaded.keepSeparateAudioTracks)
+    }
+
+    @MainActor
+    func testRecordingProfilesApplySaveReloadAndDelete() throws {
+        let suiteName = "com.rselbach.reel.tests.profiles.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = AppSettings(defaults: defaults)
+        XCTAssertEqual(
+            RecordingProfile.builtInProfiles.map(\.name),
+            ["Default", "Quick Bug Report", "4K Demo", "GIF Snippet"]
+        )
+
+        let bugReport = try XCTUnwrap(RecordingProfile.builtInProfiles.first { $0.name == "Quick Bug Report" })
+        settings.applyProfile(bugReport)
+        XCTAssertEqual(settings.matchingProfile?.id, bugReport.id)
+        XCTAssertEqual(settings.videoResolution, .p1080)
+        XCTAssertEqual(settings.countdownDuration, 0)
+
+        settings.videoResolution = .p1440
+        settings.frameRate = 60
+        XCTAssertNil(settings.matchingProfile)
+
+        let saved = try XCTUnwrap(settings.saveCurrentAsProfile(named: "Greendale Study Session"))
+        XCTAssertEqual(settings.matchingProfile?.id, saved.id)
+        XCTAssertNil(settings.saveCurrentAsProfile(named: "   "))
+
+        let reloaded = AppSettings(defaults: defaults)
+        XCTAssertEqual(reloaded.customProfiles.count, 1)
+        XCTAssertEqual(reloaded.matchingProfile?.name, "Greendale Study Session")
+
+        reloaded.deleteCustomProfile(id: saved.id)
+        XCTAssertTrue(reloaded.customProfiles.isEmpty)
+    }
+
+    @MainActor
+    func testVideoResolutionOrderIsMonotonicAndStorageEstimateFormatsCleanly() {
+        XCTAssertEqual(
+            AppSettings.VideoResolution.allCases,
+            [.p720, .p1080, .p1440, .native]
+        )
+
+        let summary = VideoStorageEstimate.formattedSummary(
+            width: 1920,
+            height: 1080,
+            frameRate: 30,
+            quality: .medium,
+            availableBytes: 10_000_000_000
+        )
+        XCTAssertTrue(summary.contains("MB/min"))
+        XCTAssertTrue(summary.contains("fits in free space"))
+
+        XCTAssertNotNil(VideoStorageEstimate.h264CapNote(codec: .h264, resolution: .native))
+        XCTAssertNil(VideoStorageEstimate.h264CapNote(codec: .hevc, resolution: .native))
+        XCTAssertNil(VideoStorageEstimate.h264CapNote(codec: .h264, resolution: .p1080))
     }
 }

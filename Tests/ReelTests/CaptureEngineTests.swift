@@ -1,5 +1,7 @@
 import CoreMedia
+import CoreVideo
 import Foundation
+import ScreenCaptureKit
 import XCTest
 
 @testable import Reel
@@ -225,5 +227,113 @@ final class CaptureEngineTests: XCTestCase {
             0.9,
             accuracy: 0.000_1
         )
+    }
+
+    func testScreenCaptureErrorTranslatorProducesHumanReadableMessages() {
+        let declined = NSError(domain: SCStreamErrorDomain, code: SCStreamError.Code.userDeclined.rawValue)
+        XCTAssertTrue(ScreenCaptureErrorTranslator.userMessage(for: declined).contains("System Settings"))
+
+        let stopped = NSError(domain: SCStreamErrorDomain, code: SCStreamError.Code.systemStoppedStream.rawValue)
+        XCTAssertTrue(ScreenCaptureErrorTranslator.userMessage(for: stopped).contains("macOS stopped"))
+
+        let appClosed = NSError(
+            domain: SCStreamErrorDomain,
+            code: SCStreamError.Code.failedApplicationConnectionInvalid.rawValue
+        )
+        XCTAssertEqual(
+            ScreenCaptureErrorTranslator.userMessage(for: appClosed),
+            "The recorded window or app closed."
+        )
+
+        let generic = NSError(
+            domain: "com.greendale.custom",
+            code: 42,
+            userInfo: [NSLocalizedDescriptionKey: "Study Room F is double-booked."]
+        )
+        XCTAssertEqual(
+            ScreenCaptureErrorTranslator.userMessage(for: generic),
+            "Study Room F is double-booked."
+        )
+    }
+
+    func testCaptureContentRectLogicMapsLetterboxedWindowAndCursorCoordinates() {
+        let bufferSize = CGSize(width: 1000, height: 600)
+        // Window narrowed mid-take: ScreenCaptureKit pillarboxes it at x=200..800 (in 1x points).
+        let active = CaptureContentRectLogic.activeSubRect(
+            contentRect: CGRect(x: 200, y: 0, width: 600, height: 600),
+            scaleFactor: 1.0,
+            bufferSize: bufferSize
+        )
+        XCTAssertEqual(active, CGRect(x: 200, y: 0, width: 600, height: 600))
+
+        // Cursor at the left edge of the resized window (x=0) maps to 200/1000 = 0.2 in buffer.
+        let unframedPos = CaptureContentRectLogic.cursorOutputPosition(
+            contentPosition: CGPoint(x: 0.0, y: 0.5),
+            activeContentRect: active,
+            bufferSize: bufferSize,
+            windowFrame: nil
+        )
+        XCTAssertEqual(unframedPos?.x ?? -1, 0.2, accuracy: 0.000_1)
+        XCTAssertEqual(unframedPos?.y ?? -1, 0.5, accuracy: 0.000_1)
+
+        // With window framing, the 600x600 active content is centered in the 1100x700 canvas (origin x=250, y=50).
+        let frame = FrameCompositor.WindowFrame(
+            canvasSize: CGSize(width: 1100, height: 700),
+            contentOrigin: CGPoint(x: 50, y: 50),
+            cornerRadius: 12,
+            shadowBlur: 8,
+            background: .solid(.black)
+        )
+        let framedPos = CaptureContentRectLogic.cursorOutputPosition(
+            contentPosition: CGPoint(x: 0.0, y: 0.0),
+            activeContentRect: active,
+            bufferSize: bufferSize,
+            windowFrame: frame
+        )
+        XCTAssertEqual(framedPos?.x ?? -1, 250.0 / 1100.0, accuracy: 0.000_1)
+        XCTAssertEqual(framedPos?.y ?? -1, 50.0 / 700.0, accuracy: 0.000_1)
+
+        // Aspect-fit fallback produces the centered pillarboxed rect.
+        let fitted = CaptureContentRectLogic.aspectFitSubRect(
+            sourceSize: CGSize(width: 500, height: 500),
+            in: bufferSize
+        )
+        XCTAssertEqual(fitted, CGRect(x: 200, y: 0, width: 600, height: 600))
+    }
+
+    @MainActor
+    func testCameraDisconnectClearsFrozenPixelBufferAndEmitsWarning() throws {
+        let recorder = ScreenRecorder()
+        var buffer: CVPixelBuffer?
+        CVPixelBufferCreate(kCFAllocatorDefault, 32, 32, kCVPixelFormatType_32BGRA, nil, &buffer)
+        recorder.setLatestCameraPixelBufferForTesting(try XCTUnwrap(buffer))
+        XCTAssertTrue(recorder.hasLatestCameraPixelBuffer)
+
+        var receivedWarning: String?
+        recorder.onWarning = { receivedWarning = $0 }
+
+        recorder.handleCameraInterruptedOrDisconnected(
+            reason: "Britta's Webcam disconnected — continuing without camera overlay.")
+
+        XCTAssertFalse(recorder.hasLatestCameraPixelBuffer)
+        XCTAssertEqual(receivedWarning, "Britta's Webcam disconnected — continuing without camera overlay.")
+        XCTAssertEqual(recorder.warningMessage, receivedWarning)
+    }
+
+    @MainActor
+    func testRecordingStartUsesPersistedCustomCameraNormalizedOrigin() {
+        let recorder = ScreenRecorder()
+        var options = RecordingOptions(settings: AppSettings.shared)
+        options.recordCamera = true
+        options.cameraPosition = .bottomRight
+        options.cameraNormalizedOrigin = CGPoint(x: 0.42, y: 0.68)
+        options.cameraSizeFraction = 0.22
+
+        recorder.applyCameraLayoutForRecordingStart(options: options)
+
+        let layout = recorder.currentCameraOverlayLayout
+        XCTAssertEqual(layout.x, 0.42, accuracy: 0.000_1)
+        XCTAssertEqual(layout.y, 0.68, accuracy: 0.000_1)
+        XCTAssertEqual(layout.sizeFraction, 0.22, accuracy: 0.000_1)
     }
 }

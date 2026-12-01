@@ -11,6 +11,181 @@ enum SettingsErrorText {
     static let launchAtLoginUpdateFailed = "Failed to update launch at login"
 }
 
+enum DeviceFallbackLogic {
+    static func disconnectedLabel(savedName: String?, fallbackLabel: String = "Unavailable device") -> String {
+        guard let trimmed = savedName?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return fallbackLabel
+        }
+        return "\(trimmed) (Disconnected)"
+    }
+
+    static func fallbackWarning(missingName: String?, fallbackName: String, kind: String) -> String {
+        let missing: String
+        if let trimmed = missingName?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+            missing = trimmed
+        } else {
+            missing = "Saved \(kind)"
+        }
+        return "\(missing) is disconnected. Using \(fallbackName) instead."
+    }
+}
+
+enum OutputDirectoryFallbackLogic {
+    static func warningMessage(unavailableURL: URL, fallbackURL: URL) -> String {
+        let missingName =
+            unavailableURL.lastPathComponent.isEmpty
+            ? unavailableURL.path(percentEncoded: false)
+            : unavailableURL.lastPathComponent
+        let fallbackName =
+            fallbackURL.lastPathComponent.isEmpty
+            ? fallbackURL.path(percentEncoded: false)
+            : fallbackURL.lastPathComponent
+        return "Configured folder \"\(missingName)\" is unavailable. Saving to \"\(fallbackName)\" instead."
+    }
+}
+
+struct RecordingProfile: Codable, Equatable, Identifiable {
+    let id: String
+    var name: String
+    var isBuiltIn: Bool
+
+    var videoResolution: AppSettings.VideoResolution
+    var frameRate: Int
+    var videoCodec: AppSettings.VideoCodec
+    var videoQuality: AppSettings.VideoQuality
+    var recordAudio: Bool
+    var audioSource: AppSettings.AudioSource
+    var recordCamera: Bool
+    var showCursor: Bool
+    var highlightClicks: Bool
+    var frameWindowRecordings: Bool
+    var countdownDuration: Int
+
+    static let builtInProfiles: [RecordingProfile] = [
+        RecordingProfile(
+            id: "builtin.default",
+            name: "Default",
+            isBuiltIn: true,
+            videoResolution: .native,
+            frameRate: 30,
+            videoCodec: .h264,
+            videoQuality: .medium,
+            recordAudio: false,
+            audioSource: .microphone,
+            recordCamera: false,
+            showCursor: true,
+            highlightClicks: true,
+            frameWindowRecordings: false,
+            countdownDuration: 3
+        ),
+        RecordingProfile(
+            id: "builtin.quick-bug-report",
+            name: "Quick Bug Report",
+            isBuiltIn: true,
+            videoResolution: .p1080,
+            frameRate: 30,
+            videoCodec: .h264,
+            videoQuality: .low,
+            recordAudio: true,
+            audioSource: .microphone,
+            recordCamera: false,
+            showCursor: true,
+            highlightClicks: true,
+            frameWindowRecordings: false,
+            countdownDuration: 0
+        ),
+        RecordingProfile(
+            id: "builtin.4k-demo",
+            name: "4K Demo",
+            isBuiltIn: true,
+            videoResolution: .native,
+            frameRate: 60,
+            videoCodec: .hevc,
+            videoQuality: .high,
+            recordAudio: true,
+            audioSource: .microphoneAndSystemAudio,
+            recordCamera: true,
+            showCursor: true,
+            highlightClicks: true,
+            frameWindowRecordings: true,
+            countdownDuration: 3
+        ),
+        RecordingProfile(
+            id: "builtin.gif-snippet",
+            name: "GIF Snippet",
+            isBuiltIn: true,
+            videoResolution: .p720,
+            frameRate: 30,
+            videoCodec: .h264,
+            videoQuality: .medium,
+            recordAudio: false,
+            audioSource: .microphone,
+            recordCamera: false,
+            showCursor: true,
+            highlightClicks: true,
+            frameWindowRecordings: false,
+            countdownDuration: 0
+        ),
+    ]
+}
+
+enum VideoStorageEstimate {
+    static let defaultReferenceSize = CGSize(width: 2560, height: 1440)
+
+    static func estimatedMegabytesPerMinute(
+        width: Int,
+        height: Int,
+        frameRate: Int,
+        quality: AppSettings.VideoQuality
+    ) -> Double {
+        let bitrate = quality.estimatedBitrate(width: width, height: height, frameRate: frameRate)
+        let bytesPerSecond = RecordingDiskSpace.bytesPerSecond(bitrate: bitrate)
+        return Double(bytesPerSecond) * 60.0 / 1_000_000.0
+    }
+
+    static func formattedDuration(seconds: Double) -> String {
+        guard seconds.isFinite, seconds > 0 else { return "0m" }
+        let totalMinutes = Int((seconds / 60.0).rounded(.down))
+        if totalMinutes < 1 {
+            return "<1m"
+        }
+        let hours = totalMinutes / 60
+        let minutes = totalMinutes % 60
+        if hours > 0 {
+            return minutes > 0 ? "\(hours)h \(minutes)m" : "\(hours)h"
+        }
+        return "\(minutes)m"
+    }
+
+    static func formattedSummary(
+        width: Int,
+        height: Int,
+        frameRate: Int,
+        quality: AppSettings.VideoQuality,
+        availableBytes: Int64?
+    ) -> String {
+        let mbPerMin = estimatedMegabytesPerMinute(
+            width: width,
+            height: height,
+            frameRate: frameRate,
+            quality: quality
+        )
+        let rateText = "~\(max(1, Int(mbPerMin.rounded()))) MB/min"
+        guard let availableBytes else { return rateText }
+        let bitrate = quality.estimatedBitrate(width: width, height: height, frameRate: frameRate)
+        let seconds = RecordingDiskSpace.recordableSeconds(availableBytes: availableBytes, bitrate: bitrate)
+        return "\(rateText) · ~\(formattedDuration(seconds: seconds)) fits in free space"
+    }
+
+    static func h264CapNote(
+        codec: AppSettings.VideoCodec,
+        resolution: AppSettings.VideoResolution
+    ) -> String? {
+        guard codec == .h264, resolution == .native else { return nil }
+        return "H.264 caps native output at 4096 × 2304 (4K). Switch to HEVC for 5K/6K displays."
+    }
+}
+
 enum HotkeyConflictText {
     static func message(shortcut: String, otherAction: String) -> String {
         "\(shortcut) is already used by \(otherAction.lowercased())."
@@ -204,9 +379,15 @@ class AppSettings: ObservableObject {
         static let recordAudio = "recordAudio"
         static let audioSource = "audioSource"
         static let audioDeviceID = "audioDeviceID"
+        static let audioDeviceName = "audioDeviceName"
+        static let micVolume = "micVolume"
+        static let systemAudioVolume = "systemAudioVolume"
+        static let keepSeparateAudioTracks = "keepSeparateAudioTracks"
         static let recordCamera = "recordCamera"
         static let cameraDeviceID = "cameraDeviceID"
+        static let cameraDeviceName = "cameraDeviceName"
         static let cameraPosition = "cameraPosition"
+        static let cameraOverlayNormalizedOrigin = "cameraOverlayNormalizedOrigin"
         static let cameraSize = "cameraSize"
         static let cameraSizeFraction = "cameraSizeFraction"
         static let cameraShape = "cameraShape"
@@ -216,6 +397,7 @@ class AppSettings: ObservableObject {
         static let recentRecordings = "recentRecordings"
         static let playSoundCues = "playSoundCues"
         static let rememberedTarget = "rememberedTarget"
+        static let customProfiles = "customProfiles"
     }
 
     private func persist(_ value: Any?, key: String) {
@@ -235,7 +417,7 @@ class AppSettings: ObservableObject {
         return movies.appendingPathComponent("Reel", isDirectory: true)
     }
 
-    private static func isWritableDirectory(_ url: URL) -> Bool {
+    private nonisolated static func isWritableDirectory(_ url: URL) -> Bool {
         if FileManager.default.fileExists(atPath: url.path(percentEncoded: false)) {
             var isDirectory = ObjCBool(false)
             guard FileManager.default.fileExists(atPath: url.path(percentEncoded: false), isDirectory: &isDirectory),
@@ -314,8 +496,53 @@ class AppSettings: ObservableObject {
 
     @Published var outputDirectory: URL {
         didSet {
+            unavailableOutputDirectory = nil
             persist(outputDirectory.path(percentEncoded: false), key: DefaultsKey.outputDirectory)
         }
+    }
+
+    /// Non-nil when the user's persisted custom output directory was
+    /// unavailable (for example, an unmounted external drive) so the in-memory
+    /// fallback can be shown without overwriting UserDefaults.
+    @Published private(set) var unavailableOutputDirectory: URL?
+
+    var outputDirectoryFallbackWarning: String? {
+        effectiveOutputDirectory().fallbackWarning
+    }
+
+    /// Resolves the directory to write to right now. If the user's configured
+    /// folder is unavailable, falls back to `~/Movies/Reel` without mutating
+    /// UserDefaults and returns a human-readable warning.
+    func effectiveOutputDirectory(
+        isWritable: (URL) -> Bool = AppSettings.isWritableDirectory
+    ) -> (url: URL, fallbackWarning: String?) {
+        let fallback = Self.defaultOutputDirectory()
+        if let unavailable = unavailableOutputDirectory {
+            if isWritable(unavailable) {
+                return (unavailable, nil)
+            }
+            return (
+                fallback,
+                OutputDirectoryFallbackLogic.warningMessage(
+                    unavailableURL: unavailable,
+                    fallbackURL: fallback
+                )
+            )
+        }
+        if isWritable(outputDirectory) {
+            return (outputDirectory, nil)
+        }
+        return (
+            fallback,
+            OutputDirectoryFallbackLogic.warningMessage(
+                unavailableURL: outputDirectory,
+                fallbackURL: fallback
+            )
+        )
+    }
+
+    func resetOutputDirectoryToDefault() {
+        outputDirectory = Self.defaultOutputDirectory()
     }
 
     @Published var askWhereToSave: Bool {
@@ -458,7 +685,57 @@ class AppSettings: ObservableObject {
     }
 
     @Published var audioDeviceID: String? {
-        didSet { persist(audioDeviceID, key: DefaultsKey.audioDeviceID) }
+        didSet {
+            persist(audioDeviceID, key: DefaultsKey.audioDeviceID)
+            if let audioDeviceID {
+                if let device = availableAudioDevices.first(where: { $0.uniqueID == audioDeviceID }) {
+                    audioDeviceName = device.localizedName
+                }
+            } else {
+                audioDeviceName = nil
+            }
+        }
+    }
+
+    @Published var audioDeviceName: String? {
+        didSet { persist(audioDeviceName, key: DefaultsKey.audioDeviceName) }
+    }
+
+    static func sanitizedAudioVolume(_ volume: Double) -> Double {
+        guard volume.isFinite else { return 1.0 }
+        return min(max(volume, 0.0), 2.0)
+    }
+
+    /// Relative gain (0.0...2.0, default 1.0) applied to the microphone track
+    /// when mixing dual-source audio into a single track.
+    @Published var micVolume: Double {
+        didSet {
+            let sanitized = Self.sanitizedAudioVolume(micVolume)
+            if sanitized != micVolume {
+                micVolume = sanitized
+                return
+            }
+            persist(micVolume, key: DefaultsKey.micVolume)
+        }
+    }
+
+    /// Relative gain (0.0...2.0, default 1.0) applied to the system audio track
+    /// when mixing dual-source audio into a single track.
+    @Published var systemAudioVolume: Double {
+        didSet {
+            let sanitized = Self.sanitizedAudioVolume(systemAudioVolume)
+            if sanitized != systemAudioVolume {
+                systemAudioVolume = sanitized
+                return
+            }
+            persist(systemAudioVolume, key: DefaultsKey.systemAudioVolume)
+        }
+    }
+
+    /// When true, dual-source recordings keep microphone and system audio on
+    /// separate MP4 tracks instead of mixing them down after recording.
+    @Published var keepSeparateAudioTracks: Bool {
+        didSet { persist(keepSeparateAudioTracks, key: DefaultsKey.keepSeparateAudioTracks) }
     }
 
     @Published var recordCamera: Bool {
@@ -466,11 +743,69 @@ class AppSettings: ObservableObject {
     }
 
     @Published var cameraDeviceID: String? {
-        didSet { persist(cameraDeviceID, key: DefaultsKey.cameraDeviceID) }
+        didSet {
+            persist(cameraDeviceID, key: DefaultsKey.cameraDeviceID)
+            if let cameraDeviceID {
+                if let device = availableCameras.first(where: { $0.uniqueID == cameraDeviceID }) {
+                    cameraDeviceName = device.localizedName
+                }
+            } else {
+                cameraDeviceName = nil
+            }
+        }
+    }
+
+    @Published var cameraDeviceName: String? {
+        didSet { persist(cameraDeviceName, key: DefaultsKey.cameraDeviceName) }
     }
 
     @Published var cameraPosition: CameraOverlayPosition {
-        didSet { persist(cameraPosition.rawValue, key: DefaultsKey.cameraPosition) }
+        didSet {
+            persist(cameraPosition.rawValue, key: DefaultsKey.cameraPosition)
+            if cameraOverlayNormalizedOrigin != nil {
+                cameraOverlayNormalizedOrigin = nil
+            }
+        }
+    }
+
+    /// Custom normalized (0...1, bottom-left origin) position persisted when
+    /// the user drags the camera overlay away from a corner preset. Cleared
+    /// when the user picks a corner preset in Settings.
+    @Published var cameraOverlayNormalizedOrigin: CGPoint? {
+        didSet {
+            guard let origin = cameraOverlayNormalizedOrigin else {
+                defaults.removeObject(forKey: DefaultsKey.cameraOverlayNormalizedOrigin)
+                return
+            }
+            let sanitized = Self.sanitizedNormalizedOrigin(origin)
+            if sanitized != origin {
+                cameraOverlayNormalizedOrigin = sanitized
+                return
+            }
+            defaults.set([Double(sanitized.x), Double(sanitized.y)], forKey: DefaultsKey.cameraOverlayNormalizedOrigin)
+        }
+    }
+
+    static func sanitizedNormalizedOrigin(_ point: CGPoint) -> CGPoint {
+        let x = point.x.isFinite ? min(max(point.x, 0), 1) : 1
+        let y = point.y.isFinite ? min(max(point.y, 0), 1) : 0
+        return CGPoint(x: x, y: y)
+    }
+
+    var effectiveCameraNormalizedOrigin: (x: CGFloat, y: CGFloat) {
+        if let custom = cameraOverlayNormalizedOrigin {
+            return (x: custom.x, y: custom.y)
+        }
+        return cameraPosition.normalizedCoordinates
+    }
+
+    private static func loadNormalizedOrigin(from defaults: UserDefaults) -> CGPoint? {
+        guard let values = defaults.array(forKey: DefaultsKey.cameraOverlayNormalizedOrigin) as? [Double],
+            values.count == 2,
+            values[0].isFinite,
+            values[1].isFinite
+        else { return nil }
+        return sanitizedNormalizedOrigin(CGPoint(x: values[0], y: values[1]))
     }
 
     /// Camera overlay width as a fraction of the recording width. The single
@@ -569,7 +904,108 @@ class AppSettings: ObservableObject {
             .filter { FileManager.default.fileExists(atPath: $0.path(percentEncoded: false)) }
     }
 
-    enum AudioSource: String, StoredAppSetting {
+    @Published var customProfiles: [RecordingProfile] {
+        didSet {
+            do {
+                let data = try JSONEncoder().encode(customProfiles)
+                defaults.set(data, forKey: DefaultsKey.customProfiles)
+            } catch {
+                logger.warning("Failed to persist custom profiles: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private static func loadCustomProfiles(from defaults: UserDefaults) -> [RecordingProfile] {
+        guard let data = defaults.data(forKey: DefaultsKey.customProfiles) else { return [] }
+        do {
+            return try JSONDecoder().decode([RecordingProfile].self, from: data)
+                .map { profile in
+                    var sanitized = profile
+                    sanitized.isBuiltIn = false
+                    sanitized.frameRate = Self.sanitizedFrameRate(profile.frameRate)
+                    sanitized.countdownDuration = Self.sanitizedCountdownDuration(profile.countdownDuration)
+                    return sanitized
+                }
+        } catch {
+            logger.warning("Failed to decode custom profiles: \(error.localizedDescription)")
+            return []
+        }
+    }
+
+    var allProfiles: [RecordingProfile] {
+        RecordingProfile.builtInProfiles + customProfiles
+    }
+
+    /// Returns the first profile whose fields match the current settings, or
+    /// nil when the user has customized settings outside any saved preset.
+    var matchingProfile: RecordingProfile? {
+        allProfiles.first { profile in
+            profile.videoResolution == videoResolution
+                && profile.frameRate == frameRate
+                && profile.videoCodec == videoCodec
+                && profile.videoQuality == videoQuality
+                && profile.recordAudio == recordAudio
+                && profile.audioSource == audioSource
+                && profile.recordCamera == recordCamera
+                && profile.showCursor == showCursor
+                && profile.highlightClicks == highlightClicks
+                && profile.frameWindowRecordings == frameWindowRecordings
+                && profile.countdownDuration == countdownDuration
+        }
+    }
+
+    func applyProfile(_ profile: RecordingProfile) {
+        videoResolution = profile.videoResolution
+        frameRate = profile.frameRate
+        videoCodec = profile.videoCodec
+        videoQuality = profile.videoQuality
+        recordAudio = profile.recordAudio
+        audioSource = profile.audioSource
+        recordCamera = profile.recordCamera
+        showCursor = profile.showCursor
+        highlightClicks = profile.highlightClicks
+        frameWindowRecordings = profile.frameWindowRecordings
+        countdownDuration = profile.countdownDuration
+    }
+
+    @discardableResult
+    func saveCurrentAsProfile(named rawName: String) -> RecordingProfile? {
+        let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        let existingIndex = customProfiles.firstIndex {
+            $0.name.localizedCaseInsensitiveCompare(trimmed) == .orderedSame
+        }
+        let id = existingIndex.map { customProfiles[$0].id } ?? "custom.\(UUID().uuidString)"
+        let profile = RecordingProfile(
+            id: id,
+            name: trimmed,
+            isBuiltIn: false,
+            videoResolution: videoResolution,
+            frameRate: frameRate,
+            videoCodec: videoCodec,
+            videoQuality: videoQuality,
+            recordAudio: recordAudio,
+            audioSource: audioSource,
+            recordCamera: recordCamera,
+            showCursor: showCursor,
+            highlightClicks: highlightClicks,
+            frameWindowRecordings: frameWindowRecordings,
+            countdownDuration: countdownDuration
+        )
+        if let existingIndex {
+            customProfiles[existingIndex] = profile
+        } else {
+            customProfiles.append(profile)
+        }
+        return profile
+    }
+
+    func deleteCustomProfile(id: String) {
+        customProfiles.removeAll { $0.id == id && !$0.isBuiltIn }
+    }
+
+    enum AudioSource: String, StoredAppSetting, Codable {
         case microphone
         case systemAudio
         case microphoneAndSystemAudio
@@ -659,15 +1095,34 @@ class AppSettings: ObservableObject {
     }
 
     enum TextOverlayPosition: String, StoredAppSetting {
+        case topLeft
         case top
+        case topRight
         case center
+        case bottomLeft
         case bottom
+        case bottomRight
 
         var displayName: String {
             switch self {
-            case .top: return "Top"
+            case .topLeft: return "Top Left"
+            case .top: return "Top Center"
+            case .topRight: return "Top Right"
             case .center: return "Center"
-            case .bottom: return "Bottom"
+            case .bottomLeft: return "Bottom Left"
+            case .bottom: return "Bottom Center"
+            case .bottomRight: return "Bottom Right"
+            }
+        }
+
+        /// Older builds persisted the display labels "Top" and "Bottom".
+        static func fromStored(_ stored: String?) -> TextOverlayPosition? {
+            guard let stored else { return nil }
+            switch stored {
+            case "Top": return .top
+            case "Bottom": return .bottom
+            default:
+                return Self(rawValue: stored) ?? allCases.first { $0.displayName == stored }
             }
         }
     }
@@ -693,6 +1148,26 @@ class AppSettings: ObservableObject {
         return availableAudioDevices.first { $0.uniqueID == id }
     }
 
+    /// Resolves the microphone to capture, falling back to the system default
+    /// with a non-blocking warning when a saved external mic is disconnected.
+    func resolvedAudioDevice() -> (device: AVCaptureDevice?, warning: String?) {
+        if let selected = selectedAudioDevice {
+            return (selected, nil)
+        }
+        guard audioDeviceID != nil else { return (nil, nil) }
+        guard let fallback = AVCaptureDevice.default(for: .audio) else {
+            return (nil, nil)
+        }
+        return (
+            fallback,
+            DeviceFallbackLogic.fallbackWarning(
+                missingName: audioDeviceName,
+                fallbackName: fallback.localizedName,
+                kind: "microphone"
+            )
+        )
+    }
+
     var availableCameras: [AVCaptureDevice] {
         // Deployment target is macOS 26, so .deskViewCamera (macOS 13) and
         // .continuityCamera (macOS 14) are always available.
@@ -711,6 +1186,26 @@ class AppSettings: ObservableObject {
             return AVCaptureDevice.default(for: .video)
         }
         return availableCameras.first { $0.uniqueID == id }
+    }
+
+    /// Resolves the camera to capture, falling back to the system default with
+    /// a non-blocking warning when a saved external camera is disconnected.
+    func resolvedCameraDevice() -> (device: AVCaptureDevice?, warning: String?) {
+        if let selected = selectedCamera {
+            return (selected, nil)
+        }
+        guard cameraDeviceID != nil else { return (nil, nil) }
+        guard let fallback = AVCaptureDevice.default(for: .video) else {
+            return (nil, nil)
+        }
+        return (
+            fallback,
+            DeviceFallbackLogic.fallbackWarning(
+                missingName: cameraDeviceName,
+                fallbackName: fallback.localizedName,
+                kind: "camera"
+            )
+        )
     }
 
     enum WindowBackground: String, StoredAppSetting {
@@ -752,7 +1247,7 @@ class AppSettings: ObservableObject {
         }
     }
 
-    enum VideoCodec: String, StoredAppSetting {
+    enum VideoCodec: String, StoredAppSetting, Codable {
         case h264
         case hevc
 
@@ -792,28 +1287,28 @@ class AppSettings: ObservableObject {
     /// Caps the recorded height. A Retina display captured natively produces
     /// an unusually large, oddly sized file; most demos are shown at 1080p or
     /// less, and the smaller frame is cheaper to encode as well.
-    enum VideoResolution: String, StoredAppSetting {
-        case native
+    enum VideoResolution: String, StoredAppSetting, Codable {
         case p720
         case p1080
         case p1440
+        case native
 
         var displayName: String {
             switch self {
-            case .native: return "Native (full detail)"
             case .p720: return "720p"
             case .p1080: return "1080p"
             case .p1440: return "1440p"
+            case .native: return "Native (full detail)"
             }
         }
 
         /// Maximum output height in pixels, or nil to keep the source size.
         var maxHeight: CGFloat? {
             switch self {
-            case .native: return nil
             case .p720: return 720
             case .p1080: return 1080
             case .p1440: return 1440
+            case .native: return nil
             }
         }
     }
@@ -821,7 +1316,7 @@ class AppSettings: ObservableObject {
     /// Named for what each level produces. The encoder targets a quality
     /// rather than a bitrate, so file size follows the frame size and how
     /// much changes on screen.
-    enum VideoQuality: String, StoredAppSetting {
+    enum VideoQuality: String, StoredAppSetting, Codable {
         case low
         case medium
         case high
@@ -1032,12 +1527,15 @@ class AppSettings: ObservableObject {
             let candidate = URL(fileURLWithPath: path, isDirectory: true)
             if Self.isWritableDirectory(candidate) {
                 self.outputDirectory = candidate
+                self.unavailableOutputDirectory = nil
             } else {
                 logger.warning("Stored outputDirectory is currently unwritable, using default in memory: \(path)")
                 self.outputDirectory = Self.defaultOutputDirectory()
+                self.unavailableOutputDirectory = candidate
             }
         } else {
             self.outputDirectory = Self.defaultOutputDirectory()
+            self.unavailableOutputDirectory = nil
         }
 
         self.askWhereToSave = defaults.bool(forKey: DefaultsKey.askWhereToSave)
@@ -1071,11 +1569,19 @@ class AppSettings: ObservableObject {
         self.recordAudio = defaults.bool(forKey: DefaultsKey.recordAudio)
         self.audioSource = AudioSource.fromStored(defaults.string(forKey: DefaultsKey.audioSource)) ?? .microphone
         self.audioDeviceID = defaults.string(forKey: DefaultsKey.audioDeviceID)
+        self.audioDeviceName = defaults.string(forKey: DefaultsKey.audioDeviceName)
+        self.micVolume = Self.sanitizedAudioVolume(defaults.object(forKey: DefaultsKey.micVolume) as? Double ?? 1.0)
+        self.systemAudioVolume = Self.sanitizedAudioVolume(
+            defaults.object(forKey: DefaultsKey.systemAudioVolume) as? Double ?? 1.0
+        )
+        self.keepSeparateAudioTracks = defaults.bool(forKey: DefaultsKey.keepSeparateAudioTracks)
 
         self.recordCamera = defaults.bool(forKey: DefaultsKey.recordCamera)
         self.cameraDeviceID = defaults.string(forKey: DefaultsKey.cameraDeviceID)
+        self.cameraDeviceName = defaults.string(forKey: DefaultsKey.cameraDeviceName)
         self.cameraPosition =
             CameraOverlayPosition.fromStored(defaults.string(forKey: DefaultsKey.cameraPosition)) ?? .bottomRight
+        self.cameraOverlayNormalizedOrigin = Self.loadNormalizedOrigin(from: defaults)
         if let storedFraction = defaults.object(forKey: DefaultsKey.cameraSizeFraction) as? Double {
             self.cameraSizeFraction = Self.sanitizedCameraSizeFraction(storedFraction)
         } else {
@@ -1088,7 +1594,7 @@ class AppSettings: ObservableObject {
         self.textOverlayEnabled = defaults.bool(forKey: DefaultsKey.textOverlayEnabled)
         self.textOverlayText = defaults.string(forKey: DefaultsKey.textOverlayText) ?? ""
         self.textOverlayPosition =
-            TextOverlayPosition.fromStored(defaults.string(forKey: DefaultsKey.textOverlayPosition)) ?? .center
+            TextOverlayPosition.fromStored(defaults.string(forKey: DefaultsKey.textOverlayPosition)) ?? .bottomRight
 
         self.recentRecordingPaths = RecentRecordingsLogic.normalizedPaths(
             defaults.stringArray(forKey: DefaultsKey.recentRecordings) ?? [],
@@ -1096,6 +1602,7 @@ class AppSettings: ObservableObject {
             fileExists: FileManager.default.fileExists(atPath:)
         )
         self.rememberedTarget = Self.loadRememberedTarget(from: defaults)
+        self.customProfiles = Self.loadCustomProfiles(from: defaults)
     }
 
     private func updateLaunchAtLogin() {

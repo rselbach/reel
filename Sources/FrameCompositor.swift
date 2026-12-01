@@ -61,6 +61,25 @@ enum TextOverlayLayout {
         )
     }
 
+    static func xOffset(
+        screenWidth: CGFloat,
+        overlayWidth: CGFloat,
+        margin: CGFloat,
+        position: AppSettings.TextOverlayPosition
+    ) -> CGFloat {
+        let rawOffset: CGFloat
+        switch position {
+        case .topLeft, .bottomLeft:
+            rawOffset = margin
+        case .top, .center, .bottom:
+            rawOffset = (screenWidth - overlayWidth) / 2
+        case .topRight, .bottomRight:
+            rawOffset = screenWidth - overlayWidth - margin
+        }
+
+        return min(max(margin, rawOffset), max(margin, screenWidth - overlayWidth - margin))
+    }
+
     static func yOffset(
         screenHeight: CGFloat,
         overlayHeight: CGFloat,
@@ -69,15 +88,138 @@ enum TextOverlayLayout {
     ) -> CGFloat {
         let rawOffset: CGFloat
         switch position {
-        case .top:
+        case .topLeft, .top, .topRight:
             rawOffset = screenHeight - overlayHeight - margin
         case .center:
             rawOffset = (screenHeight - overlayHeight) / 2
-        case .bottom:
+        case .bottomLeft, .bottom, .bottomRight:
             rawOffset = margin
         }
 
         return min(max(margin, rawOffset), max(margin, screenHeight - overlayHeight - margin))
+    }
+}
+
+/// Maps ScreenCaptureKit's `contentRect` (or aspect-fit fallback) into Core
+/// Image bottom-left pixel coordinates inside the capture buffer so overlays,
+/// click highlights, window framing, and cursor metadata stay aligned if a
+/// recorded window changes aspect ratio mid-take.
+enum CaptureContentRectLogic {
+    static func activeSubRect(
+        contentRect: CGRect?,
+        scaleFactor: CGFloat?,
+        bufferSize: CGSize
+    ) -> CGRect {
+        let fullRect = CGRect(origin: .zero, size: bufferSize)
+        guard bufferSize.width > 0, bufferSize.height > 0, let rawRect = contentRect else {
+            return fullRect
+        }
+        guard rawRect.width > 0, rawRect.height > 0,
+            rawRect.origin.x.isFinite, rawRect.origin.y.isFinite,
+            rawRect.width.isFinite, rawRect.height.isFinite
+        else {
+            return fullRect
+        }
+
+        let topLeftRect: CGRect
+        if let scale = scaleFactor, scale.isFinite, scale > 0 {
+            let scaled = CGRect(
+                x: rawRect.origin.x * scale,
+                y: rawRect.origin.y * scale,
+                width: rawRect.width * scale,
+                height: rawRect.height * scale
+            )
+            if scaled.maxX <= bufferSize.width + 1.5, scaled.maxY <= bufferSize.height + 1.5 {
+                topLeftRect = scaled
+            } else {
+                topLeftRect = rawRect
+            }
+        } else {
+            topLeftRect = rawRect
+        }
+
+        // Convert top-left origin (ScreenCaptureKit) to bottom-left origin (Core Image).
+        let bottomLeft = CGRect(
+            x: topLeftRect.origin.x,
+            y: bufferSize.height - (topLeftRect.origin.y + topLeftRect.height),
+            width: topLeftRect.width,
+            height: topLeftRect.height
+        )
+        let clamped = bottomLeft.intersection(fullRect)
+        guard !clamped.isNull, clamped.width >= 2, clamped.height >= 2 else {
+            return fullRect
+        }
+
+        // Treat sub-pixel rounding differences as full-frame to avoid pointless cropping.
+        if abs(clamped.minX) <= 1, abs(clamped.minY) <= 1,
+            abs(clamped.width - bufferSize.width) <= 1,
+            abs(clamped.height - bufferSize.height) <= 1
+        {
+            return fullRect
+        }
+
+        return CGRect(
+            x: clamped.minX.rounded(),
+            y: clamped.minY.rounded(),
+            width: min(bufferSize.width - clamped.minX.rounded(), clamped.width.rounded()),
+            height: min(bufferSize.height - clamped.minY.rounded(), clamped.height.rounded())
+        )
+    }
+
+    static func aspectFitSubRect(sourceSize: CGSize, in bufferSize: CGSize) -> CGRect {
+        let fullRect = CGRect(origin: .zero, size: bufferSize)
+        guard sourceSize.width > 0, sourceSize.height > 0,
+            bufferSize.width > 0, bufferSize.height > 0
+        else {
+            return fullRect
+        }
+
+        let scale = min(bufferSize.width / sourceSize.width, bufferSize.height / sourceSize.height)
+        let fittedWidth = min(bufferSize.width, (sourceSize.width * scale).rounded())
+        let fittedHeight = min(bufferSize.height, (sourceSize.height * scale).rounded())
+        let originX = ((bufferSize.width - fittedWidth) / 2).rounded()
+        let originY = ((bufferSize.height - fittedHeight) / 2).rounded()
+        return CGRect(x: originX, y: originY, width: fittedWidth, height: fittedHeight)
+    }
+
+    static func framedContentOrigin(activeContentSize: CGSize, canvasSize: CGSize) -> CGPoint {
+        CGPoint(
+            x: ((canvasSize.width - activeContentSize.width) / 2).rounded(),
+            y: ((canvasSize.height - activeContentSize.height) / 2).rounded()
+        )
+    }
+
+    static func cursorOutputPosition(
+        contentPosition: CGPoint?,
+        activeContentRect: CGRect,
+        bufferSize: CGSize,
+        windowFrame: FrameCompositor.WindowFrame?
+    ) -> CursorTimeline.Position? {
+        guard let contentPosition,
+            contentPosition.x.isFinite, contentPosition.y.isFinite,
+            activeContentRect.width > 0, activeContentRect.height > 0
+        else { return nil }
+
+        if let windowFrame {
+            guard windowFrame.canvasSize.width > 0, windowFrame.canvasSize.height > 0 else { return nil }
+            let isFullBuffer =
+                abs(activeContentRect.width - bufferSize.width) <= 1
+                && abs(activeContentRect.height - bufferSize.height) <= 1
+            let origin =
+                isFullBuffer
+                ? windowFrame.contentOrigin
+                : framedContentOrigin(activeContentSize: activeContentRect.size, canvasSize: windowFrame.canvasSize)
+            return CursorTimeline.Position(
+                x: (origin.x + contentPosition.x * activeContentRect.width) / windowFrame.canvasSize.width,
+                y: (origin.y + contentPosition.y * activeContentRect.height) / windowFrame.canvasSize.height
+            )
+        }
+
+        guard bufferSize.width > 0, bufferSize.height > 0 else { return nil }
+        return CursorTimeline.Position(
+            x: (activeContentRect.minX + contentPosition.x * activeContentRect.width) / bufferSize.width,
+            y: (activeContentRect.minY + contentPosition.y * activeContentRect.height) / bufferSize.height
+        )
     }
 }
 
@@ -261,34 +403,69 @@ final class FrameCompositor: @unchecked Sendable {
         text: TextOverlay?,
         click: ClickHighlight?,
         windowFrame: WindowFrame?,
-        bufferPool: CVPixelBufferPool?
+        bufferPool: CVPixelBufferPool?,
+        activeContentRect: CGRect? = nil
     ) -> CVPixelBuffer? {
         let screenImage = CIImage(cvPixelBuffer: screenBuffer)
-        let contentSize = CGSize(
+        let bufferSize = CGSize(
             width: CGFloat(CVPixelBufferGetWidth(screenBuffer)),
             height: CGFloat(CVPixelBufferGetHeight(screenBuffer))
         )
+        let fullBufferRect = CGRect(origin: .zero, size: bufferSize)
+        let resolvedActiveRect: CGRect
+        if let activeContentRect {
+            let clamped = activeContentRect.intersection(fullBufferRect)
+            resolvedActiveRect =
+                (!clamped.isNull && clamped.width >= 2 && clamped.height >= 2) ? clamped : fullBufferRect
+        } else {
+            resolvedActiveRect = fullBufferRect
+        }
 
         // Everything positioned over the capture — the camera bubble, click
         // marks, the caption — is laid out against the content rect, so it
-        // lands in the same place whether or not the window is framed.
+        // lands in the same place whether or not the window is framed or
+        // letterboxed after a mid-take aspect-ratio resize.
         let contentRect: CGRect
         let outputSize: CGSize
         var composited: CIImage
         var didComposite = false
 
         if let windowFrame {
-            guard let framed = makeFramedContent(screenImage, contentSize: contentSize, frame: windowFrame) else {
+            let isSubRect =
+                abs(resolvedActiveRect.width - bufferSize.width) > 1
+                || abs(resolvedActiveRect.height - bufferSize.height) > 1
+            let croppedImage = isSubRect ? screenImage.cropped(to: resolvedActiveRect) : screenImage
+            let framedOrigin =
+                isSubRect
+                ? CaptureContentRectLogic.framedContentOrigin(
+                    activeContentSize: resolvedActiveRect.size,
+                    canvasSize: windowFrame.canvasSize
+                )
+                : windowFrame.contentOrigin
+            let effectiveFrame = WindowFrame(
+                canvasSize: windowFrame.canvasSize,
+                contentOrigin: framedOrigin,
+                cornerRadius: windowFrame.cornerRadius,
+                shadowBlur: windowFrame.shadowBlur,
+                background: windowFrame.background
+            )
+            guard
+                let framed = makeFramedContent(
+                    croppedImage,
+                    contentSize: resolvedActiveRect.size,
+                    frame: effectiveFrame
+                )
+            else {
                 return nil
             }
             composited = framed
-            contentRect = CGRect(origin: windowFrame.contentOrigin, size: contentSize)
+            contentRect = CGRect(origin: framedOrigin, size: resolvedActiveRect.size)
             outputSize = windowFrame.canvasSize
             didComposite = true
         } else {
             composited = screenImage
-            contentRect = CGRect(origin: .zero, size: contentSize)
-            outputSize = contentSize
+            contentRect = resolvedActiveRect
+            outputSize = bufferSize
         }
 
         if let camera {
@@ -628,7 +805,12 @@ final class FrameCompositor: @unchecked Sendable {
         }
 
         let margin = max(24, min(screenWidth, screenHeight) * 0.04)
-        let xOffset = (screenWidth - baseImage.extent.width) / 2
+        let xOffset = TextOverlayLayout.xOffset(
+            screenWidth: screenWidth,
+            overlayWidth: baseImage.extent.width,
+            margin: margin,
+            position: position
+        )
         let yOffset = TextOverlayLayout.yOffset(
             screenHeight: screenHeight,
             overlayHeight: baseImage.extent.height,

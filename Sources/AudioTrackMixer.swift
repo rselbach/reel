@@ -14,10 +14,22 @@ private let logger = Logger(
 /// the first audio track of an MP4. Video and cursor metadata are copied
 /// untouched; only the audio is decoded and encoded again.
 enum AudioTrackMixer {
+    struct MixOptions: Equatable, Sendable {
+        var microphoneVolume: Float = 1.0
+        var systemAudioVolume: Float = 1.0
+
+        static let `default` = MixOptions()
+
+        var needsGainAdjustment: Bool {
+            abs(microphoneVolume - 1.0) > 0.001 || abs(systemAudioVolume - 1.0) > 0.001
+        }
+    }
+
     enum MixError: LocalizedError {
         case cannotAddTrack(AVMediaType)
         case cannotRead(Error?)
         case cannotWrite(Error?)
+        case insufficientDiskSpace(requiredBytes: Int64, availableBytes: Int64)
 
         var errorDescription: String? {
             switch self {
@@ -27,8 +39,24 @@ enum AudioTrackMixer {
                 return "The recording could not be read: \(error?.localizedDescription ?? "unknown error")"
             case .cannotWrite(let error):
                 return "The mixed recording could not be written: \(error?.localizedDescription ?? "unknown error")"
+            case .insufficientDiskSpace(let requiredBytes, let availableBytes):
+                let available = ByteCountFormatter.string(fromByteCount: max(0, availableBytes), countStyle: .file)
+                let required = ByteCountFormatter.string(fromByteCount: max(0, requiredBytes), countStyle: .file)
+                return
+                    "Not enough free disk space to combine audio tracks (\(available) available, \(required) needed). The separate audio tracks were kept."
             }
         }
+    }
+
+    /// Mixdown duplicates the MP4 beside the original before atomic
+    /// replacement, so require at least 2× the file size in free disk space.
+    static func requiredFreeSpaceBytes(forFileSize fileSize: Int64) -> Int64 {
+        max(0, fileSize) * 2
+    }
+
+    static func hasSufficientDiskSpace(fileSize: Int64, availableBytes: Int64?) -> Bool {
+        guard let availableBytes else { return true }
+        return availableBytes >= requiredFreeSpaceBytes(forFileSize: fileSize)
     }
 
     /// The mix is decoded at the system audio's own rate and layout.
@@ -57,10 +85,26 @@ enum AudioTrackMixer {
     /// nothing when there is at most one audio track. The original is only
     /// replaced once the mixed file is complete.
     @discardableResult
-    static func mixAudioTracks(at url: URL) async throws -> FileReplacementWarning? {
+    static func mixAudioTracks(
+        at url: URL,
+        options: MixOptions = .default,
+        availableCapacity: (URL) -> Int64? = { RecordingFileStore.availableCapacity(at: $0) }
+    ) async throws -> FileReplacementWarning? {
         let asset = AVURLAsset(url: url)
         let audioTracks = try await asset.loadTracks(withMediaType: .audio)
         guard audioTracks.count > 1 else { return nil }
+
+        let fileSize =
+            (try? FileManager.default.attributesOfItem(atPath: url.path(percentEncoded: false))[.size] as? NSNumber)?
+            .int64Value ?? 0
+        if let freeBytes = availableCapacity(url.deletingLastPathComponent()),
+            !hasSufficientDiskSpace(fileSize: fileSize, availableBytes: freeBytes)
+        {
+            throw MixError.insufficientDiskSpace(
+                requiredBytes: requiredFreeSpaceBytes(forFileSize: fileSize),
+                availableBytes: freeBytes
+            )
+        }
 
         let mixedURL = ExportFileNaming.temporaryURL(for: url)
         defer {
@@ -95,6 +139,19 @@ enum AudioTrackMixer {
         }
 
         let mixOutput = AVAssetReaderAudioMixOutput(audioTracks: audioTracks, audioSettings: mixSettings)
+        if options.needsGainAdjustment {
+            let audioMix = AVMutableAudioMix()
+            var inputParams: [AVMutableAudioMixInputParameters] = []
+            for (index, track) in audioTracks.enumerated() {
+                let params = AVMutableAudioMixInputParameters(track: track)
+                let rawVolume = index == 0 ? options.microphoneVolume : options.systemAudioVolume
+                let clampedVolume = rawVolume.isFinite ? min(max(rawVolume, 0), 2) : 1.0
+                params.setVolume(clampedVolume, at: .zero)
+                inputParams.append(params)
+            }
+            audioMix.inputParameters = inputParams
+            mixOutput.audioMix = audioMix
+        }
         let audioInput = AVAssetWriterInput(mediaType: .audio, outputSettings: encodedSettings)
         try connect(mixOutput, to: audioInput, reader: reader, writer: writer, mediaType: .audio)
         pipes.append(Pipe(reader: reader, writer: writer, output: mixOutput, input: audioInput))

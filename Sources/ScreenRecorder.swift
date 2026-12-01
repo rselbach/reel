@@ -56,6 +56,41 @@ enum RecordingSourceError: LocalizedError, Equatable {
     }
 }
 
+/// Translates raw ScreenCaptureKit errors (`SCStreamErrorDomain`) into
+/// clear, user-facing descriptions.
+enum ScreenCaptureErrorTranslator {
+    static func userMessage(for error: Error) -> String {
+        let nsError = error as NSError
+        guard nsError.domain == SCStreamErrorDomain,
+            let code = SCStreamError.Code(rawValue: nsError.code)
+        else {
+            return error.localizedDescription
+        }
+
+        switch code {
+        case .userDeclined:
+            return
+                "Screen recording permission was denied. Enable Reel in System Settings → Privacy & Security → Screen & System Audio Recording."
+        case .userStopped:
+            return "Recording was stopped by macOS."
+        case .noDisplayList, .noWindowList, .noCaptureSource:
+            return "The selected display or window is no longer available."
+        case .failedToStart:
+            return "macOS could not start screen capture. Try selecting the target again."
+        case .failedApplicationConnectionInterrupted, .failedApplicationConnectionInvalid:
+            return "The recorded window or app closed."
+        case .systemStoppedStream:
+            return "macOS stopped the recording (the screen may have locked or the display disconnected)."
+        case .attemptToStartStreamState, .attemptToStopStreamState:
+            return "The screen capture stream was in an unexpected state."
+        case .failedToStartAudioCapture:
+            return "System audio capture could not start."
+        default:
+            return error.localizedDescription
+        }
+    }
+}
+
 /// Cuts paused stretches out of the output timeline. Pause and resume are
 /// stamped on the capture clock when they are pressed. ScreenCaptureKit
 /// delivers frames only when the screen changes, so timing the cut from frame
@@ -241,14 +276,19 @@ struct RecordingOptions {
     var recordAudio: Bool
     var audioSource: AppSettings.AudioSource
     var audioDevice: AVCaptureDevice?
+    var micVolume: Float = 1.0
+    var systemAudioVolume: Float = 1.0
+    var keepSeparateAudioTracks: Bool = false
 
     var recordCamera: Bool
     var cameraDevice: AVCaptureDevice?
     var cameraShape: AppSettings.CameraOverlayShape
     var cameraPosition: AppSettings.CameraOverlayPosition
+    var cameraNormalizedOrigin: CGPoint?
     var cameraSizeFraction: CGFloat
 
     var textOverlay: TextOverlay?
+    var startupWarnings: [String] = []
 
     /// Front cameras are mirrored in the on-screen preview, so the composited
     /// output has to be mirrored too or the recording will not match what the
@@ -267,7 +307,14 @@ struct RecordingOptions {
         highlightClicks = settings.highlightClicks
         frameWindowRecordings = settings.frameWindowRecordings
         windowBackground = settings.windowBackground.fill
-        outputDirectory = settings.outputDirectory
+
+        var warnings: [String] = []
+        let resolvedOutput = settings.effectiveOutputDirectory()
+        outputDirectory = resolvedOutput.url
+        if let dirWarning = resolvedOutput.fallbackWarning {
+            warnings.append(dirWarning)
+        }
+
         askWhereToSave = settings.askWhereToSave
         openFinderAfterRecording = settings.openFinderAfterRecording
         showPreviewAfterRecording = settings.showPreviewAfterRecording
@@ -277,17 +324,38 @@ struct RecordingOptions {
 
         recordAudio = wantsAudio
         audioSource = settings.audioSource
-        audioDevice = wantsAudio ? settings.selectedAudioDevice : nil
+        if wantsAudio, settings.audioSource.capturesMicrophone {
+            let resolvedAudio = settings.resolvedAudioDevice()
+            audioDevice = resolvedAudio.device
+            if let audioWarning = resolvedAudio.warning {
+                warnings.append(audioWarning)
+            }
+        } else {
+            audioDevice = nil
+        }
+        micVolume = Float(settings.micVolume)
+        systemAudioVolume = Float(settings.systemAudioVolume)
+        keepSeparateAudioTracks = settings.keepSeparateAudioTracks
 
         recordCamera = wantsCamera
-        cameraDevice = wantsCamera ? settings.selectedCamera : nil
+        if wantsCamera {
+            let resolvedCamera = settings.resolvedCameraDevice()
+            cameraDevice = resolvedCamera.device
+            if let cameraWarning = resolvedCamera.warning {
+                warnings.append(cameraWarning)
+            }
+        } else {
+            cameraDevice = nil
+        }
         cameraShape = settings.cameraShape
         cameraPosition = settings.cameraPosition
+        cameraNormalizedOrigin = settings.cameraOverlayNormalizedOrigin
         cameraSizeFraction = settings.cameraSizeFraction
 
         textOverlay = settings.activeTextOverlayText.map {
             TextOverlay(text: $0, position: settings.textOverlayPosition)
         }
+        startupWarnings = warnings
     }
 }
 
@@ -346,6 +414,7 @@ class ScreenRecorder: NSObject, ObservableObject {
     @Published private(set) var isRecording = false {
         didSet {
             guard oldValue != isRecording else { return }
+            SettingsRuntimeState.shared.isRecording = isRecording
             onRecordingStateChanged?(isRecording)
         }
     }
@@ -370,7 +439,13 @@ class ScreenRecorder: NSObject, ObservableObject {
     @Published var selectedRegion: RecordingRegion?
     @Published var recordingMode: RecordingMode = .display
     @Published var errorMessage: String?
+    @Published var warningMessage: String?
     @Published var lastRecordedURL: URL?
+
+    /// Invoked when a non-blocking warning occurs (e.g. device disconnect
+    /// fallback or unavailable output folder fallback) so the app can display
+    /// a non-modal cue without interrupting the recording.
+    var onWarning: ((String) -> Void)?
 
     /// Invoked when a recording ends without the user asking it to (stream
     /// error or writer failure), after errorMessage and lastRecordedURL are
@@ -396,7 +471,8 @@ class ScreenRecorder: NSObject, ObservableObject {
         case .display:
             return selectedDisplay?.frame
         case .window:
-            return selectedWindow?.frame
+            guard let window = selectedWindow else { return nil }
+            return quartzWindowBounds(windowID: window.windowID) ?? window.frame
         case .region:
             guard let region = selectedRegion,
                 let display = regionDisplay(for: region)
@@ -506,6 +582,9 @@ class ScreenRecorder: NSObject, ObservableObject {
     private var microphoneAudioSettings: [String: Any]?
     private var cameraCaptureSession: AVCaptureSession?
     private var cameraOutput: AVCaptureVideoDataOutput?
+    private var activeAudioDeviceID: String?
+    private var activeCameraDeviceID: String?
+    private var captureObservers: [NSObjectProtocol] = []
     private var hasCountdownCameraPreview = false
     private var outputURL: URL?
     /// Settings snapshot for the recording currently in flight.
@@ -627,7 +706,7 @@ class ScreenRecorder: NSObject, ObservableObject {
             availableWindows = []
             captureExcludedApplications = []
             hasPermission = false
-            errorMessage = "\(failureMessage): \(error.localizedDescription)"
+            errorMessage = "\(failureMessage): \(ScreenCaptureErrorTranslator.userMessage(for: error))"
         }
     }
 
@@ -1000,13 +1079,18 @@ class ScreenRecorder: NSObject, ObservableObject {
 
             try await stream?.startCapture()
             try startCaptureSessions()
+            startCaptureSessionObservers()
             lastRecordedURL = nil
+            warningMessage = nil
             isRecording = true
             rememberCurrentTarget()
             startLowSpaceMonitor()
             startCursorSampling(frameRate: options.frameRate)
 
             errorMessage = nil
+            if !options.startupWarnings.isEmpty {
+                emitWarning(options.startupWarnings.joined(separator: " "))
+            }
             return true
         } catch {
             signalCaptureStop()
@@ -1017,7 +1101,7 @@ class ScreenRecorder: NSObject, ObservableObject {
                     logger.warning("Failed to stop capture after start failure: \(error.localizedDescription)")
                 }
             }
-            return failStart("Failed to start: \(error.localizedDescription)")
+            return failStart("Failed to start: \(ScreenCaptureErrorTranslator.userMessage(for: error))")
         }
     }
 
@@ -1233,12 +1317,18 @@ class ScreenRecorder: NSObject, ObservableObject {
 
     func beginCountdownCameraPreviewLayout(
         position: AppSettings.CameraOverlayPosition,
-        sizeFraction: CGFloat
+        sizeFraction: CGFloat,
+        customOrigin: CGPoint? = nil
     ) {
-        let initialPos = position.normalizedCoordinates
+        let initialPos: (x: CGFloat, y: CGFloat) =
+            if let customOrigin {
+                (x: customOrigin.x, y: customOrigin.y)
+            } else {
+                position.normalizedCoordinates
+            }
         withFrameLock {
-            frameState.currentCameraX = initialPos.x
-            frameState.currentCameraY = initialPos.y
+            frameState.currentCameraX = min(max(initialPos.x, 0), 1)
+            frameState.currentCameraY = min(max(initialPos.y, 0), 1)
             frameState.currentCameraSizeFraction = min(
                 max(sizeFraction, CameraOverlayResizeLogic.minFraction),
                 CameraOverlayResizeLogic.maxFraction
@@ -1250,10 +1340,15 @@ class ScreenRecorder: NSObject, ObservableObject {
     func applyCameraLayoutForRecordingStart(options: RecordingOptions) {
         let preserveCountdownLayout = hasCountdownCameraPreview && options.recordCamera
         guard !preserveCountdownLayout else { return }
-        let initialPos = options.cameraPosition.normalizedCoordinates
+        let initialPos: (x: CGFloat, y: CGFloat) =
+            if let customOrigin = options.cameraNormalizedOrigin {
+                (x: customOrigin.x, y: customOrigin.y)
+            } else {
+                options.cameraPosition.normalizedCoordinates
+            }
         withFrameLock {
-            frameState.currentCameraX = initialPos.x
-            frameState.currentCameraY = initialPos.y
+            frameState.currentCameraX = min(max(initialPos.x, 0), 1)
+            frameState.currentCameraY = min(max(initialPos.y, 0), 1)
             frameState.currentCameraSizeFraction = options.cameraSizeFraction
         }
     }
@@ -1381,16 +1476,18 @@ class ScreenRecorder: NSObject, ObservableObject {
                 "Configured output directory unavailable (\(outputDir.path(percentEncoded: false)), using fallback: \(error.localizedDescription))"
             )
             let fallback = AppSettings.defaultOutputDirectory()
-            persistSettingOutputDirectory(fallback)
-            // Keep the in-flight snapshot pointing at the directory actually
-            // being written to, so the save panel and space checks agree.
+            // Do not overwrite the user's persisted outputDirectory in
+            // UserDefaults — an unmounted external drive may come back later.
+            // Keep only the in-flight snapshot pointing at the fallback.
             activeOptions?.outputDirectory = fallback
+            emitWarning(
+                OutputDirectoryFallbackLogic.warningMessage(
+                    unavailableURL: outputDir,
+                    fallbackURL: fallback
+                )
+            )
             return try RecordingFileStore.makeOutputURL(in: fallback)
         }
-    }
-
-    private func persistSettingOutputDirectory(_ url: URL) {
-        settings.outputDirectory = url
     }
 
     private func makeVideoInput(
@@ -1590,6 +1687,7 @@ class ScreenRecorder: NSObject, ObservableObject {
 
         audioCaptureSession = session
         audioOutput = output
+        activeAudioDeviceID = device.uniqueID
         // recommendedAudioSettingsForAssetWriter requires the output to be
         // attached to a configured session; capture it now so the writer input
         // matches the actual source sample rate/channels.
@@ -1624,7 +1722,7 @@ class ScreenRecorder: NSObject, ObservableObject {
         guard cameraCaptureSession == nil else { return true }
         guard await ensureAVPermission(for: .video) else { return false }
         guard cameraCaptureSession == nil else { return true }
-        guard let device = settings.selectedCamera else { return false }
+        guard let device = settings.resolvedCameraDevice().device else { return false }
 
         do {
             try startCameraSession(device: device)
@@ -1644,7 +1742,8 @@ class ScreenRecorder: NSObject, ObservableObject {
         }
         beginCountdownCameraPreviewLayout(
             position: settings.cameraPosition,
-            sizeFraction: settings.cameraSizeFraction
+            sizeFraction: settings.cameraSizeFraction,
+            customOrigin: settings.cameraOverlayNormalizedOrigin
         )
         return true
     }
@@ -1685,6 +1784,7 @@ class ScreenRecorder: NSObject, ObservableObject {
 
         cameraCaptureSession = session
         cameraOutput = output
+        activeCameraDeviceID = device.uniqueID
     }
 
     private func finalizeRecording() async {
@@ -1715,9 +1815,16 @@ class ScreenRecorder: NSObject, ObservableObject {
         var finalURL = tempURL
         var replacementWarning: FileReplacementWarning?
 
-        if options.recordAudio, options.audioSource == .microphoneAndSystemAudio {
+        if options.recordAudio,
+            options.audioSource == .microphoneAndSystemAudio,
+            !options.keepSeparateAudioTracks
+        {
+            let mixOptions = AudioTrackMixer.MixOptions(
+                microphoneVolume: options.micVolume,
+                systemAudioVolume: options.systemAudioVolume
+            )
             do {
-                if let warning = try await AudioTrackMixer.mixAudioTracks(at: tempURL) {
+                if let warning = try await AudioTrackMixer.mixAudioTracks(at: tempURL, options: mixOptions) {
                     errorMessage = warning.localizedDescription
                 }
             } catch {
@@ -1821,6 +1928,7 @@ class ScreenRecorder: NSObject, ObservableObject {
     private func cleanup() {
         stopLowSpaceMonitor()
         stopCursorSampling()
+        stopCaptureSessionObservers()
         stream = nil
         outputURL = nil
         activeOptions = nil
@@ -1830,9 +1938,11 @@ class ScreenRecorder: NSObject, ObservableObject {
         audioInputs = []
         audioCaptureSession = nil
         audioOutput = nil
+        activeAudioDeviceID = nil
         microphoneAudioSettings = nil
         cameraCaptureSession = nil
         cameraOutput = nil
+        activeCameraDeviceID = nil
         hasCountdownCameraPreview = false
         compositor.reset()
         withFrameLock {
@@ -1842,14 +1952,176 @@ class ScreenRecorder: NSObject, ObservableObject {
         }
     }
 
+    private func emitWarning(_ message: String) {
+        logger.warning("\(message, privacy: .public)")
+        warningMessage = message
+        onWarning?(message)
+    }
+
+    private func startCaptureSessionObservers() {
+        stopCaptureSessionObservers()
+        let center = NotificationCenter.default
+
+        let disconnectObserver = center.addObserver(
+            forName: AVCaptureDevice.wasDisconnectedNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            guard let device = notification.object as? AVCaptureDevice else { return }
+            let uniqueID = device.uniqueID
+            let name = device.localizedName
+            Task { @MainActor [weak self] in
+                self?.handleDeviceDisconnected(uniqueID: uniqueID, localizedName: name)
+            }
+        }
+
+        let runtimeErrorObserver = center.addObserver(
+            forName: AVCaptureSession.runtimeErrorNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            let session = notification.object as? AVCaptureSession
+            let sessionObjectID = session.map(ObjectIdentifier.init)
+            Task { @MainActor [weak self] in
+                self?.handleCaptureSessionEvent(sessionObjectID: sessionObjectID, isInterruption: false)
+            }
+        }
+
+        let interruptedObserver = center.addObserver(
+            forName: AVCaptureSession.wasInterruptedNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            let session = notification.object as? AVCaptureSession
+            let sessionObjectID = session.map(ObjectIdentifier.init)
+            Task { @MainActor [weak self] in
+                self?.handleCaptureSessionEvent(sessionObjectID: sessionObjectID, isInterruption: true)
+            }
+        }
+
+        captureObservers = [disconnectObserver, runtimeErrorObserver, interruptedObserver]
+    }
+
+    private func stopCaptureSessionObservers() {
+        for observer in captureObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        captureObservers.removeAll()
+    }
+
+    private func handleDeviceDisconnected(uniqueID: String, localizedName: String) {
+        guard isRecording else { return }
+        if activeCameraDeviceID == uniqueID {
+            handleCameraInterruptedOrDisconnected(
+                reason: "\(localizedName) disconnected — continuing without camera overlay."
+            )
+        }
+        if activeAudioDeviceID == uniqueID {
+            handleAudioInterruptedOrDisconnected(
+                excludingDeviceID: uniqueID,
+                disconnectedName: localizedName
+            )
+        }
+    }
+
+    private func handleCaptureSessionEvent(sessionObjectID: ObjectIdentifier?, isInterruption: Bool) {
+        guard isRecording, let sessionObjectID else { return }
+        if let cameraSession = cameraCaptureSession, ObjectIdentifier(cameraSession) == sessionObjectID {
+            let reason =
+                isInterruption
+                ? "Camera was interrupted — continuing without camera overlay."
+                : "Camera encountered an error — continuing without camera overlay."
+            handleCameraInterruptedOrDisconnected(reason: reason)
+        }
+        if let audioSession = audioCaptureSession, ObjectIdentifier(audioSession) == sessionObjectID {
+            let excludedID = activeAudioDeviceID
+            let name = isInterruption ? "Microphone (interrupted)" : "Microphone"
+            handleAudioInterruptedOrDisconnected(excludingDeviceID: excludedID, disconnectedName: name)
+        }
+    }
+
+    /// Clears any frozen camera pixel buffer immediately and stops the camera
+    /// session while allowing the screen recording to continue uninterrupted.
+    func handleCameraInterruptedOrDisconnected(reason: String) {
+        withFrameLock {
+            frameState.latestCameraPixelBuffer = nil
+        }
+        let session = cameraCaptureSession
+        cameraCaptureSession = nil
+        cameraOutput = nil
+        activeCameraDeviceID = nil
+        captureSessionQueue.async {
+            session?.stopRunning()
+        }
+        emitWarning(reason)
+    }
+
+    /// Attempts to switch the live audio capture session to the system default
+    /// microphone; if unavailable, emits a non-blocking warning and lets the
+    /// take continue.
+    func handleAudioInterruptedOrDisconnected(
+        excludingDeviceID: String?,
+        disconnectedName: String
+    ) {
+        let fallback = fallbackAudioDevice(excludingDeviceID: excludingDeviceID)
+        if let session = audioCaptureSession, let fallback {
+            let switched = captureSessionQueue.sync { () -> Bool in
+                session.beginConfiguration()
+                defer { session.commitConfiguration() }
+                for input in session.inputs {
+                    session.removeInput(input)
+                }
+                do {
+                    let newInput = try AVCaptureDeviceInput(device: fallback)
+                    guard session.canAddInput(newInput) else { return false }
+                    session.addInput(newInput)
+                    return true
+                } catch {
+                    logger.warning("Failed to switch to fallback microphone: \(error.localizedDescription)")
+                    return false
+                }
+            }
+            if switched {
+                captureSessionQueue.async {
+                    if !session.isRunning {
+                        session.startRunning()
+                    }
+                }
+                activeAudioDeviceID = fallback.uniqueID
+                emitWarning("\(disconnectedName) disconnected — switched to \(fallback.localizedName).")
+                return
+            }
+        }
+        activeAudioDeviceID = nil
+        emitWarning("\(disconnectedName) disconnected — microphone audio was lost.")
+    }
+
+    private func fallbackAudioDevice(excludingDeviceID: String?) -> AVCaptureDevice? {
+        if let defaultDevice = AVCaptureDevice.default(for: .audio),
+            defaultDevice.uniqueID != excludingDeviceID
+        {
+            return defaultDevice
+        }
+        return settings.availableAudioDevices.first { $0.uniqueID != excludingDeviceID }
+    }
+
+    var hasLatestCameraPixelBuffer: Bool {
+        withFrameLock { frameState.latestCameraPixelBuffer != nil }
+    }
+
+    func setLatestCameraPixelBufferForTesting(_ buffer: CVPixelBuffer?) {
+        withFrameLock { frameState.latestCameraPixelBuffer = buffer }
+    }
+
     /// Ends the recording after the stream stopped on its own (recorded window
     /// closed, display disconnected, screen locked).
     private func handleStreamStopped(_ stoppedStream: SCStream, dueTo error: Error) async {
         guard self.stream === stoppedStream else { return }
+        let reason = ScreenCaptureErrorTranslator.userMessage(for: error)
         await endRecordingUnexpectedly(
             savedMessage:
-                "Recording stopped unexpectedly (\(error.localizedDescription)). The partial recording was saved.",
-            discardedMessage: "Recording stopped before any frames were captured: \(error.localizedDescription)",
+                "Recording stopped unexpectedly (\(reason)). The partial recording was saved.",
+            discardedMessage: "Recording stopped before any frames were captured: \(reason)",
             stoppingStream: false
         )
     }
@@ -2266,12 +2538,24 @@ extension ScreenRecorder: SCStreamOutput {
 
             guard let snapshot = writerSnapshot else { return }
 
-            let cursorPosition = CursorTimelineLayout.outputPosition(
+            let bufferSize = CGSize(
+                width: CVPixelBufferGetWidth(screenBuffer),
+                height: CVPixelBufferGetHeight(screenBuffer)
+            )
+            let rawContentRect = (attachments.first?[.contentRect] as? NSDictionary)
+                .flatMap { CGRect(dictionaryRepresentation: $0) }
+            let frameScaleFactor = (attachments.first?[.scaleFactor] as? NSNumber)
+                .map { CGFloat($0.doubleValue) }
+            let activeContentRect = CaptureContentRectLogic.activeSubRect(
+                contentRect: rawContentRect,
+                scaleFactor: frameScaleFactor,
+                bufferSize: bufferSize
+            )
+
+            let cursorPosition = CaptureContentRectLogic.cursorOutputPosition(
                 contentPosition: cursorState.contentPosition,
-                contentSize: CGSize(
-                    width: CVPixelBufferGetWidth(screenBuffer),
-                    height: CVPixelBufferGetHeight(screenBuffer)
-                ),
+                activeContentRect: activeContentRect,
+                bufferSize: bufferSize,
                 windowFrame: snapshot.windowFrame
             )
 
@@ -2303,7 +2587,8 @@ extension ScreenRecorder: SCStreamOutput {
                     text: snapshot.textOverlay,
                     click: click,
                     windowFrame: snapshot.windowFrame,
-                    bufferPool: snapshot.bufferPool
+                    bufferPool: snapshot.bufferPool,
+                    activeContentRect: activeContentRect
                 ) {
                     frameToWrite = composited
                     usedCompositedBuffer = true
