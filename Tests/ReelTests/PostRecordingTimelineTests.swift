@@ -406,6 +406,78 @@ final class PostRecordingTimelineTests: XCTestCase {
         XCTAssertEqual(PostRecordingTimelineMath.thumbnailSampleTimes(duration: 12, count: 0), [])
         XCTAssertEqual(PostRecordingTimelineMath.formattedTime(65.49), "1:05.4")
         XCTAssertEqual(PostRecordingTimelineMath.formattedTime(.nan), "0:00.0")
+        XCTAssertEqual(PostRecordingTimelineMath.formattedTime(65.49, showHundredths: true), "1:05.49")
+        XCTAssertEqual(PostRecordingTimelineMath.formattedTime(.nan, showHundredths: true), "0:00.00")
+    }
+
+    func testRulerTickIntervalAndSnappingChooseReadableSteps() throws {
+        XCTAssertEqual(PostRecordingTimelineMath.rulerTickInterval(duration: 10, width: 800), 1)
+        XCTAssertEqual(PostRecordingTimelineMath.rulerTickInterval(duration: 120, width: 400), 30)
+
+        let edit = try XCTUnwrap(TimelineEdit(sourceDuration: 10))
+        let scale = TimelineScale(edit: edit, width: 500)
+        // 50pt per second; 6pt threshold is 0.12s.
+        XCTAssertEqual(
+            PostRecordingTimelineMath.snappedTime(4.95, candidates: [0, 5, 10], scale: scale),
+            5.0,
+            accuracy: 0.0001
+        )
+        XCTAssertEqual(
+            PostRecordingTimelineMath.snappedTime(4.5, candidates: [0, 5, 10], scale: scale),
+            4.5,
+            accuracy: 0.0001
+        )
+    }
+
+    func testPreferredClipSelectionAfterSplitSelectsIsolatedMiddleClip() throws {
+        var leftThenRight = try XCTUnwrap(TimelineEdit(sourceDuration: 10))
+        let firstRight = try XCTUnwrap(leftThenRight.splitClip(at: 2))
+        XCTAssertEqual(leftThenRight.preferredClipSelectionAfterSplit(rightClipID: firstRight), firstRight)
+        let secondRight = try XCTUnwrap(leftThenRight.splitClip(at: 6))
+        // Middle clip is 2..6 (the left side of the second split, which kept firstRight's ID).
+        XCTAssertEqual(leftThenRight.preferredClipSelectionAfterSplit(rightClipID: secondRight), firstRight)
+
+        var rightThenLeft = try XCTUnwrap(TimelineEdit(sourceDuration: 10))
+        let tailID = try XCTUnwrap(rightThenLeft.splitClip(at: 6))
+        XCTAssertEqual(rightThenLeft.preferredClipSelectionAfterSplit(rightClipID: tailID), tailID)
+        let middleID = try XCTUnwrap(rightThenLeft.splitClip(at: 2))
+        XCTAssertEqual(rightThenLeft.preferredClipSelectionAfterSplit(rightClipID: middleID), middleID)
+    }
+
+    func testHistoryDescribesActionsAndRevertToOriginalResetsEdits() throws {
+        let original = try XCTUnwrap(TimelineEdit(sourceDuration: 10))
+        var history = TimelineHistory()
+
+        var split = original
+        let cutID = try XCTUnwrap(split.splitClip(at: 3))
+        history.record(from: original, to: split)
+        XCTAssertEqual(history.undoActionName, "Split Clip")
+
+        var deleted = split
+        XCTAssertTrue(deleted.deleteClip(id: cutID))
+        history.record(from: split, to: deleted)
+        XCTAssertEqual(history.undoActionName, "Delete Clip")
+
+        var zoomed = deleted
+        let zoomID = try zoomed.addZoomScene(span: TimelineSpan(start: 1, end: 2))
+        history.record(from: deleted, to: zoomed)
+        XCTAssertEqual(history.undoActionName, "Add Zoom")
+
+        var moved = zoomed
+        try moved.resizeZoomScene(id: zoomID, to: TimelineSpan(start: 1.5, end: 2.5))
+        history.record(from: zoomed, to: moved)
+        XCTAssertEqual(history.undoActionName, "Move Zoom")
+
+        let reverted = moved.revertedToOriginal()
+        XCTAssertFalse(reverted.hasMeaningfulChanges)
+        XCTAssertEqual(reverted.clips.count, 1)
+        XCTAssertTrue(reverted.zoomScenes.isEmpty)
+        history.record(from: moved, to: reverted, actionName: "Revert to Original")
+        XCTAssertEqual(history.undoActionName, "Revert to Original")
+
+        XCTAssertEqual(history.undo(from: reverted), moved)
+        XCTAssertEqual(history.redoActionName, "Revert to Original")
+        XCTAssertEqual(history.undoActionName, "Move Zoom")
     }
 
     func testEditedTimeSkipsDeletedClipsAndClampsToTheEdit() throws {
@@ -632,6 +704,7 @@ final class PostRecordingTimelineTests: XCTestCase {
 
         let cases = [
             "passthrough": VideoExportQuality.source,
+            "1080p": VideoExportQuality.p1080,
             "720p": VideoExportQuality.p720,
         ]
         for (name, quality) in cases {

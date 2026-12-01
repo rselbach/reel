@@ -49,6 +49,16 @@ struct CursorTimeline: Equatable, Sendable {
         guard lowerBound > 0 else { return nil }
         return samples[lowerBound - 1]
     }
+
+    /// Returns a normalized focal point for aiming a zoom scene at `time`, or
+    /// nil when no cursor position was recorded at or before that time.
+    func focalPoint(at time: Double) -> UnitPoint2D? {
+        guard let position = sample(at: time)?.position else { return nil }
+        guard position.x.isFinite, position.y.isFinite else { return nil }
+        let x = min(max(0, position.x), 1)
+        let y = min(max(0, position.y), 1)
+        return UnitPoint2D(x: x, y: y)
+    }
 }
 
 enum CursorTimelineLayout {

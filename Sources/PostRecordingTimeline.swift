@@ -96,6 +96,12 @@ struct ZoomScene: Identifiable, Equatable, Sendable {
     fileprivate(set) var settings: ZoomSceneSettings
 }
 
+enum ZoomSceneDeletedOverlap: Equatable, Sendable {
+    case none
+    case partial
+    case full
+}
+
 enum ZoomSceneEditError: LocalizedError, Equatable {
     case duplicateID
     case invalidSpan
@@ -273,6 +279,96 @@ struct TimelineEdit: Equatable, Sendable {
 
     mutating func removeZoomScene(id: ZoomScene.ID) {
         zoomScenes.removeAll { $0.id == id }
+    }
+
+    /// Computes a non-overlapping span of the same duration moved by `offset`
+    /// seconds, clamped between adjacent zoom scenes and the recording edges.
+    func clampedMovedZoomSpan(id: ZoomScene.ID, offset: Double) -> TimelineSpan? {
+        guard
+            offset.isFinite,
+            let scene = zoomScene(id: id),
+            let bounds = zoomSceneResizeBounds(id: id)
+        else { return nil }
+        let duration = scene.span.duration
+        let maxStart = max(bounds.start, bounds.end - duration)
+        let start = min(max(bounds.start, scene.span.start + offset), maxStart)
+        let end = min(bounds.end, start + duration)
+        guard end - start >= Self.minimumZoomSceneDuration else { return nil }
+        return TimelineSpan(start: start, end: end)
+    }
+
+    func deletedClipOverlap(for scene: ZoomScene) -> ZoomSceneDeletedOverlap {
+        var deletedOverlap = 0.0
+        for clip in deletedClips {
+            let start = max(scene.span.start, clip.span.start)
+            let end = min(scene.span.end, clip.span.end)
+            if end > start {
+                deletedOverlap += end - start
+            }
+        }
+        guard deletedOverlap > Self.durationEpsilon else { return .none }
+        if deletedOverlap + Self.durationEpsilon >= scene.span.duration {
+            return .full
+        }
+        return .partial
+    }
+
+    var zoomScenesOverlappingDeletedClips: [ZoomScene] {
+        zoomScenes.filter { deletedClipOverlap(for: $0) != .none }
+    }
+
+    /// Removes zoom scenes completely inside deleted footage and trims scenes
+    /// that partially overlap deleted footage to their longest remaining kept
+    /// segment (or removes them if too short).
+    mutating func cleanUpZoomScenesOverlappingDeletedClips() {
+        var cleaned: [ZoomScene] = []
+        for scene in zoomScenes {
+            let overlap = deletedClipOverlap(for: scene)
+            switch overlap {
+            case .none:
+                cleaned.append(scene)
+            case .full:
+                continue
+            case .partial:
+                let keptIntersections = keptRanges.compactMap { range -> TimelineSpan? in
+                    let start = max(scene.span.start, range.start)
+                    let end = min(scene.span.end, range.end)
+                    guard end - start >= Self.minimumZoomSceneDuration else { return nil }
+                    return TimelineSpan(start: start, end: end)
+                }
+                if let best = keptIntersections.max(by: { $0.duration < $1.duration }) {
+                    cleaned.append(
+                        ZoomScene(
+                            id: scene.id,
+                            span: best,
+                            focalPoint: scene.focalPoint,
+                            settings: scene.settings
+                        )
+                    )
+                }
+            }
+        }
+        zoomScenes = cleaned
+    }
+
+    /// Returns an unedited copy with the same source duration.
+    func revertedToOriginal(initialClipID: UUID = UUID()) -> TimelineEdit {
+        TimelineEdit(sourceDuration: sourceDuration, initialClipID: initialClipID) ?? self
+    }
+
+    /// Chooses which clip to select right after splitting at a playhead:
+    /// on a second split inside a trailing clip (e.g., isolating a middle
+    /// section with two cuts), selects the newly isolated middle clip so the
+    /// user can press Delete right away.
+    func preferredClipSelectionAfterSplit(rightClipID: TimelineClip.ID) -> TimelineClip.ID {
+        guard let rightIndex = clips.firstIndex(where: { $0.id == rightClipID }) else {
+            return rightClipID
+        }
+        let leftIndex = rightIndex - 1
+        if leftIndex > 0, !clips[leftIndex].isDeleted {
+            return clips[leftIndex].id
+        }
+        return rightClipID
     }
 
     private func validateZoomSceneSpan(
@@ -593,21 +689,33 @@ struct TimelineHistory: Sendable {
     /// such as the moves of a slider drag, undo as one step.
     static let coalescingInterval: TimeInterval = 1
 
-    private var undoStack: [TimelineEdit] = []
-    private var redoStack: [TimelineEdit] = []
+    private struct Entry: Sendable {
+        let edit: TimelineEdit
+        let actionName: String
+    }
+
+    private var undoStack: [Entry] = []
+    private var redoStack: [Entry] = []
     private var lastAdjustment: (adjustment: Adjustment, date: Date)?
 
     var canUndo: Bool { !undoStack.isEmpty }
     var canRedo: Bool { !redoStack.isEmpty }
+    var undoActionName: String? { undoStack.last?.actionName }
+    var redoActionName: String? { redoStack.last?.actionName }
 
-    mutating func record(from previous: TimelineEdit, to current: TimelineEdit, at date: Date = .now) {
+    mutating func record(
+        from previous: TimelineEdit,
+        to current: TimelineEdit,
+        actionName: String? = nil,
+        at date: Date = .now
+    ) {
         guard previous != current else { return }
         redoStack.removeAll()
         let adjustment = Adjustment(from: previous, to: current)
         if let adjustment, let lastAdjustment, lastAdjustment.adjustment == adjustment,
             date.timeIntervalSince(lastAdjustment.date) < Self.coalescingInterval
         {
-            if undoStack.last == current {
+            if undoStack.last?.edit == current {
                 undoStack.removeLast()
                 self.lastAdjustment = nil
             } else {
@@ -616,23 +724,83 @@ struct TimelineHistory: Sendable {
             return
         }
         lastAdjustment = adjustment.map { ($0, date) }
-        undoStack.append(previous)
+        let name = actionName ?? Self.describeChange(from: previous, to: current)
+        undoStack.append(Entry(edit: previous, actionName: name))
     }
 
     /// Returns the edit to show instead of `current`, or nil when there is
     /// nothing to undo.
     mutating func undo(from current: TimelineEdit) -> TimelineEdit? {
         guard let previous = undoStack.popLast() else { return nil }
-        redoStack.append(current)
+        redoStack.append(Entry(edit: current, actionName: previous.actionName))
         lastAdjustment = nil
-        return previous
+        return previous.edit
     }
 
     mutating func redo(from current: TimelineEdit) -> TimelineEdit? {
         guard let next = redoStack.popLast() else { return nil }
-        undoStack.append(current)
+        undoStack.append(Entry(edit: current, actionName: next.actionName))
         lastAdjustment = nil
-        return next
+        return next.edit
+    }
+
+    static func describeChange(from previous: TimelineEdit, to current: TimelineEdit) -> String {
+        if !current.hasMeaningfulChanges && current.clips.count == 1 && previous.hasMeaningfulChanges
+            && (previous.deletedClips.count > 1 || (!previous.deletedClips.isEmpty && !previous.zoomScenes.isEmpty)
+                || previous.zoomScenes.count > 1)
+        {
+            return "Revert to Original"
+        }
+        if previous.clips == current.clips {
+            if current.zoomScenes.count > previous.zoomScenes.count {
+                return "Add Zoom"
+            }
+            if current.zoomScenes.count < previous.zoomScenes.count {
+                return current.zoomScenes.isEmpty && previous.zoomScenes.count > 1
+                    ? "Clean Up Zooms"
+                    : "Delete Zoom"
+            }
+            let changed = zip(previous.zoomScenes, current.zoomScenes).filter { $0 != $1 }
+            if changed.count == 1, let (before, after) = changed.first {
+                if before.span != after.span {
+                    if abs(before.span.duration - after.span.duration) < 1e-6 {
+                        return "Move Zoom"
+                    }
+                    return "Resize Zoom"
+                }
+                if before.focalPoint != after.focalPoint {
+                    return "Aim Zoom"
+                }
+                if before.settings != after.settings {
+                    return "Zoom Settings"
+                }
+            }
+            return "Edit Zoom"
+        }
+
+        if previous.zoomScenes != current.zoomScenes {
+            return "Revert to Original"
+        }
+
+        if current.clips.count == previous.clips.count + 1
+            && previous.deletedClips.count == current.deletedClips.count
+        {
+            return "Split Clip"
+        }
+        if current.clips.count == previous.clips.count {
+            let newlyDeleted = zip(previous.clips, current.clips).filter { !$0.isDeleted && $1.isDeleted }.count
+            let newlyRestored = zip(previous.clips, current.clips).filter { $0.isDeleted && !$1.isDeleted }.count
+            if newlyDeleted == 1 && newlyRestored == 0 {
+                return "Delete Clip"
+            }
+            if newlyRestored == 1 && newlyDeleted == 0 {
+                return "Restore Clip"
+            }
+        }
+        if previous.firstKeptTime != current.firstKeptTime || previous.lastKeptTime != current.lastKeptTime {
+            return "Trim"
+        }
+        return "Timeline Edit"
     }
 
     /// A change to only the focus or only the settings of one zoom scene.

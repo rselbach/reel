@@ -9,6 +9,17 @@ private let logger = Logger(
     category: "PostRecordingView"
 )
 
+extension Notification.Name {
+    /// Posted by PreviewWindow when the user presses ⌘C and no text field is active.
+    /// `object` may be the target `NSWindow` or nil for the key window.
+    static let reelPreviewCopyRequested = Notification.Name("reelPreviewCopyRequested")
+    /// Posted when closing a preview window during an active export is confirmed.
+    /// `object` may be the target `NSWindow` or nil for the key window.
+    static let reelPreviewCancelExportRequested = Notification.Name(
+        "reelPreviewCancelExportRequested"
+    )
+}
+
 struct VideoPlayerView: NSViewRepresentable {
     let player: AVPlayer
 
@@ -62,18 +73,34 @@ enum PlaybackIntent: Equatable {
 enum PostRecordingText {
     static let loading = "Loading..."
     static let revealInFinder = "Reveal in Finder"
+    static let revealOriginalInFinder = "Reveal Original in Finder"
+    static let unexportedEditsNotice =
+        "Edits saved in Reel — Export, Copy, or Share to produce an edited file"
     static let copy = "Copy"
+    static let copyAsGIF = "Copy as GIF"
     static let copied = "Copied!"
-    static let copyHelp = "Copy the recording, with your edits, to paste into Slack, Mail, or Finder"
+    static let copyHelp = "Copy the recording, with your edits, to paste into Slack, Mail, or Finder (⌘C)"
     static let share = "Share"
     static let shareHelp = "Share the recording, with your edits"
     static let more = "More"
+    static let undo = "Undo"
+    static let redo = "Redo"
+    static let revertToOriginal = "Revert to Original..."
+    static let revertConfirmationTitle = "Revert to Original?"
+    static let revertConfirmationMessage =
+        "This removes all trims, cuts, and zoom scenes. You can still Undo this action while the preview stays open."
+    static let confirmRevert = "Revert"
     static let delete = "Move to Trash..."
     static let confirmDelete = "Move to Trash"
     static let timeline = "Timeline"
     static let timelineHelp = "Drag either end to trim. To remove a middle part, split around it and delete it."
     static let split = "Split"
     static let splitHelp = "Split the clip at the playhead (⌘B)"
+    static let addZoom = "Zoom"
+    static let addZoomHelp = "Add a zoom scene at the playhead (Z)"
+    static let deleteZoom = "Delete Zoom"
+    static let cleanUpZooms = "Clean Up Zooms"
+    static let cleanUpZoomsHelp = "Remove or trim zoom scenes that overlap deleted clips"
     static let trimStart = "Trim start"
     static let trimEnd = "Trim end"
     static let trimHandleHelp =
@@ -105,19 +132,26 @@ enum PostRecordingText {
     static let play = "Play"
     static let pause = "Pause"
     static let playHelp = "Play or pause (Space). J, K, and L play backward, pause, and play forward."
+    static let mute = "Mute"
+    static let unmute = "Unmute"
     static let editedPlaybackTime = "Edited playback time"
     static let export = "Export"
     static let exportEdited = "Edited Video..."
     static let exportEditedHelp = "Full size, with your edits"
+    static let export1080p = "Smaller Copy (1080p)..."
+    static let export1080pHelp = "Balanced size and sharpness"
     static let exportSmaller = "Smaller Copy (720p)..."
     static let exportSmallerHelp = "For chat, issues, and pull requests"
     static let exportGIF = "Animated GIF..."
     static let exportGIFHelp = "Silent and looping, for READMEs and issues"
     static let exporting = "Exporting"
+    static let preparingToCopy = "Preparing to Copy…"
+    static let preparingToShare = "Preparing to Share…"
+    static let preparingGIF = "Preparing GIF…"
     static let cancelExport = "Cancel"
-    static let showInFinder = "Show in Finder"
     static let done = "Done"
     static let recordAgain = "Record Again"
+    static let discardAndRecordAgain = "Discard & Record Again"
     static let changeTarget = "Change Target..."
     static let deleteConfirmationTitle = "Move recording to Trash?"
     static let deleteConfirmationMessage = "You can recover it from the Trash."
@@ -127,6 +161,7 @@ enum GIFExport {
     static let frameRate: Double = 12
     static let maxWidth: CGFloat = 800
     static let maxFrames = 300
+    static let maxFullRateDuration: Double = Double(maxFrames) / frameRate
 
     static func frames(edit: TimelineEdit) -> (times: [Double], delay: Double) {
         let duration = edit.editedDuration
@@ -140,6 +175,20 @@ enum GIFExport {
             edit.sourceTime(forEditedTime: spacing * Double($0))
         }
         return (times, spacing)
+    }
+
+    static func effectiveFrameRate(for edit: TimelineEdit) -> Double {
+        let duration = edit.editedDuration
+        guard duration > 0 else { return frameRate }
+        let ideal = Int((duration * frameRate).rounded())
+        let count = min(maxFrames, max(1, ideal))
+        return Double(count) / duration
+    }
+
+    static func reducedFrameRateWarning(for edit: TimelineEdit) -> String? {
+        guard edit.editedDuration > maxFullRateDuration else { return nil }
+        let fps = effectiveFrameRate(for: edit)
+        return String(format: "Over 25s — frame rate drops to %.1f fps", fps)
     }
 }
 
@@ -298,14 +347,56 @@ struct SharedRecording: Transferable {
 final class PreviewUndoCommands {
     var canUndo: () -> Bool = { false }
     var canRedo: () -> Bool = { false }
+    var undoActionName: () -> String? = { nil }
+    var redoActionName: () -> String? = { nil }
     var undo: () -> Void = {}
     var redo: () -> Void = {}
 
     func reset() {
         canUndo = { false }
         canRedo = { false }
+        undoActionName = { nil }
+        redoActionName = { nil }
         undo = {}
         redo = {}
+    }
+}
+
+private enum ExportActivity {
+    case exporting
+    case preparingCopy
+    case preparingShare
+    case preparingGIF
+
+    var label: String {
+        switch self {
+        case .exporting:
+            return PostRecordingText.exporting
+        case .preparingCopy:
+            return PostRecordingText.preparingToCopy
+        case .preparingShare:
+            return PostRecordingText.preparingToShare
+        case .preparingGIF:
+            return PostRecordingText.preparingGIF
+        }
+    }
+}
+
+private struct WindowAccessor: NSViewRepresentable {
+    let onWindow: (NSWindow?) -> Void
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        DispatchQueue.main.async {
+            onWindow(view.window)
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        DispatchQueue.main.async {
+            onWindow(nsView.window)
+        }
     }
 }
 
@@ -318,33 +409,47 @@ struct PostRecordingView: View {
     let onRecordAgain: () -> Void
     let onChangeTarget: () -> Void
     let onDelete: () -> Void
+    var targetName: String? = nil
+    var onDiscardAndRecordAgain: (() -> Void)? = nil
+    var onExportingStateChanged: ((Bool) -> Void)? = nil
 
+    @State private var hostWindow: NSWindow?
     @State private var player: AVPlayer?
     @State private var timeObserver: Any?
     @State private var endOfPlaybackObserver: NSObjectProtocol?
     @State private var deletedClipBoundaryObservers: [Any] = []
     @State private var durationLoadTask: Task<Void, Never>?
     @State private var frameRateLoadTask: Task<Void, Never>?
+    @State private var cursorLoadTask: Task<Void, Never>?
     @State private var zoomCompositionTask: Task<Void, Never>?
     @State private var saveEditTask: Task<Void, Never>?
     @State private var pendingSaveEdit: TimelineEdit?
     @State private var isCleanedUp = false
     @State private var edit: TimelineEdit?
+    @State private var draftEdit: TimelineEdit?
+    @State private var cursorTimeline: CursorTimeline = .empty
     @State private var history = TimelineHistory()
     @State private var exportedVideo: ExportedVideo?
     @State private var currentTime: Double = 0
     @State private var playbackIntent: PlaybackIntent = .paused
+    @State private var playbackRate: Float = 0
+    @State private var isMuted = false
+    @State private var volume: Float = 1
+    @State private var showHundredths = false
     /// One frame of the recording, for the arrow keys.
     @State private var frameDuration: Double = 1.0 / 30
     /// While a timeline drag shows frames from footage that may be deleted,
     /// playback must not move the playhead back onto kept footage.
     @State private var isScrubbing = false
+    @State private var resumePlaybackAfterScrub = false
     @State private var timelineSelection: TimelineSelection = .none
     @State private var isExporting = false
+    @State private var activeExportActivity: ExportActivity = .exporting
     /// How far the file being written has got; nil while nothing is written.
     @State private var exportProgress: Double?
     /// The file the last export wrote, until the edit changes.
     @State private var lastExportURL: URL?
+    @State private var exportWarning: String?
     @State private var exportTask: Task<Void, Never>?
     @State private var copyTask: Task<Void, Never>?
     @State private var justCopiedResetTask: Task<Void, Never>?
@@ -352,6 +457,7 @@ struct PostRecordingView: View {
     /// the same edit wait for it instead of starting another.
     @State private var shareRender: (edit: TimelineEdit, task: Task<URL, Error>)?
     @State private var showDeleteConfirmation = false
+    @State private var showRevertConfirmation = false
     @State private var exportError: String?
     @State private var justCopied = false
 
@@ -376,6 +482,11 @@ struct PostRecordingView: View {
                 VideoPlayerView(player: player)
                     .frame(minWidth: 700, minHeight: 300, maxHeight: .infinity)
                     .layoutPriority(1)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        guard !isExporting else { return }
+                        togglePlayback()
+                    }
             } else {
                 ProgressView(PostRecordingText.loading)
                     .frame(minWidth: 700, minHeight: 300, maxHeight: .infinity)
@@ -384,8 +495,18 @@ struct PostRecordingView: View {
 
             PlaybackTransport(
                 intent: playbackIntent,
+                playbackRate: playbackRate,
                 currentTime: editedCurrentTime,
-                duration: edit?.editedDuration ?? 0,
+                duration: displayedDuration,
+                showHundredths: showHundredths,
+                isMuted: Binding(
+                    get: { isMuted },
+                    set: { setMuted($0) }
+                ),
+                volume: Binding(
+                    get: { volume },
+                    set: { setVolume($0) }
+                ),
                 isEnabled: player != nil && edit != nil && !isExporting,
                 onTogglePlayback: togglePlayback,
                 onSkip: skipEditedSeconds
@@ -406,7 +527,10 @@ struct PostRecordingView: View {
                     selection: $timelineSelection,
                     onSeek: seekPlayer,
                     onScrub: scrub,
-                    onSelectZoomScene: selectZoomScene
+                    onSelectZoomScene: selectZoomScene,
+                    cursorTimeline: cursorTimeline,
+                    canClearSelectionOnEscape: !isExporting,
+                    onDraftEditChanged: { draftEdit = $0 }
                 )
                 .padding(.horizontal)
                 .disabled(isExporting)
@@ -415,12 +539,20 @@ struct PostRecordingView: View {
             HStack(spacing: 12) {
                 Menu {
                     Button(PostRecordingText.changeTarget, action: onChangeTarget)
+                    if let onDiscardAndRecordAgain {
+                        Divider()
+                        Button(PostRecordingText.discardAndRecordAgain, role: .destructive) {
+                            onDiscardAndRecordAgain()
+                        }
+                    }
                 } label: {
                     Text(PostRecordingText.recordAgain)
                 } primaryAction: {
                     onRecordAgain()
                 }
                 .fixedSize()
+                .keyboardShortcut("r", modifiers: .command)
+                .help(recordAgainHelp)
                 .disabled(isExporting)
 
                 // The space stays when there is no status, keeping Done at
@@ -429,25 +561,65 @@ struct PostRecordingView: View {
                     .frame(maxWidth: .infinity)
                     .overlay { statusLine }
 
-                Button(PostRecordingText.done) {
-                    onDismiss()
+                if hasUnexportedEdits {
+                    Button(PostRecordingText.done) {
+                        onDismiss()
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(isExporting)
+                } else {
+                    Button(PostRecordingText.done) {
+                        onDismiss()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(isExporting)
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(isExporting)
             }
             // Fixed, so a status message never moves the video or timeline.
             .frame(height: 30)
             .padding(.horizontal)
         }
+        .background {
+            WindowAccessor { window in
+                hostWindow = window
+            }
+        }
         .toolbar {
-            ToolbarItemGroup(placement: .primaryAction) {
+            ToolbarItemGroup(placement: .navigation) {
                 Button {
-                    copyToPasteboard()
+                    undoEdit()
+                } label: {
+                    Label(undoButtonLabel, systemImage: "arrow.uturn.backward")
+                }
+                .help(undoButtonLabel)
+                .disabled(!canUndo)
+
+                Button {
+                    redoEdit()
+                } label: {
+                    Label(redoButtonLabel, systemImage: "arrow.uturn.forward")
+                }
+                .help(redoButtonLabel)
+                .disabled(!canRedo)
+
+                draggableFileChip
+            }
+
+            ToolbarItemGroup(placement: .primaryAction) {
+                Menu {
+                    Button(PostRecordingText.copy) {
+                        copyToPasteboard()
+                    }
+                    Button(PostRecordingText.copyAsGIF) {
+                        copyGIFToPasteboard()
+                    }
                 } label: {
                     Label(
                         justCopied ? PostRecordingText.copied : PostRecordingText.copy,
                         systemImage: justCopied ? "checkmark" : "doc.on.doc"
                     )
+                } primaryAction: {
+                    copyToPasteboard()
                 }
                 .help(PostRecordingText.copyHelp)
                 .disabled(isExporting || edit == nil)
@@ -464,7 +636,15 @@ struct PostRecordingView: View {
                 exportMenu
 
                 Menu {
-                    Button(PostRecordingText.revealInFinder, action: onRevealInFinder)
+                    Button(
+                        hasEdits ? PostRecordingText.revealOriginalInFinder : PostRecordingText.revealInFinder,
+                        action: onRevealInFinder
+                    )
+                    if hasEdits {
+                        Button(PostRecordingText.revertToOriginal) {
+                            showRevertConfirmation = true
+                        }
+                    }
                     Divider()
                     Button(PostRecordingText.delete, role: .destructive) {
                         showDeleteConfirmation = true
@@ -486,13 +666,34 @@ struct PostRecordingView: View {
         } message: {
             Text(PostRecordingText.deleteConfirmationMessage)
         }
+        .alert(PostRecordingText.revertConfirmationTitle, isPresented: $showRevertConfirmation) {
+            Button(PostRecordingText.confirmRevert, role: .destructive) {
+                revertToOriginal()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(PostRecordingText.revertConfirmationMessage)
+        }
         .onAppear {
             setupPlayer()
             connectUndoCommands()
             connectShareSource()
         }
+        .onChange(of: isExporting) { _, exporting in
+            onExportingStateChanged?(exporting)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .reelPreviewCopyRequested)) { notification in
+            guard matchesNotificationWindow(notification) else { return }
+            guard !isExporting, edit != nil else { return }
+            copyToPasteboard()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .reelPreviewCancelExportRequested)) { notification in
+            guard matchesNotificationWindow(notification) else { return }
+            cancelActiveExport()
+        }
         .onChange(of: edit) { previousEdit, changedEdit in
             lastExportURL = nil
+            exportWarning = nil
             guard let changedEdit else {
                 timelineSelection = .none
                 player?.currentItem?.videoComposition = nil
@@ -521,60 +722,144 @@ struct PostRecordingView: View {
         }
         .onDisappear {
             flushPendingSaveEdit()
-            exportTask?.cancel()
-            exportTask = nil
-            copyTask?.cancel()
-            copyTask = nil
+            cancelActiveExport()
             justCopiedResetTask?.cancel()
             justCopiedResetTask = nil
-            shareRender?.task.cancel()
-            shareRender = nil
-            isExporting = false
+            if isExporting {
+                isExporting = false
+                onExportingStateChanged?(false)
+            }
             undoCommands.reset()
             shareSource.reset()
             cleanupPlayer()
         }
     }
 
+    private func matchesNotificationWindow(_ notification: Notification) -> Bool {
+        if let targetWindow = notification.object as? NSWindow {
+            return targetWindow === hostWindow
+        }
+        return hostWindow?.isKeyWindow == true || hostWindow == nil
+    }
+
+    private func cancelActiveExport() {
+        exportTask?.cancel()
+        exportTask = nil
+        copyTask?.cancel()
+        copyTask = nil
+        shareRender?.task.cancel()
+        shareRender = nil
+    }
+
     private var hasEdits: Bool {
         edit?.hasMeaningfulChanges == true
+    }
+
+    private var hasUnexportedEdits: Bool {
+        guard let edit, edit.hasMeaningfulChanges else { return false }
+        if let exportedVideo, exportedVideo.edit == edit {
+            return false
+        }
+        return lastExportURL == nil
+    }
+
+    private var displayedDuration: Double {
+        (draftEdit ?? edit)?.editedDuration ?? 0
+    }
+
+    private var undoButtonLabel: String {
+        if let name = history.undoActionName {
+            return "\(PostRecordingText.undo) \(name)"
+        }
+        return PostRecordingText.undo
+    }
+
+    private var redoButtonLabel: String {
+        if let name = history.redoActionName {
+            return "\(PostRecordingText.redo) \(name)"
+        }
+        return PostRecordingText.redo
+    }
+
+    private var recordAgainHelp: String {
+        if let targetName, !targetName.isEmpty {
+            return "Record \(targetName) again (⌘R)"
+        }
+        return "Record again (⌘R)"
+    }
+
+    private var draggableFileChip: some View {
+        HStack(spacing: 4) {
+            Image(systemName: "film")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text(shareFileName)
+                .font(.caption)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(maxWidth: 160)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .background(
+            Capsule()
+                .fill(Color(nsColor: .controlBackgroundColor))
+                .overlay(
+                    Capsule()
+                        .stroke(Color(nsColor: .separatorColor), lineWidth: 1)
+                )
+        )
+        .draggable(SharedRecording(source: shareSource))
+        .help("Drag to share \(shareFileName) into another app")
+        .accessibilityLabel("Draggable recording \(shareFileName)")
     }
 
     private var shareURL: URL? {
         PostRecordingLogic.existingShareURL(original: videoURL, edit: edit, exportedVideo: exportedVideo)
     }
 
-    /// Export progress, the last error, or the file just saved, one at a
-    /// time in the bottom bar.
+    /// Export progress, the last error, the file just saved, or an honest
+    /// notice about unexported edits, one at a time in the bottom bar.
     @ViewBuilder
     private var statusLine: some View {
         if let exportProgress {
             HStack(spacing: 8) {
-                Text("\(PostRecordingText.exporting) \(Int((exportProgress * 100).rounded()))%")
+                Text("\(activeExportActivity.label) \(Int((exportProgress * 100).rounded()))%")
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
                 ProgressView(value: exportProgress)
                     .frame(width: 120)
-                    .accessibilityLabel(PostRecordingText.exporting)
+                    .accessibilityLabel(activeExportActivity.label)
                 Button(PostRecordingText.cancelExport) {
-                    exportTask?.cancel()
-                    shareRender?.task.cancel()
+                    cancelActiveExport()
                 }
                 .keyboardShortcut(.cancelAction)
             }
+        } else if let lastExportURL {
+            exportedNote(for: lastExportURL, warning: exportWarning)
         } else if let exportError {
             Text(exportError)
                 .font(.caption)
                 .foregroundStyle(.red)
                 .lineLimit(2)
                 .truncationMode(.middle)
-        } else if let lastExportURL {
-            exportedNote(for: lastExportURL)
+        } else if hasUnexportedEdits {
+            HStack(spacing: 6) {
+                Image(systemName: "info.circle")
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+                Text(PostRecordingText.unexportedEditsNotice)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
         }
     }
 
+    @ViewBuilder
     private var exportMenu: some View {
-        Menu(PostRecordingText.export) {
+        let menu = Menu(PostRecordingText.export) {
             Button {
                 startExport(.video(.source, suffix: "edited"))
             } label: {
@@ -582,6 +867,13 @@ struct PostRecordingView: View {
                 Text(PostRecordingText.exportEditedHelp)
             }
             .disabled(!hasEdits)
+
+            Button {
+                startExport(.video(.p1080, suffix: "1080p"))
+            } label: {
+                Text(PostRecordingText.export1080p)
+                Text(PostRecordingText.export1080pHelp)
+            }
 
             Button {
                 startExport(.video(.p720, suffix: "720p"))
@@ -594,28 +886,45 @@ struct PostRecordingView: View {
                 startExport(.gif)
             } label: {
                 Text(PostRecordingText.exportGIF)
-                Text(PostRecordingText.exportGIFHelp)
+                if let edit, let warning = GIFExport.reducedFrameRateWarning(for: edit) {
+                    Text(warning)
+                } else {
+                    Text(PostRecordingText.exportGIFHelp)
+                }
             }
         }
         .fixedSize()
         .help(PostRecordingText.export)
         .disabled(!canExport)
+
+        if hasUnexportedEdits {
+            menu.buttonStyle(.borderedProminent)
+        } else {
+            menu
+        }
     }
 
-    private func exportedNote(for url: URL) -> some View {
+    private func exportedNote(for url: URL, warning: String?) -> some View {
         HStack(spacing: 6) {
-            Image(systemName: "checkmark.circle.fill")
-                .foregroundStyle(.green)
+            Image(systemName: warning == nil ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                .foregroundStyle(warning == nil ? .green : .orange)
                 .accessibilityHidden(true)
             Text("Saved “\(url.lastPathComponent)”")
                 .lineLimit(1)
                 .truncationMode(.middle)
-            Button(PostRecordingText.showInFinder) {
+            Button(PostRecordingText.revealInFinder) {
                 if !NSWorkspace.shared.selectFile(url.path(percentEncoded: false), inFileViewerRootedAtPath: "") {
-                    exportError = "Finder could not show \(url.lastPathComponent)."
+                    exportError = "Finder could not reveal \(url.lastPathComponent)."
                 }
             }
             .buttonStyle(.link)
+            if let warning {
+                Text("— \(warning)")
+                    .foregroundStyle(.orange)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .help(warning)
+            }
         }
         .font(.caption)
     }
@@ -639,11 +948,49 @@ struct PostRecordingView: View {
         copyTask = Task { @MainActor in
             defer { copyTask = nil }
             do {
-                writeToPasteboard(try await fileToShare())
+                writeToPasteboard(try await fileToShare(activity: .preparingCopy))
             } catch is CancellationError {
                 return
             } catch {
                 exportError = "Could not prepare the recording to copy: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func copyGIFToPasteboard() {
+        guard !isExporting, let edit else { return }
+        copyTask?.cancel()
+        pausePlayback()
+        copyTask = Task { @MainActor in
+            isExporting = true
+            activeExportActivity = .preparingGIF
+            exportError = nil
+            exportWarning = nil
+            exportProgress = 0
+            defer {
+                isExporting = false
+                exportProgress = nil
+                copyTask = nil
+            }
+            let folder = ShareTempStorage.makeFolder()
+            do {
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                let baseName = videoURL.deletingPathExtension().lastPathComponent
+                let url = folder.appendingPathComponent("\(baseName).gif")
+                try await GIFExporter.export(
+                    sourceURL: videoURL,
+                    outputURL: url,
+                    edit: edit,
+                    onProgress: { exportProgress = $0 }
+                )
+                try Task.checkCancellation()
+                writeToPasteboard(url)
+            } catch is CancellationError {
+                ShareTempStorage.removeFolderIfManaged(folder)
+                return
+            } catch {
+                ShareTempStorage.removeFolderIfManaged(folder)
+                exportError = "Could not prepare the GIF to copy: \(error.localizedDescription)"
             }
         }
     }
@@ -679,22 +1026,37 @@ struct PostRecordingView: View {
 
     private func connectShareSource() {
         shareSource.readyFile = { shareURL }
-        shareSource.file = fileToShare
+        shareSource.file = { try await fileToShare(activity: .preparingShare) }
         shareSource.fileName = { shareFileName }
     }
 
     private func replaceExportedVideo(_ newExport: ExportedVideo) {
         let previous = exportedVideo
         exportedVideo = newExport
-        if let previous, previous.url != newExport.url {
+        if let previous, previous.url != newExport.url,
+            !Self.isReferencedByPasteboard(previous.url)
+        {
             ShareTempStorage.removeManagedParentFolder(of: previous.url)
         }
+    }
+
+    /// Checks whether the general pasteboard currently points at `url` so we
+    /// never delete a temporary file the user just copied and hasn't pasted yet.
+    static func isReferencedByPasteboard(
+        _ url: URL,
+        pasteboard: NSPasteboard = .general
+    ) -> Bool {
+        guard let urls = pasteboard.readObjects(forClasses: [NSURL.self]) as? [URL] else {
+            return false
+        }
+        let target = url.standardizedFileURL
+        return urls.contains { $0.standardizedFileURL == target }
     }
 
     /// The recording while it is unedited, else a full-size video of the
     /// edits, rendered once into a temporary folder and reused until the
     /// edits change.
-    private func fileToShare() async throws -> URL {
+    private func fileToShare(activity: ExportActivity = .preparingShare) async throws -> URL {
         if let shareURL {
             return shareURL
         }
@@ -707,7 +1069,9 @@ struct PostRecordingView: View {
         let fileName = shareFileName
         let task = Task { @MainActor () throws -> URL in
             isExporting = true
+            activeExportActivity = activity
             exportError = nil
+            exportWarning = nil
             exportProgress = 0
             defer {
                 isExporting = false
@@ -725,8 +1089,12 @@ struct PostRecordingView: View {
                     onProgress: { exportProgress = $0 }
                 )
                 try Task.checkCancellation()
+            } catch is CancellationError {
+                ShareTempStorage.removeFolderIfManaged(folder)
+                throw CancellationError()
             } catch {
                 ShareTempStorage.removeFolderIfManaged(folder)
+                exportError = "Could not prepare the recording: \(error.localizedDescription)"
                 throw error
             }
             replaceExportedVideo(ExportedVideo(edit: edit, url: url))
@@ -762,6 +1130,8 @@ struct PostRecordingView: View {
         durationLoadTask = nil
         frameRateLoadTask?.cancel()
         frameRateLoadTask = nil
+        cursorLoadTask?.cancel()
+        cursorLoadTask = nil
         zoomCompositionTask?.cancel()
         zoomCompositionTask = nil
         timeObserver = nil
@@ -773,6 +1143,8 @@ struct PostRecordingView: View {
         let asset = AVURLAsset(url: videoURL)
         let playerItem = AVPlayerItem(asset: asset)
         let newPlayer = AVPlayer(playerItem: playerItem)
+        newPlayer.isMuted = isMuted
+        newPlayer.volume = volume
         player = newPlayer
 
         endOfPlaybackObserver = NotificationCenter.default.addObserver(
@@ -784,6 +1156,7 @@ struct PostRecordingView: View {
                 guard !isCleanedUp, let newPlayer, newPlayer === player else { return }
                 newPlayer.pause()
                 playbackIntent = .paused
+                playbackRate = 0
                 guard let edit else { return }
                 let end = edit.lastKeptTime ?? edit.sourceDuration
                 currentTime = end
@@ -794,6 +1167,22 @@ struct PostRecordingView: View {
                         toleranceAfter: .zero
                     )
                 }
+            }
+        }
+
+        cursorLoadTask?.cancel()
+        cursorLoadTask = Task { @MainActor [self] in
+            defer { cursorLoadTask = nil }
+            do {
+                let loaded = try await CursorMetadataTrack.load(from: videoURL)
+                try Task.checkCancellation()
+                guard !isCleanedUp else { return }
+                cursorTimeline = loaded
+            } catch is CancellationError {
+                return
+            } catch {
+                // Recordings without a cursor metadata track simply fall back to center.
+                cursorTimeline = .empty
             }
         }
 
@@ -843,7 +1232,8 @@ struct PostRecordingView: View {
             }
         }
 
-        let interval = CMTime(seconds: 0.1, preferredTimescale: 600)
+        // 30Hz observer keeps the playhead smooth during playback and scrubbing.
+        let interval = CMTime(value: 20, timescale: 600)
         timeObserver = newPlayer.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak newPlayer] time in
             MainActor.assumeIsolated {
                 guard !isCleanedUp, !isScrubbing, let newPlayer else { return }
@@ -857,6 +1247,7 @@ struct PostRecordingView: View {
                     let end = edit.lastKeptTime ?? edit.sourceDuration
                     newPlayer.pause()
                     playbackIntent = .paused
+                    playbackRate = 0
                     currentTime = end
                     if end < edit.sourceDuration {
                         newPlayer.seek(
@@ -871,6 +1262,7 @@ struct PostRecordingView: View {
                     let end = edit.lastKeptTime ?? edit.sourceDuration
                     newPlayer.pause()
                     playbackIntent = .paused
+                    playbackRate = 0
                     currentTime = end
                     newPlayer.seek(
                         to: CMTime(seconds: end, preferredTimescale: 600),
@@ -1002,10 +1394,20 @@ struct PostRecordingView: View {
 
     private func scrub(to time: Double?) {
         guard let time else {
+            let shouldResume = resumePlaybackAfterScrub
+            resumePlaybackAfterScrub = false
             isScrubbing = false
+            if shouldResume, let player, let edit,
+                editedCurrentTime < edit.editedDuration - 0.01
+            {
+                playbackIntent = .playing
+                playbackRate = 1
+                player.play()
+            }
             return
         }
         if !isScrubbing {
+            resumePlaybackAfterScrub = playbackIntent == .playing
             pausePlayback()
             isScrubbing = true
         }
@@ -1107,14 +1509,40 @@ struct PostRecordingView: View {
     private func connectUndoCommands() {
         undoCommands.canUndo = { canUndo }
         undoCommands.canRedo = { canRedo }
+        undoCommands.undoActionName = { history.undoActionName }
+        undoCommands.redoActionName = { history.redoActionName }
         undoCommands.undo = undoEdit
         undoCommands.redo = redoEdit
+    }
+
+    private func revertToOriginal() {
+        guard let edit, edit.hasMeaningfulChanges else { return }
+        let reverted = edit.revertedToOriginal()
+        history.record(from: edit, to: reverted, actionName: "Revert to Original")
+        self.edit = reverted
+        timelineSelection = .none
+        seekPlayer(to: 0)
     }
 
     private func showRestoredEdit(_ restored: TimelineEdit) {
         edit = restored
         // Moves the playhead off footage the restored edit deletes.
         seekPlayer(to: currentTime)
+    }
+
+    private func setMuted(_ muted: Bool) {
+        isMuted = muted
+        player?.isMuted = muted
+    }
+
+    private func setVolume(_ newVolume: Float) {
+        let clamped = min(max(0, newVolume), 1)
+        volume = clamped
+        player?.volume = clamped
+        if clamped > 0 && isMuted {
+            isMuted = false
+            player?.isMuted = false
+        }
     }
 
     private func togglePlayback() {
@@ -1127,12 +1555,14 @@ struct PostRecordingView: View {
         case .playing:
             pausePlayback()
         case .paused:
+            showHundredths = false
             if editedCurrentTime >= edit.editedDuration - 0.01,
                 let firstKeptTime = edit.sourceTime(forEditedTime: 0)
             {
                 seekPlayer(to: firstKeptTime)
             }
             playbackIntent = .playing
+            playbackRate = 1
             player.play()
         }
     }
@@ -1141,9 +1571,11 @@ struct PostRecordingView: View {
     /// editor and plays from just before the scene, so its zoom shows in
     /// motion.
     private func playZoomScene(_ scene: ZoomScene) {
+        showHundredths = false
         timelineSelection = .none
         seekPlayer(to: max(0, scene.span.start - 1))
         playbackIntent = .playing
+        playbackRate = 1
         player?.play()
     }
 
@@ -1151,6 +1583,7 @@ struct PostRecordingView: View {
     /// four times normal speed.
     private func shuttle(forward: Bool) {
         guard let player, let edit else { return }
+        showHundredths = false
         if isEditingZoomFocus {
             timelineSelection = .none
         }
@@ -1165,11 +1598,14 @@ struct PostRecordingView: View {
             }
         }
         playbackIntent = .playing
-        player.rate = speed * direction
+        let newRate = speed * direction
+        playbackRate = newRate
+        player.rate = newRate
     }
 
     private func stepFrames(_ count: Int) {
         pausePlayback()
+        showHundredths = true
         if isEditingZoomFocus {
             timelineSelection = .none
         }
@@ -1192,6 +1628,18 @@ struct PostRecordingView: View {
         seekPlayer(to: currentTime)
     }
 
+    private func seekToEdge(end: Bool) {
+        guard let edit else { return }
+        let target = end ? (edit.lastKeptTime ?? edit.sourceDuration) : (edit.firstKeptTime ?? 0)
+        if case .zoomScene(let id) = timelineSelection,
+            let scene = edit.zoomScene(id: id),
+            target < scene.span.start || target >= scene.span.end
+        {
+            timelineSelection = .none
+        }
+        seekPlayer(to: target)
+    }
+
     /// Keys a video editor is expected to have: the arrows step a frame,
     /// J, K, and L shuttle, I and O trim to the playhead, and Home and End
     /// go to either end.
@@ -1204,8 +1652,8 @@ struct PostRecordingView: View {
             (KeyboardShortcut("l", modifiers: []), { shuttle(forward: true) }),
             (KeyboardShortcut("i", modifiers: []), { trimToPlayhead(.start) }),
             (KeyboardShortcut("o", modifiers: []), { trimToPlayhead(.end) }),
-            (KeyboardShortcut(.home, modifiers: []), { seekPlayer(to: edit?.firstKeptTime ?? 0) }),
-            (KeyboardShortcut(.end, modifiers: []), { seekPlayer(to: edit?.lastKeptTime ?? 0) }),
+            (KeyboardShortcut(.home, modifiers: []), { seekToEdge(end: false) }),
+            (KeyboardShortcut(.end, modifiers: []), { seekToEdge(end: true) }),
         ]
         return ZStack {
             ForEach(shortcuts.indices, id: \.self) { index in
@@ -1222,6 +1670,7 @@ struct PostRecordingView: View {
     private func pausePlayback() {
         player?.pause()
         playbackIntent = .paused
+        playbackRate = 0
     }
 
     private func skipEditedSeconds(_ seconds: Double) {
@@ -1243,7 +1692,9 @@ struct PostRecordingView: View {
         guard !isExporting, let edit else { return }
         pausePlayback()
         isExporting = true
+        activeExportActivity = .exporting
         exportError = nil
+        exportWarning = nil
         lastExportURL = nil
         exportTask = Task { @MainActor in
             defer {
@@ -1267,9 +1718,7 @@ struct PostRecordingView: View {
                     warning = try await exportGIF(to: outputURL, edit: edit)
                 }
                 lastExportURL = outputURL
-                if let warning {
-                    exportError = warning.localizedDescription
-                }
+                exportWarning = warning?.localizedDescription
             } catch is CancellationError {
                 return
             } catch {
@@ -1379,14 +1828,53 @@ private enum ExportFormat {
 
 struct PlaybackTransport: View {
     let intent: PlaybackIntent
+    var playbackRate: Float = 0
     let currentTime: Double
     let duration: Double
+    var showHundredths: Bool = false
+    var isMuted: Binding<Bool> = .constant(false)
+    var volume: Binding<Float> = .constant(1)
     let isEnabled: Bool
     let onTogglePlayback: () -> Void
     let onSkip: (Double) -> Void
 
+    private var shuttleSpeedBadge: String? {
+        guard intent == .playing, playbackRate != 0, abs(playbackRate - 1) > 0.01 else {
+            return nil
+        }
+        let rounded = Int(playbackRate.rounded())
+        return "\(rounded)×"
+    }
+
     var body: some View {
         HStack(spacing: 12) {
+            HStack(spacing: 6) {
+                Button {
+                    isMuted.wrappedValue.toggle()
+                } label: {
+                    Image(
+                        systemName: isMuted.wrappedValue || volume.wrappedValue == 0
+                            ? "speaker.slash.fill" : "speaker.wave.2.fill"
+                    )
+                    .frame(width: 16)
+                }
+                .buttonStyle(.borderless)
+                .help(isMuted.wrappedValue ? PostRecordingText.unmute : PostRecordingText.mute)
+                .accessibilityLabel(isMuted.wrappedValue ? PostRecordingText.unmute : PostRecordingText.mute)
+
+                Slider(
+                    value: Binding(
+                        get: { isMuted.wrappedValue ? 0 : Double(volume.wrappedValue) },
+                        set: { volume.wrappedValue = Float($0) }
+                    ),
+                    in: 0...1
+                )
+                .frame(width: 72)
+                .controlSize(.mini)
+                .accessibilityLabel("Playback volume")
+            }
+            .frame(width: 150, alignment: .leading)
+
             Spacer()
 
             Button {
@@ -1419,17 +1907,27 @@ struct PlaybackTransport: View {
             .help(PostRecordingText.forwardFiveSeconds)
             .accessibilityLabel(PostRecordingText.forwardFiveSeconds)
 
+            if let shuttleSpeedBadge {
+                Text(shuttleSpeedBadge)
+                    .font(.caption.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(Color.accentColor))
+                    .accessibilityLabel("Playback speed \(shuttleSpeedBadge)")
+            }
+
             Spacer()
 
             Text(
-                "\(PostRecordingTimelineMath.formattedTime(currentTime)) / \(PostRecordingTimelineMath.formattedTime(duration))"
+                "\(PostRecordingTimelineMath.formattedTime(currentTime, showHundredths: showHundredths)) / \(PostRecordingTimelineMath.formattedTime(duration, showHundredths: showHundredths))"
             )
             .font(.body.monospacedDigit())
             .foregroundStyle(.secondary)
             .frame(width: 150, alignment: .trailing)
             .accessibilityLabel(PostRecordingText.editedPlaybackTime)
             .accessibilityValue(
-                "\(PostRecordingTimelineMath.formattedTime(currentTime)) of \(PostRecordingTimelineMath.formattedTime(duration))"
+                "\(PostRecordingTimelineMath.formattedTime(currentTime, showHundredths: showHundredths)) of \(PostRecordingTimelineMath.formattedTime(duration, showHundredths: showHundredths))"
             )
         }
         .disabled(!isEnabled)

@@ -26,6 +26,35 @@ final class CursorTimelineTests: XCTestCase {
         XCTAssertEqual(timeline.sample(at: 20), second)
     }
 
+    func testFocalPointAtTimeClampsAndReturnsNilWhenCursorOutside() throws {
+        let timeline = CursorTimeline(samples: [
+            CursorTimeline.Sample(
+                time: 0.5,
+                position: CursorTimeline.Position(x: 0.25, y: 0.75),
+                pressedButtons: 0
+            ),
+            CursorTimeline.Sample(
+                time: 1.5,
+                position: nil,
+                pressedButtons: 0
+            ),
+            CursorTimeline.Sample(
+                time: 2.5,
+                position: CursorTimeline.Position(x: 1.4, y: -0.2),
+                pressedButtons: 1
+            ),
+        ])
+
+        XCTAssertNil(timeline.focalPoint(at: 0.2))
+        let aimed = try XCTUnwrap(timeline.focalPoint(at: 1.0))
+        XCTAssertEqual(aimed.x, 0.25, accuracy: 0.000_001)
+        XCTAssertEqual(aimed.y, 0.75, accuracy: 0.000_001)
+        XCTAssertNil(timeline.focalPoint(at: 2.0))
+        let clamped = try XCTUnwrap(timeline.focalPoint(at: 3.0))
+        XCTAssertEqual(clamped.x, 1.0, accuracy: 0.000_001)
+        XCTAssertEqual(clamped.y, 0.0, accuracy: 0.000_001)
+    }
+
     func testFramedWindowCursorPositionUsesFinalVideoCoordinates() throws {
         let frame = FrameCompositor.WindowFrame(
             canvasSize: CGSize(width: 120, height: 80),

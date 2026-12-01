@@ -1,4 +1,5 @@
 import AVFoundation
+import AppKit
 import CoreGraphics
 import SwiftUI
 import os
@@ -71,12 +72,47 @@ enum PostRecordingTimelineMath {
         return edit.sourceTime(forEditedTime: targetEditedTime)
     }
 
-    static func formattedTime(_ seconds: Double) -> String {
-        guard seconds.isFinite else { return "0:00.0" }
-        let tenths = Int((max(0, seconds) * 10).rounded(.down))
+    static func formattedTime(_ seconds: Double, showHundredths: Bool = false) -> String {
+        guard seconds.isFinite else { return showHundredths ? "0:00.00" : "0:00.0" }
+        if showHundredths {
+            let hundredths = Int((max(0, seconds) * 100 + 1e-9).rounded(.down))
+            let minutes = hundredths / 6000
+            let wholeSeconds = (hundredths / 100) % 60
+            return String(format: "%d:%02d.%02d", minutes, wholeSeconds, hundredths % 100)
+        }
+        let tenths = Int((max(0, seconds) * 10 + 1e-9).rounded(.down))
         let minutes = tenths / 600
         let wholeSeconds = (tenths / 10) % 60
         return String(format: "%d:%02d.%d", minutes, wholeSeconds, tenths % 10)
+    }
+
+    static func rulerTickInterval(duration: Double, width: CGFloat) -> Double {
+        guard duration.isFinite, duration > 0, width.isFinite, width > 0 else { return 1 }
+        let targetSpacing: CGFloat = 80
+        let targetCount = max(2, Double(width / targetSpacing))
+        let roughStep = duration / targetCount
+        let steps: [Double] = [0.25, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600]
+        return steps.first { $0 >= roughStep } ?? 600
+    }
+
+    static func snappedTime(
+        _ time: Double,
+        candidates: [Double],
+        scale: TimelineScale,
+        thresholdPoints: CGFloat = 6
+    ) -> Double {
+        guard time.isFinite, thresholdPoints > 0 else { return time }
+        let position = scale.position(time)
+        var bestTime = time
+        var bestDistance = thresholdPoints
+        for candidate in candidates where candidate.isFinite {
+            let distance = abs(scale.position(candidate) - position)
+            if distance < bestDistance {
+                bestDistance = distance
+                bestTime = candidate
+            }
+        }
+        return bestTime
     }
 }
 
@@ -170,8 +206,38 @@ private struct ZoomResizeState {
     var currentSpan: TimelineSpan
 }
 
+private struct ZoomMoveState {
+    let sceneID: ZoomScene.ID
+    let originalSpan: TimelineSpan
+    var currentSpan: TimelineSpan
+}
+
+private struct ResizeCursorModifier: ViewModifier {
+    @State private var isPushed = false
+
+    func body(content: Content) -> some View {
+        content
+            .onHover { hovering in
+                if hovering && !isPushed {
+                    NSCursor.resizeLeftRight.push()
+                    isPushed = true
+                } else if !hovering && isPushed {
+                    NSCursor.pop()
+                    isPushed = false
+                }
+            }
+            .onDisappear {
+                if isPushed {
+                    NSCursor.pop()
+                    isPushed = false
+                }
+            }
+    }
+}
+
 private struct ZoomSceneSettingsPopover: View {
     @Binding var settings: ZoomSceneSettings
+    let onDelete: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -201,6 +267,13 @@ private struct ZoomSceneSettingsPopover: View {
             }
             .labelsHidden()
             .pickerStyle(.segmented)
+
+            Divider()
+
+            Button(role: .destructive, action: onDelete) {
+                Label(PostRecordingText.deleteZoom, systemImage: "trash")
+                    .frame(maxWidth: .infinity)
+            }
         }
         .controlSize(.small)
         .padding()
@@ -217,6 +290,9 @@ private struct ZoomSceneSettingsPopover: View {
 
 struct PostRecordingTimelineView: View {
     private static let zoomLaneCoordinateSpaceName = "ZoomLane"
+    private static let filmstripCoordinateSpaceName = "FilmstripLane"
+    private static let minimumTimelineZoom: CGFloat = 1
+    private static let maximumTimelineZoom: CGFloat = 8
 
     let videoURL: URL
     @Binding var edit: TimelineEdit
@@ -230,13 +306,20 @@ struct PostRecordingTimelineView: View {
     /// handle can show the frame it is moving over. Nil ends the scrub.
     let onScrub: (Double?) -> Void
     let onSelectZoomScene: (ZoomScene.ID) -> Void
+    var cursorTimeline: CursorTimeline = .empty
+    var canClearSelectionOnEscape: Bool = true
+    var onDraftEditChanged: ((TimelineEdit?) -> Void)? = nil
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var playheadDragOrigin: Double?
     @State private var trimDrag: TrimDrag?
     @State private var zoomDraftStart: Double?
     @State private var zoomDraftSpan: TimelineSpan?
     @State private var zoomResizeState: ZoomResizeState?
+    @State private var zoomMoveState: ZoomMoveState?
     @State private var zoomSettingsPopoverSceneID: ZoomScene.ID?
+    @State private var isFilmstripDragging = false
+    @State private var timelineZoom: CGFloat = 1
     /// The trim frame turns yellow only while the pointer is over the
     /// timeline or a handle is dragged, so the clip does not look selected.
     @State private var isHoveringTimeline = false
@@ -247,12 +330,21 @@ struct PostRecordingTimelineView: View {
 
     private let timelineGutter: CGFloat = 14
     private let trimHandleWidth: CGFloat = 12
+    private let rulerHeight: CGFloat = 18
     private let zoomLaneHeight: CGFloat = 30
     private let laneSpacing: CGFloat = 6
     private let filmstripHeight: CGFloat = 104
 
+    private var zoomLaneTop: CGFloat {
+        rulerHeight + 2
+    }
+
+    private var filmstripTop: CGFloat {
+        zoomLaneTop + zoomLaneHeight + laneSpacing
+    }
+
     private var timelineContentHeight: CGFloat {
-        zoomLaneHeight + laneSpacing + filmstripHeight
+        filmstripTop + filmstripHeight
     }
 
     var body: some View {
@@ -260,52 +352,58 @@ struct PostRecordingTimelineView: View {
             selectionControls
 
             GeometryReader { geometry in
+                let viewportWidth = max(1, geometry.size.width)
+                let contentWidth = max(viewportWidth, viewportWidth * timelineZoom)
                 // Laid out from the edit before a trim drag, so the strip holds
                 // still under the handle while it moves.
                 let scale = TimelineScale(
                     edit: trimDrag?.original ?? edit,
-                    width: geometry.size.width - timelineGutter * 2
+                    width: contentWidth - timelineGutter * 2
                 )
 
-                ZStack(alignment: .topLeading) {
-                    zoomLane(scale: scale)
-                        .offset(x: timelineGutter)
+                ScrollView(.horizontal, showsIndicators: timelineZoom > 1) {
+                    ZStack(alignment: .topLeading) {
+                        timeRuler(scale: scale)
+                            .offset(x: timelineGutter)
 
-                    ThumbnailFilmstrip(
-                        videoURL: videoURL,
-                        duration: edit.sourceDuration,
-                        segments: displayedEdit.clips.map { ($0.span, scale.width(for: $0.span)) },
-                        sampleCount: PostRecordingTimelineMath.thumbnailCount(forWidth: scale.width) * 2
-                    )
-                    .frame(width: scale.width, height: filmstripHeight)
-                    .offset(x: timelineGutter, y: zoomLaneHeight + laneSpacing)
-                    .accessibilityHidden(true)
+                        zoomLane(scale: scale)
+                            .offset(x: timelineGutter, y: zoomLaneTop)
 
-                    ForEach(displayedEdit.clips) { clip in
-                        clipSegment(clip, scale: scale, gutter: timelineGutter)
-                            .offset(y: zoomLaneHeight + laneSpacing)
+                        ThumbnailFilmstrip(
+                            videoURL: videoURL,
+                            duration: edit.sourceDuration,
+                            segments: displayedEdit.clips.map { ($0.span, scale.width(for: $0.span)) },
+                            sampleCount: PostRecordingTimelineMath.thumbnailCount(forWidth: scale.width) * 2
+                        )
+                        .frame(width: scale.width, height: filmstripHeight)
+                        .offset(x: timelineGutter, y: filmstripTop)
+                        .accessibilityHidden(true)
+
+                        ZStack(alignment: .topLeading) {
+                            ForEach(displayedEdit.clips) { clip in
+                                clipSegment(clip, scale: scale)
+                            }
+                        }
+                        .frame(width: scale.width, height: filmstripHeight, alignment: .topLeading)
+                        .coordinateSpace(name: Self.filmstripCoordinateSpaceName)
+                        .offset(x: timelineGutter, y: filmstripTop)
+
+                        keptFrame(scale: scale, gutter: timelineGutter)
+                            .offset(y: filmstripTop)
+
+                        playhead(scale: scale, gutter: timelineGutter)
+
+                        // Above the playhead, which starts on the start handle;
+                        // the playhead stays reachable by its knob.
+                        trimHandle(.start, scale: scale, gutter: timelineGutter)
+                            .offset(y: filmstripTop)
+                        trimHandle(.end, scale: scale, gutter: timelineGutter)
+                            .offset(y: filmstripTop)
                     }
-
-                    timelineGestureTarget(scale: scale)
-                        .offset(x: timelineGutter, y: zoomLaneHeight + laneSpacing)
-
-                    keptFrame(scale: scale, gutter: timelineGutter)
-                        .offset(y: zoomLaneHeight + laneSpacing)
-
-                    playhead(scale: scale, gutter: timelineGutter)
-
-                    // Above the playhead, which starts on the start handle;
-                    // the playhead stays reachable by its knob.
-                    trimHandle(.start, scale: scale, gutter: timelineGutter)
-                        .offset(y: zoomLaneHeight + laneSpacing)
-                    trimHandle(.end, scale: scale, gutter: timelineGutter)
-                        .offset(y: zoomLaneHeight + laneSpacing)
-                }
-                .contextMenu {
-                    timelineContextMenu
+                    .frame(width: contentWidth, height: timelineContentHeight + 14, alignment: .topLeading)
                 }
                 .onHover { isHoveringTimeline = $0 }
-                .animation(.easeOut(duration: 0.15), value: showsTrimFrame)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: showsTrimFrame)
             }
             .frame(height: timelineContentHeight + 14)
         }
@@ -323,11 +421,14 @@ struct PostRecordingTimelineView: View {
             }
         }
         .onChange(of: edit) { _, _ in
-            let hadActiveDraft = trimDrag != nil || zoomResizeState != nil || zoomDraftSpan != nil
+            let hadActiveDraft =
+                trimDrag != nil || zoomResizeState != nil || zoomMoveState != nil || zoomDraftSpan != nil
             trimDrag = nil
             zoomResizeState = nil
+            zoomMoveState = nil
             zoomDraftStart = nil
             zoomDraftSpan = nil
+            onDraftEditChanged?(nil)
             if hadActiveDraft {
                 onScrub(nil)
             }
@@ -347,6 +448,18 @@ struct PostRecordingTimelineView: View {
             }
 
             Spacer()
+
+            timelineZoomControls
+
+            if !edit.zoomScenesOverlappingDeletedClips.isEmpty {
+                Button {
+                    cleanUpOverlappingZoomScenes()
+                } label: {
+                    Label(PostRecordingText.cleanUpZooms, systemImage: "wand.and.stars")
+                }
+                .controlSize(.small)
+                .help(PostRecordingText.cleanUpZoomsHelp)
+            }
 
             if case .clip(let id) = selection, let clip = edit.clip(id: id) {
                 if clip.isDeleted {
@@ -371,6 +484,15 @@ struct PostRecordingTimelineView: View {
             }
 
             Button {
+                addZoomSceneAtPlayhead()
+            } label: {
+                Label(PostRecordingText.addZoom, systemImage: "plus.magnifyingglass")
+            }
+            .keyboardShortcut("z", modifiers: [])
+            .help(PostRecordingText.addZoomHelp)
+            .disabled(edit.availableZoomSpan(containing: currentSourceTime) == nil)
+
+            Button {
                 splitClipAtPlayhead()
             } label: {
                 Label(PostRecordingText.split, systemImage: "scissors")
@@ -384,6 +506,59 @@ struct PostRecordingTimelineView: View {
         }
     }
 
+    private var timelineZoomControls: some View {
+        HStack(spacing: 4) {
+            Button {
+                adjustTimelineZoom(by: -0.5)
+            } label: {
+                Image(systemName: "minus.magnifyingglass")
+            }
+            .buttonStyle(.borderless)
+            .keyboardShortcut("-", modifiers: .command)
+            .disabled(timelineZoom <= Self.minimumTimelineZoom)
+            .help("Zoom out timeline (⌘-)")
+            .accessibilityLabel("Zoom out timeline")
+
+            Slider(
+                value: $timelineZoom,
+                in: Self.minimumTimelineZoom...Self.maximumTimelineZoom
+            )
+            .frame(width: 68)
+            .controlSize(.mini)
+            .accessibilityLabel("Timeline zoom")
+            .accessibilityValue("\(Int((timelineZoom * 100).rounded())) percent")
+
+            Button {
+                adjustTimelineZoom(by: 0.5)
+            } label: {
+                Image(systemName: "plus.magnifyingglass")
+            }
+            .buttonStyle(.borderless)
+            .keyboardShortcut("+", modifiers: .command)
+            .disabled(timelineZoom >= Self.maximumTimelineZoom)
+            .help("Zoom in timeline (⌘+)")
+            .accessibilityLabel("Zoom in timeline")
+
+            if timelineZoom > Self.minimumTimelineZoom {
+                Button("\(String(format: "%.1f×", timelineZoom))") {
+                    timelineZoom = Self.minimumTimelineZoom
+                }
+                .buttonStyle(.borderless)
+                .font(.caption.monospacedDigit())
+                .keyboardShortcut("0", modifiers: .command)
+                .help("Reset timeline zoom (⌘0)")
+                .accessibilityLabel("Reset timeline zoom")
+            }
+        }
+    }
+
+    private func adjustTimelineZoom(by delta: CGFloat) {
+        timelineZoom = min(
+            Self.maximumTimelineZoom,
+            max(Self.minimumTimelineZoom, timelineZoom + delta)
+        )
+    }
+
     /// Escape clears the selection, and Delete removes a selected zoom
     /// scene, whose own trash button is its visible delete control.
     private var selectionShortcuts: some View {
@@ -392,7 +567,11 @@ struct PostRecordingTimelineView: View {
                 selection = .none
             }
             .keyboardShortcut(.cancelAction)
-            .disabled(selection == .none)
+            .disabled(
+                selection == .none
+                    || !canClearSelectionOnEscape
+                    || zoomSettingsPopoverSceneID != nil
+            )
 
             if case .zoomScene = selection {
                 Button("") {
@@ -404,6 +583,59 @@ struct PostRecordingTimelineView: View {
         .opacity(0)
         .allowsHitTesting(false)
         .accessibilityHidden(true)
+    }
+
+    private func timeRuler(scale: TimelineScale) -> some View {
+        let interval = PostRecordingTimelineMath.rulerTickInterval(
+            duration: edit.sourceDuration,
+            width: scale.width
+        )
+        let tickCount = Int(floor(edit.sourceDuration / interval))
+        let times = (0...tickCount).map { Double($0) * interval }
+
+        return ZStack(alignment: .topLeading) {
+            ForEach(times, id: \.self) { time in
+                let x = scale.position(time)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(PostRecordingTimelineMath.formattedTime(time))
+                        .font(.system(size: 9).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .fixedSize()
+                    Rectangle()
+                        .fill(Color(nsColor: .separatorColor))
+                        .frame(width: 1, height: 4)
+                }
+                .offset(x: min(max(0, x), max(0, scale.width - 30)))
+            }
+        }
+        .frame(width: scale.width, height: rulerHeight, alignment: .topLeading)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    private var snapCandidates: [Double] {
+        var candidates: [Double] = [0, edit.sourceDuration, currentSourceTime]
+        for clip in edit.clips {
+            candidates.append(clip.span.start)
+            candidates.append(clip.span.end)
+        }
+        return candidates
+    }
+
+    private func snappedSourceTime(
+        _ time: Double,
+        scale: TimelineScale,
+        includePlayhead: Bool = true
+    ) -> Double {
+        var candidates: [Double] = [0, edit.sourceDuration]
+        if includePlayhead {
+            candidates.append(currentSourceTime)
+        }
+        for clip in edit.clips {
+            candidates.append(clip.span.start)
+            candidates.append(clip.span.end)
+        }
+        return PostRecordingTimelineMath.snappedTime(time, candidates: candidates, scale: scale)
     }
 
     private var selectionDescription: String {
@@ -425,22 +657,25 @@ struct PostRecordingTimelineView: View {
     }
 
     @ViewBuilder
-    private var timelineContextMenu: some View {
-        if let id = contextClipID, let clip = edit.clip(id: id) {
-            if clip.isDeleted {
-                Button(PostRecordingText.restoreClip) {
-                    restoreClip(id: id)
-                }
-            } else {
-                Button(PostRecordingText.deleteClip, role: .destructive) {
-                    deleteClip(id: id)
-                }
-                .keyboardShortcut(.delete, modifiers: [])
-                .disabled(!edit.canDeleteClip(id: id))
+    private func clipContextMenu(for clip: TimelineClip) -> some View {
+        if clip.isDeleted {
+            Button(PostRecordingText.restoreClip) {
+                restoreClip(id: clip.id)
             }
-
-            Divider()
+        } else {
+            Button(PostRecordingText.deleteClip, role: .destructive) {
+                deleteClip(id: clip.id)
+            }
+            .keyboardShortcut(.delete, modifiers: [])
+            .disabled(!edit.canDeleteClip(id: clip.id))
         }
+
+        Divider()
+
+        Button(PostRecordingText.addZoomSceneAtPlayhead) {
+            addZoomSceneAtPlayhead()
+        }
+        .disabled(edit.availableZoomSpan(containing: currentSourceTime) == nil)
 
         Button(PostRecordingText.splitClipAtPlayhead) {
             splitClipAtPlayhead()
@@ -449,37 +684,26 @@ struct PostRecordingTimelineView: View {
         .disabled(!edit.canSplit(at: currentSourceTime))
     }
 
-    private var contextClipID: TimelineClip.ID? {
-        if case .clip(let id) = selection, edit.clip(id: id)?.isDeleted == true {
-            return id
-        }
-        return edit.clipID(at: currentSourceTime)
-    }
-
-    private func timelineGestureTarget(scale: TimelineScale) -> some View {
-        Color.clear
-            .contentShape(Rectangle())
-            .frame(width: scale.width, height: filmstripHeight)
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { value in
-                        guard abs(value.translation.width) >= 3 else { return }
-                        seekAndSelect(at: value.location.x, scale: scale, isDrag: true)
-                    }
-                    .onEnded { value in
-                        seekAndSelect(
-                            at: value.location.x,
-                            scale: scale,
-                            isDrag: abs(value.translation.width) >= 3
-                        )
-                    }
-            )
-            .accessibilityElement()
-            .accessibilityLabel(PostRecordingText.timeline)
-            .accessibilityValue(selectionDescription)
-            .accessibilityHint(PostRecordingText.timelineHelp)
-            .accessibilityAction(named: Text(PostRecordingText.splitClipAtPlayhead)) {
-                splitClipAtPlayhead()
+    private func filmstripDragGesture(scale: TimelineScale) -> some Gesture {
+        DragGesture(minimumDistance: 0, coordinateSpace: .named(Self.filmstripCoordinateSpaceName))
+            .onChanged { value in
+                guard abs(value.translation.width) >= 3 || isFilmstripDragging else { return }
+                isFilmstripDragging = true
+                let rawTime = scale.sourceTime(at: value.location.x)
+                let time = snappedSourceTime(rawTime, scale: scale, includePlayhead: false)
+                onScrub(time)
+            }
+            .onEnded { value in
+                let wasDragging = isFilmstripDragging || abs(value.translation.width) >= 3
+                isFilmstripDragging = false
+                if wasDragging {
+                    let rawTime = scale.sourceTime(at: value.location.x)
+                    let time = snappedSourceTime(rawTime, scale: scale, includePlayhead: false)
+                    onScrub(nil)
+                    onSeek(time)
+                } else {
+                    seekAndSelect(at: value.location.x, scale: scale, isDrag: false)
+                }
             }
     }
 
@@ -533,12 +757,14 @@ struct PostRecordingTimelineView: View {
         let isSelected = selection == .zoomScene(scene.id)
         let span = displayedZoomSpan(for: scene)
         let blockWidth = scale.width(for: span)
+        let overlap = edit.deletedClipOverlap(for: scene)
 
         return zoomBlock(
             span: span,
             level: scene.settings.level,
             scale: scale,
-            isSelected: isSelected
+            isSelected: isSelected,
+            deletedOverlap: overlap
         )
         .contentShape(Rectangle())
         .onTapGesture {
@@ -549,12 +775,16 @@ struct PostRecordingTimelineView: View {
                 selectZoomScene(scene.id)
             }
         }
+        .gesture(zoomMoveGesture(scene: scene, scale: scale))
         .popover(
             isPresented: zoomSettingsPopoverPresented(for: scene.id),
             attachmentAnchor: .rect(.bounds),
             arrowEdge: .bottom
         ) {
-            ZoomSceneSettingsPopover(settings: zoomSettingsBinding(for: scene.id))
+            ZoomSceneSettingsPopover(
+                settings: zoomSettingsBinding(for: scene.id),
+                onDelete: { removeZoomScene(id: scene.id) }
+            )
         }
         .overlay(alignment: .trailing) {
             if isSelected, blockWidth >= 88 {
@@ -593,17 +823,29 @@ struct PostRecordingTimelineView: View {
             }
         }
         .contextMenu {
-            Button(PostRecordingText.deleteZoomScene, role: .destructive) {
+            Button(PostRecordingText.zoomSettings) {
+                selectZoomScene(scene.id)
+                zoomSettingsPopoverSceneID = scene.id
+            }
+            Divider()
+            Button(PostRecordingText.deleteZoom, role: .destructive) {
                 removeZoomScene(id: scene.id)
             }
         }
+        .help(
+            overlap == .none
+                ? "Drag to move, click when selected for settings"
+                : overlap == .full
+                    ? "Inside deleted footage — will not appear in exports"
+                    : "Partially overlaps deleted footage"
+        )
         .offset(x: scale.position(span.start))
         .accessibilityElement(children: .contain)
         .accessibilityLabel(PostRecordingText.zoomScene)
         .accessibilityValue(
             "\(scene.settings.level.accessibilityLabel), \(formattedLength(span))"
         )
-        .accessibilityHint("Select to adjust zoom and focal point. Drag either edge to resize.")
+        .accessibilityHint("Select to adjust zoom and focal point. Drag to move or drag either edge to resize.")
         .accessibilityFocused($focusedZoomSceneID, equals: scene.id)
         .accessibilityAction {
             selectZoomScene(scene.id)
@@ -650,8 +892,59 @@ struct PostRecordingTimelineView: View {
     }
 
     private func displayedZoomSpan(for scene: ZoomScene) -> TimelineSpan {
-        guard zoomResizeState?.sceneID == scene.id else { return scene.span }
-        return zoomResizeState?.currentSpan ?? scene.span
+        if let zoomResizeState, zoomResizeState.sceneID == scene.id {
+            return zoomResizeState.currentSpan
+        }
+        if let zoomMoveState, zoomMoveState.sceneID == scene.id {
+            return zoomMoveState.currentSpan
+        }
+        return scene.span
+    }
+
+    private func zoomMoveGesture(scene: ZoomScene, scale: TimelineScale) -> some Gesture {
+        DragGesture(minimumDistance: 4, coordinateSpace: .named(Self.zoomLaneCoordinateSpaceName))
+            .onChanged { value in
+                let state: ZoomMoveState
+                if let current = zoomMoveState, current.sceneID == scene.id {
+                    state = current
+                } else {
+                    state = ZoomMoveState(
+                        sceneID: scene.id,
+                        originalSpan: scene.span,
+                        currentSpan: scene.span
+                    )
+                }
+                let rawStart = scale.translatedSourceTime(
+                    origin: state.originalSpan.start,
+                    translation: value.translation.width
+                )
+                let snappedStart = snappedSourceTime(rawStart, scale: scale)
+                let offset = snappedStart - state.originalSpan.start
+                guard let moved = edit.clampedMovedZoomSpan(id: scene.id, offset: offset) else {
+                    return
+                }
+                zoomMoveState = ZoomMoveState(
+                    sceneID: state.sceneID,
+                    originalSpan: state.originalSpan,
+                    currentSpan: moved
+                )
+                onScrub(moved.start + moved.duration / 2)
+            }
+            .onEnded { _ in
+                finishZoomMove(sceneID: scene.id)
+            }
+    }
+
+    private func finishZoomMove(sceneID: ZoomScene.ID) {
+        defer { onScrub(nil) }
+        guard let state = zoomMoveState, state.sceneID == sceneID else { return }
+        zoomMoveState = nil
+        guard state.currentSpan != state.originalSpan else { return }
+        do {
+            try edit.resizeZoomScene(id: sceneID, to: state.currentSpan)
+        } catch {
+            showEditError(error.localizedDescription)
+        }
     }
 
     private func zoomResizeHandle(
@@ -669,6 +962,7 @@ struct PostRecordingTimelineView: View {
         }
         .frame(width: 16, height: zoomLaneHeight)
         .contentShape(Rectangle())
+        .modifier(ResizeCursorModifier())
         .gesture(zoomResizeGesture(scene: scene, edge: edge, scale: scale))
         .accessibilityElement()
         .accessibilityLabel(edge == .leading ? "Zoom start" : "Zoom end")
@@ -793,20 +1087,47 @@ struct PostRecordingTimelineView: View {
         span: TimelineSpan,
         level: ZoomSceneSettings.Level,
         scale: TimelineScale,
-        isSelected: Bool
+        isSelected: Bool,
+        deletedOverlap: ZoomSceneDeletedOverlap = .none
     ) -> some View {
         let blockWidth = scale.width(for: span)
+        let fillColor: Color = deletedOverlap == .none ? .accentColor : .orange
+        let fillOpacity: Double =
+            switch deletedOverlap {
+            case .none:
+                isSelected ? 0.85 : 0.62
+            case .partial:
+                isSelected ? 0.72 : 0.52
+            case .full:
+                isSelected ? 0.48 : 0.32
+            }
+
         return ZStack {
             RoundedRectangle(cornerRadius: 5)
-                .fill(Color.accentColor.opacity(isSelected ? 0.85 : 0.62))
-            if blockWidth >= 60 {
-                Text("Zoom \(level.label)")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
+                .fill(fillColor.opacity(fillOpacity))
+            HStack(spacing: 4) {
+                if deletedOverlap != .none, blockWidth >= 24 {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.white)
+                }
+                if blockWidth >= 60 {
+                    Text("Zoom \(level.label)")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                }
             }
-            RoundedRectangle(cornerRadius: 5)
-                .stroke(.white.opacity(isSelected ? 1 : 0.75), lineWidth: isSelected ? 2 : 1)
+            if deletedOverlap == .full {
+                RoundedRectangle(cornerRadius: 5)
+                    .stroke(
+                        .white.opacity(isSelected ? 0.95 : 0.7),
+                        style: StrokeStyle(lineWidth: isSelected ? 2 : 1, dash: [4, 3])
+                    )
+            } else {
+                RoundedRectangle(cornerRadius: 5)
+                    .stroke(.white.opacity(isSelected ? 1 : 0.75), lineWidth: isSelected ? 2 : 1)
+            }
         }
         .frame(width: max(3, blockWidth), height: zoomLaneHeight)
     }
@@ -843,9 +1164,14 @@ struct PostRecordingTimelineView: View {
             }
     }
 
-    private func addZoomScene(span: TimelineSpan) {
+    private func addZoomScene(span: TimelineSpan, aimTime: Double? = nil) {
+        let targetTime = aimTime ?? (span.start + span.duration / 2)
+        let focalPoint =
+            cursorTimeline.focalPoint(at: targetTime)
+            ?? cursorTimeline.focalPoint(at: span.start)
+            ?? .center
         do {
-            let id = try edit.addZoomScene(span: span)
+            let id = try edit.addZoomScene(span: span, focalPoint: focalPoint)
             selectZoomScene(id)
         } catch {
             showEditError(error.localizedDescription)
@@ -863,7 +1189,12 @@ struct PostRecordingTimelineView: View {
             return
         }
         let start = min(max(gap.start, currentSourceTime), gap.end - duration)
-        addZoomScene(span: TimelineSpan(start: start, end: start + duration))
+        addZoomScene(span: TimelineSpan(start: start, end: start + duration), aimTime: currentSourceTime)
+    }
+
+    private func cleanUpOverlappingZoomScenes() {
+        edit.cleanUpZoomScenesOverlappingDeletedClips()
+        selection = selection.validated(for: edit)
     }
 
     private func deleteSelection() {
@@ -882,6 +1213,9 @@ struct PostRecordingTimelineView: View {
         if zoomResizeState?.sceneID == id {
             zoomResizeState = nil
         }
+        if zoomMoveState?.sceneID == id {
+            zoomMoveState = nil
+        }
         if zoomSettingsPopoverSceneID == id {
             zoomSettingsPopoverSceneID = nil
         }
@@ -891,8 +1225,7 @@ struct PostRecordingTimelineView: View {
 
     private func clipSegment(
         _ clip: TimelineClip,
-        scale: TimelineScale,
-        gutter: CGFloat
+        scale: TimelineScale
     ) -> some View {
         let width = scale.width(for: clip.span)
         let isSelected = selection == .clip(clip.id)
@@ -921,8 +1254,12 @@ struct PostRecordingTimelineView: View {
                 )
         }
         .frame(width: max(2, width), height: filmstripHeight)
-        .offset(x: gutter + scale.position(clip.span.start))
-        .allowsHitTesting(false)
+        .contentShape(Rectangle())
+        .gesture(filmstripDragGesture(scale: scale))
+        .contextMenu {
+            clipContextMenu(for: clip)
+        }
+        .offset(x: scale.position(clip.span.start))
         .accessibilityElement()
         .accessibilityLabel(clip.isDeleted ? PostRecordingText.deletedClip : PostRecordingText.clip)
         .accessibilityValue(formattedLength(clip.span))
@@ -978,12 +1315,14 @@ struct PostRecordingTimelineView: View {
     }
 
     private func trimHandle(_ edge: TrimEdge, scale: TimelineScale, gutter: CGFloat) -> some View {
-        let x = gutter + scale.position(keptEdge(edge, of: displayedEdit))
+        let edgeTime = keptEdge(edge, of: displayedEdit)
+        let x = gutter + scale.position(edgeTime)
         let trimmed =
             edge == .start
-            ? keptEdge(.start, of: edit)
-            : edit.sourceDuration - keptEdge(.end, of: edit)
+            ? keptEdge(.start, of: displayedEdit)
+            : displayedEdit.sourceDuration - keptEdge(.end, of: displayedEdit)
         let radius: CGFloat = 5
+        let isDraggingThisEdge = trimDrag?.edge == edge
 
         return UnevenRoundedRectangle(
             topLeadingRadius: edge == .start ? radius : 0,
@@ -997,8 +1336,22 @@ struct PostRecordingTimelineView: View {
                 .font(.system(size: 13, weight: .heavy))
                 .foregroundStyle(showsTrimFrame ? .black.opacity(0.65) : .white.opacity(0.85))
         }
+        .overlay(alignment: .top) {
+            if isDraggingThisEdge {
+                Text(PostRecordingTimelineMath.formattedTime(edgeTime))
+                    .font(.caption2.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(.black)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(Color.yellow))
+                    .fixedSize()
+                    .offset(y: -22)
+                    .allowsHitTesting(false)
+            }
+        }
         .frame(width: trimHandleWidth, height: filmstripHeight)
         .contentShape(Rectangle())
+        .modifier(ResizeCursorModifier())
         .offset(x: edge == .start ? x - trimHandleWidth : x)
         .gesture(trimGesture(edge, scale: scale))
         .help(PostRecordingText.trimHandleHelp)
@@ -1017,19 +1370,20 @@ struct PostRecordingTimelineView: View {
             .onChanged { value in
                 let original = trimDrag?.original ?? edit
                 var draft = original
-                draft.trim(
-                    edge,
-                    to: scale.translatedSourceTime(
-                        origin: keptEdge(edge, of: original),
-                        translation: value.translation.width
-                    )
+                let rawTarget = scale.translatedSourceTime(
+                    origin: keptEdge(edge, of: original),
+                    translation: value.translation.width
                 )
+                let snappedTarget = snappedSourceTime(rawTarget, scale: scale)
+                draft.trim(edge, to: snappedTarget)
                 trimDrag = TrimDrag(edge: edge, original: original, draft: draft)
+                onDraftEditChanged?(draft)
                 onScrub(keptEdge(edge, of: draft))
             }
             .onEnded { _ in
                 guard let trimDrag else { return }
                 self.trimDrag = nil
+                onDraftEditChanged?(nil)
                 onScrub(nil)
                 if trimDrag.draft != edit {
                     edit = trimDrag.draft
@@ -1053,7 +1407,7 @@ struct PostRecordingTimelineView: View {
                 .frame(width: 12, height: 12)
             Rectangle()
                 .fill(Color.accentColor)
-                .frame(width: 3, height: timelineContentHeight + 2)
+                .frame(width: 3, height: zoomLaneHeight + laneSpacing + filmstripHeight + 2)
                 .shadow(color: .black.opacity(0.7), radius: 1)
         }
         .frame(width: 18)
@@ -1062,7 +1416,7 @@ struct PostRecordingTimelineView: View {
         .contentShape(Rectangle())
         .offset(
             x: gutter + scale.position(currentSourceTime) - 9,
-            y: -8
+            y: zoomLaneTop - 8
         )
         .gesture(playheadGesture(scale: scale))
         .accessibilityElement()
@@ -1090,20 +1444,22 @@ struct PostRecordingTimelineView: View {
                 if playheadDragOrigin == nil {
                     playheadDragOrigin = currentSourceTime
                 }
-                let newTime = scale.translatedSourceTime(
+                let rawTime = scale.translatedSourceTime(
                     origin: playheadDragOrigin ?? currentSourceTime,
                     translation: value.translation.width
                 )
+                let newTime = snappedSourceTime(rawTime, scale: scale, includePlayhead: false)
                 onScrub(newTime)
             }
             .onEnded { value in
                 let origin = playheadDragOrigin ?? currentSourceTime
                 playheadDragOrigin = nil
                 onScrub(nil)
-                let finalTime = scale.translatedSourceTime(
+                let rawFinal = scale.translatedSourceTime(
                     origin: origin,
                     translation: value.translation.width
                 )
+                let finalTime = snappedSourceTime(rawFinal, scale: scale, includePlayhead: false)
                 onSeek(finalTime)
             }
     }
@@ -1134,12 +1490,13 @@ struct PostRecordingTimelineView: View {
     }
 
     private func splitClipAtPlayhead() {
-        guard let id = edit.splitClip(at: currentSourceTime) else {
+        guard let rightClipID = edit.splitClip(at: currentSourceTime) else {
             showEditError(PostRecordingText.splitClipFailedMessage)
             return
         }
-        selection = .clip(id)
-        focusedClipID = id
+        let selectedID = edit.preferredClipSelectionAfterSplit(rightClipID: rightClipID)
+        selection = .clip(selectedID)
+        focusedClipID = selectedID
     }
 
     private func deleteClip(id: TimelineClip.ID) {

@@ -31,8 +31,14 @@ struct ZoomFocusEditor: View {
     let scale: Double
     let onChange: (UnitPoint2D) -> Void
 
+    private struct FrameLoadKey: Equatable {
+        let sourceTime: Double
+        let retryCount: Int
+    }
+
     @State private var frame: CGImage?
     @State private var loadFailed = false
+    @State private var retryCount = 0
 
     var body: some View {
         GeometryReader { geometry in
@@ -69,18 +75,27 @@ struct ZoomFocusEditor: View {
                 }
                 .coordinateSpace(name: Self.coordinateSpaceName)
             } else if loadFailed {
-                ContentUnavailableView(
-                    "Could Not Load Zoom Frame",
-                    systemImage: "exclamationmark.triangle",
-                    description: Text("Select the zoom scene again to retry.")
-                )
+                ContentUnavailableView {
+                    Label("Could Not Load Zoom Frame", systemImage: "exclamationmark.triangle")
+                } description: {
+                    Text("Click Try Again to reload the frame for this zoom scene.")
+                } actions: {
+                    Button("Try Again") {
+                        retryCount += 1
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    retryCount += 1
+                }
             } else {
                 ProgressView("Loading zoom frame...")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .background(Color.black)
-        .task(id: sourceTime) {
+        .task(id: FrameLoadKey(sourceTime: sourceTime, retryCount: retryCount)) {
             await loadFrame()
         }
         .accessibilityElement(children: .contain)

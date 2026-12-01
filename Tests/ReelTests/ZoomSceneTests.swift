@@ -239,6 +239,45 @@ final class ZoomSceneTests: XCTestCase {
         XCTAssertEqual(edit.zoomScene(id: sceneID)?.span, TimelineSpan(start: 2, end: 8))
     }
 
+    func testClampedMovedZoomSpanKeepsDurationAndRespectsNeighbors() throws {
+        var edit = try XCTUnwrap(TimelineEdit(sourceDuration: 10))
+        _ = try edit.addZoomScene(span: TimelineSpan(start: 0.5, end: 2.0))
+        let middleID = try edit.addZoomScene(span: TimelineSpan(start: 4.0, end: 5.5))
+        _ = try edit.addZoomScene(span: TimelineSpan(start: 7.0, end: 8.5))
+
+        let movedRight = try XCTUnwrap(edit.clampedMovedZoomSpan(id: middleID, offset: 5.0))
+        XCTAssertEqual(movedRight.start, 5.5, accuracy: 0.0001)
+        XCTAssertEqual(movedRight.end, 7.0, accuracy: 0.0001)
+
+        let movedLeft = try XCTUnwrap(edit.clampedMovedZoomSpan(id: middleID, offset: -5.0))
+        XCTAssertEqual(movedLeft.start, 2.0, accuracy: 0.0001)
+        XCTAssertEqual(movedLeft.end, 3.5, accuracy: 0.0001)
+
+        try edit.resizeZoomScene(id: middleID, to: movedLeft)
+        XCTAssertEqual(edit.zoomScene(id: middleID)?.span, movedLeft)
+    }
+
+    func testDeletedClipOverlapDetectsNonePartialFullAndExplicitCleanup() throws {
+        var edit = try XCTUnwrap(TimelineEdit(sourceDuration: 10))
+        let keptID = try edit.addZoomScene(span: TimelineSpan(start: 0.5, end: 1.5))
+        let partialID = try edit.addZoomScene(span: TimelineSpan(start: 2.5, end: 5.0))
+        let fullID = try edit.addZoomScene(span: TimelineSpan(start: 5.5, end: 6.5))
+
+        let deletedClipID = try XCTUnwrap(edit.splitClip(at: 4.0))
+        _ = try XCTUnwrap(edit.splitClip(at: 7.0))
+        XCTAssertTrue(edit.deleteClip(id: deletedClipID))
+
+        XCTAssertEqual(edit.deletedClipOverlap(for: try XCTUnwrap(edit.zoomScene(id: keptID))), .none)
+        XCTAssertEqual(edit.deletedClipOverlap(for: try XCTUnwrap(edit.zoomScene(id: partialID))), .partial)
+        XCTAssertEqual(edit.deletedClipOverlap(for: try XCTUnwrap(edit.zoomScene(id: fullID))), .full)
+        XCTAssertEqual(edit.zoomScenesOverlappingDeletedClips.map(\.id), [partialID, fullID])
+
+        edit.cleanUpZoomScenesOverlappingDeletedClips()
+        XCTAssertEqual(edit.zoomScenes.map(\.id), [keptID, partialID])
+        XCTAssertEqual(edit.zoomScene(id: partialID)?.span, TimelineSpan(start: 2.5, end: 4.0))
+        XCTAssertTrue(edit.zoomScenesOverlappingDeletedClips.isEmpty)
+    }
+
     func testZoomOnlyEditIsMeaningful() throws {
         var edit = try XCTUnwrap(TimelineEdit(sourceDuration: 10))
         XCTAssertFalse(edit.hasMeaningfulChanges)

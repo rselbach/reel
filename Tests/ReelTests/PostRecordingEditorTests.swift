@@ -1,4 +1,5 @@
 import AVFoundation
+import AppKit
 import CoreGraphics
 import ImageIO
 import XCTest
@@ -35,6 +36,33 @@ final class PostRecordingEditorTests: XCTestCase {
         XCTAssertNil(weakToken)
         XCTAssertFalse(commands.canUndo())
         XCTAssertFalse(commands.canRedo())
+        XCTAssertNil(commands.undoActionName())
+        XCTAssertNil(commands.redoActionName())
+    }
+
+    func testGIFExportReducedFrameRateWarningAppearsAbove25Seconds() throws {
+        let shortEdit = try XCTUnwrap(TimelineEdit(sourceDuration: 20))
+        XCTAssertNil(GIFExport.reducedFrameRateWarning(for: shortEdit))
+        XCTAssertEqual(GIFExport.effectiveFrameRate(for: shortEdit), 12, accuracy: 0.001)
+
+        let longEdit = try XCTUnwrap(TimelineEdit(sourceDuration: 50))
+        let warning = try XCTUnwrap(GIFExport.reducedFrameRateWarning(for: longEdit))
+        XCTAssertTrue(warning.contains("6.0 fps"), warning)
+        XCTAssertEqual(GIFExport.effectiveFrameRate(for: longEdit), 6, accuracy: 0.001)
+    }
+
+    @MainActor
+    func testPasteboardReferenceCheckDetectsCopiedURL() {
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+
+        let shirleyURL = URL(fileURLWithPath: "/tmp/Greendale/shirley-sandwiches.mp4")
+        let pierceURL = URL(fileURLWithPath: "/tmp/Greendale/pierce-hawthorne.mp4")
+        pasteboard.clearContents()
+        XCTAssertTrue(pasteboard.writeObjects([shirleyURL as NSURL]))
+
+        XCTAssertTrue(PostRecordingView.isReferencedByPasteboard(shirleyURL, pasteboard: pasteboard))
+        XCTAssertFalse(PostRecordingView.isReferencedByPasteboard(pierceURL, pasteboard: pasteboard))
     }
 
     @MainActor
@@ -213,6 +241,9 @@ final class PostRecordingEditorTests: XCTestCase {
 
         XCTAssertEqual(progressValues.last, 1.0)
         XCTAssertEqual(progressValues, progressValues.sorted())
+        // Frame loop must stay below 1.0 until CGImageDestinationFinalize completes.
+        XCTAssertGreaterThan(progressValues.count, 1)
+        XCTAssertLessThan(progressValues[progressValues.count - 2], 1.0)
 
         let source = try XCTUnwrap(CGImageSourceCreateWithURL(outputURL as CFURL, nil))
         let frameCount = CGImageSourceGetCount(source)

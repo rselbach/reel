@@ -6,6 +6,7 @@ import UniformTypeIdentifiers
 
 enum VideoExportQuality: Sendable {
     case source
+    case p1080
     case p720
 }
 
@@ -40,6 +41,8 @@ enum VideoEditExporter {
                 plan.videoComposition == nil
                 ? AVAssetExportPresetPassthrough
                 : AVAssetExportPresetHighestQuality
+        case .p1080:
+            preset = AVAssetExportPreset1920x1080
         case .p720:
             preset = AVAssetExportPreset1280x720
         }
@@ -199,7 +202,9 @@ enum GIFExporter {
                 renderedFrame = image
             }
             CGImageDestinationAddImage(destination, renderedFrame, frameProperties)
-            await onProgress(Double(index + 1) / Double(sampling.times.count))
+            // Keep progress below 100% until CGImageDestinationFinalize and the
+            // final write complete, since finalizing a large GIF takes noticeable time.
+            await onProgress(0.95 * Double(index + 1) / Double(sampling.times.count))
         }
 
         try Task.checkCancellation()
@@ -207,5 +212,6 @@ enum GIFExporter {
             throw ExportError.writeFailed
         }
         try gifData.write(to: outputURL)
+        await onProgress(1)
     }
 }
