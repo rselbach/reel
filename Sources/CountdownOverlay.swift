@@ -1,9 +1,132 @@
 import AppKit
+import Carbon
 import SwiftUI
 import os.log
 
 private let logger = Logger(
     subsystem: Bundle.main.bundleIdentifier ?? "com.rselbach.reel", category: "CountdownOverlay")
+
+private let countdownEscapeSignature: OSType = 0x5245_4344  // "RECD"
+private let countdownEscapeHotKeyID: UInt32 = 1
+
+private let countdownEscapeEventHandler: EventHandlerUPP = { _, event, userData in
+    guard let event, let userData else { return OSStatus(eventNotHandledErr) }
+
+    var hotKeyID = EventHotKeyID()
+    let status = GetEventParameter(
+        event,
+        EventParamName(kEventParamDirectObject),
+        EventParamType(typeEventHotKeyID),
+        nil,
+        MemoryLayout<EventHotKeyID>.size,
+        nil,
+        &hotKeyID
+    )
+    guard status == noErr,
+        hotKeyID.signature == countdownEscapeSignature,
+        hotKeyID.id == countdownEscapeHotKeyID
+    else {
+        return OSStatus(eventNotHandledErr)
+    }
+
+    let monitor = Unmanaged<CountdownEscapeMonitor>.fromOpaque(userData).takeUnretainedValue()
+    return MainActor.assumeIsolated {
+        monitor.trigger()
+        return noErr
+    }
+}
+
+/// Temporary Esc listener active only while the countdown HUD is visible.
+/// Uses a Carbon hot key so Esc works even while the target app keeps focus,
+/// plus a local keyDown monitor as fallback. Always call `stop()` in `defer`.
+@MainActor
+final class CountdownEscapeMonitor {
+    private var eventHandlerRef: EventHandlerRef?
+    private var hotKeyRef: EventHotKeyRef?
+    private var localMonitor: Any?
+    private let onEscape: () -> Void
+    private(set) var isActive = false
+
+    init(onEscape: @escaping () -> Void) {
+        self.onEscape = onEscape
+    }
+
+    isolated deinit {
+        stop()
+    }
+
+    func start() {
+        guard !isActive else { return }
+        isActive = true
+
+        var eventTypes = [
+            EventTypeSpec(
+                eventClass: OSType(kEventClassKeyboard),
+                eventKind: UInt32(kEventHotKeyPressed)
+            )
+        ]
+        var handlerRef: EventHandlerRef?
+        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+        let installStatus = InstallEventHandler(
+            GetEventDispatcherTarget(),
+            countdownEscapeEventHandler,
+            eventTypes.count,
+            &eventTypes,
+            selfPtr,
+            &handlerRef
+        )
+        if installStatus == noErr {
+            eventHandlerRef = handlerRef
+            let hotKeyID = EventHotKeyID(
+                signature: countdownEscapeSignature,
+                id: countdownEscapeHotKeyID
+            )
+            var ref: EventHotKeyRef?
+            let registerStatus = RegisterEventHotKey(
+                UInt32(KeyCode.escape),
+                0,
+                hotKeyID,
+                GetEventDispatcherTarget(),
+                0,
+                &ref
+            )
+            if registerStatus == noErr {
+                hotKeyRef = ref
+            } else {
+                logger.warning("Could not register temporary Esc hotkey (status \(registerStatus))")
+            }
+        }
+
+        localMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            if event.keyCode == KeyCode.escape {
+                self?.trigger()
+                return nil
+            }
+            return event
+        }
+    }
+
+    func trigger() {
+        guard isActive else { return }
+        onEscape()
+    }
+
+    func stop() {
+        isActive = false
+        if let hotKeyRef {
+            UnregisterEventHotKey(hotKeyRef)
+            self.hotKeyRef = nil
+        }
+        if let eventHandlerRef {
+            RemoveEventHandler(eventHandlerRef)
+            self.eventHandlerRef = nil
+        }
+        if let localMonitor {
+            NSEvent.removeMonitor(localMonitor)
+            self.localMonitor = nil
+        }
+    }
+}
 
 enum CountdownLayout {
     static let hudSize: CGFloat = 184
@@ -54,10 +177,14 @@ enum CountdownLayout {
         return screens.first
     }
 
-    /// The HUD never takes key focus, so Esc cannot reach it. Clicking it and
-    /// pressing the recording shortcut again, when it is on, are the ways out.
+    /// Legacy cancel hint kept for backwards compatibility with existing callers/tests.
     static func cancelHint(shortcut: String?) -> String {
         shortcut.map { "Click or press \($0) to cancel" } ?? "Click to cancel"
+    }
+
+    /// Keyboard hint shown beneath the explicit Cancel / Start Now buttons.
+    static func actionHint(shortcut: String?) -> String {
+        shortcut.map { "Esc or \($0) to cancel" } ?? "Esc to cancel"
     }
 
     /// How much of the ring is left this second: full when a number
@@ -74,59 +201,121 @@ final class CountdownModel: ObservableObject {
     @Published var isCancelled = false
     @Published var tickStart = Date()
     let hint: String
+    var onCancel: (() -> Void)?
+    var onStartNow: (() -> Void)?
 
-    init(count: Int, hint: String) {
+    init(
+        count: Int,
+        hint: String,
+        onCancel: (() -> Void)? = nil,
+        onStartNow: (() -> Void)? = nil
+    ) {
         self.count = count
         self.hint = hint
+        self.onCancel = onCancel
+        self.onStartNow = onStartNow
     }
 }
 
 /// A system-style HUD: the number rolls down while a ring empties over each
-/// second, so it is clear when recording will start.
+/// second, with explicit Cancel and Start Now buttons so stray clicks never
+/// accidentally abort a take.
 struct CountdownHUDView: View {
     @ObservedObject var model: CountdownModel
+    @Environment(\.accessibilityReduceMotion) private var accessibilityReduceMotion
 
-    private let ringWidth: CGFloat = 6
+    private let ringWidth: CGFloat = 5
+
+    private var shouldReduceMotion: Bool {
+        accessibilityReduceMotion || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    }
 
     var body: some View {
-        VStack(spacing: 10) {
+        VStack(spacing: 8) {
             ZStack {
                 Circle()
                     .stroke(.white.opacity(0.18), lineWidth: ringWidth)
-                TimelineView(.animation(paused: model.isCancelled)) { context in
+                if shouldReduceMotion {
                     Circle()
-                        .trim(
-                            from: 0,
-                            to: model.isCancelled
-                                ? 0
-                                : CountdownLayout.ringRemaining(
-                                    secondsIntoTick: context.date.timeIntervalSince(model.tickStart)
-                                )
-                        )
-                        .stroke(.white, style: StrokeStyle(lineWidth: ringWidth, lineCap: .round))
+                        .trim(from: 0, to: model.isCancelled ? 0 : 1)
+                        .stroke(.white.opacity(0.85), style: StrokeStyle(lineWidth: ringWidth, lineCap: .round))
                         .rotationEffect(.degrees(-90))
+                } else {
+                    TimelineView(.animation(paused: model.isCancelled)) { context in
+                        Circle()
+                            .trim(
+                                from: 0,
+                                to: model.isCancelled
+                                    ? 0
+                                    : CountdownLayout.ringRemaining(
+                                        secondsIntoTick: context.date.timeIntervalSince(model.tickStart)
+                                    )
+                            )
+                            .stroke(.white, style: StrokeStyle(lineWidth: ringWidth, lineCap: .round))
+                            .rotationEffect(.degrees(-90))
+                    }
                 }
                 if model.isCancelled {
                     Image(systemName: "xmark")
-                        .font(.system(size: 40, weight: .semibold))
+                        .font(.system(size: 36, weight: .semibold))
+                        .accessibilityLabel("Countdown cancelled")
+                } else if shouldReduceMotion {
+                    Text("\(model.count)")
+                        .font(.system(size: 46, weight: .semibold, design: .rounded))
+                        .monospacedDigit()
                 } else {
                     Text("\(model.count)")
-                        .font(.system(size: 56, weight: .semibold, design: .rounded))
+                        .font(.system(size: 46, weight: .semibold, design: .rounded))
                         .monospacedDigit()
                         .contentTransition(.numericText(countsDown: true))
                 }
             }
-            .frame(width: 100, height: 100)
+            .frame(width: 84, height: 84)
+
+            if !model.isCancelled {
+                HStack(spacing: 6) {
+                    Button("Cancel") {
+                        model.onCancel?()
+                    }
+                    .buttonStyle(CountdownHUDButtonStyle(isProminent: false))
+
+                    Button("Start Now") {
+                        model.onStartNow?()
+                    }
+                    .buttonStyle(CountdownHUDButtonStyle(isProminent: true))
+                }
+            }
 
             Text(model.hint)
-                .font(.system(size: 11))
-                .foregroundStyle(.white.opacity(0.7))
+                .font(.system(size: 10))
+                .foregroundStyle(.white.opacity(0.68))
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
         }
         .foregroundStyle(.white)
-        .padding(.top, 6)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
         .frame(width: CountdownLayout.hudSize, height: CountdownLayout.hudSize)
+    }
+}
+
+private struct CountdownHUDButtonStyle: ButtonStyle {
+    let isProminent: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(isProminent ? Color.black : Color.white)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .background(
+                Capsule()
+                    .fill(
+                        isProminent
+                            ? Color.white.opacity(configuration.isPressed ? 0.78 : 0.94)
+                            : Color.white.opacity(configuration.isPressed ? 0.28 : 0.18)
+                    )
+            )
     }
 }
 
@@ -134,29 +323,49 @@ struct CountdownHUDView: View {
 class CountdownOverlay {
     private var window: CountdownWindow?
     private var cancelled = false
+    private var startedNow = false
     private var isShowing = false
     private var sleepTask: Task<Void, Never>?
     private let tickDuration: Duration
     private let cancelDisplayDuration: Duration
+    private let makeEscapeMonitor: (@escaping () -> Void) -> (() -> Void)
 
     init(
         tickDuration: Duration = .seconds(1),
-        cancelDisplayDuration: Duration = .milliseconds(500)
+        cancelDisplayDuration: Duration = .milliseconds(500),
+        escapeMonitorInstaller: ((@escaping () -> Void) -> (() -> Void))? = nil
     ) {
         self.tickDuration = tickDuration
         self.cancelDisplayDuration = cancelDisplayDuration
+        self.makeEscapeMonitor =
+            escapeMonitorInstaller ?? { onEscape in
+                let monitor = CountdownEscapeMonitor(onEscape: onEscape)
+                monitor.start()
+                return { monitor.stop() }
+            }
     }
 
-    /// Cancels a countdown in progress (e.g. the hotkey was pressed again).
+    /// Cancels a countdown in progress (e.g. Esc, Cancel button, or toggle hotkey).
     func cancel() {
         cancelled = true
         sleepTask?.cancel()
     }
 
+    /// Ends the countdown early and starts recording immediately.
+    func startNow() {
+        guard !cancelled else { return }
+        startedNow = true
+        sleepTask?.cancel()
+    }
+
     /// Shows the countdown and returns true when recording should start.
     /// A duration of 0 means the countdown is disabled and recording starts
-    /// immediately. Cancellable by clicking the HUD or calling cancel().
-    func show(targetFrame: CGRect? = nil, duration: Int) async -> Bool {
+    /// immediately. Cancellable via the Cancel button, Esc, or calling cancel().
+    func show(
+        targetFrame: CGRect? = nil,
+        duration: Int,
+        onStartNow: (() -> Void)? = nil
+    ) async -> Bool {
         guard duration > 0 else { return true }
         guard !isShowing else {
             logger.warning("Countdown is already showing; ignoring overlapping call")
@@ -165,6 +374,7 @@ class CountdownOverlay {
         isShowing = true
         defer { isShowing = false }
         cancelled = false
+        startedNow = false
 
         let referenceFrame: NSRect
         let screenFrame: NSRect?
@@ -209,12 +419,16 @@ class CountdownOverlay {
 
         let model = CountdownModel(
             count: duration,
-            hint: CountdownLayout.cancelHint(shortcut: AppSettings.shared.recordingHotkey?.displayString)
+            hint: CountdownLayout.actionHint(shortcut: AppSettings.shared.recordingHotkey?.displayString),
+            onCancel: { [weak self] in
+                self?.cancel()
+            },
+            onStartNow: { [weak self] in
+                onStartNow?()
+                self?.startNow()
+            }
         )
         let content = CountdownContentView(frame: NSRect(origin: .zero, size: hudFrame.size))
-        content.onClick = { [weak self] in
-            self?.cancel()
-        }
 
         // The blur system HUDs use, rather than a flat black box, darkened
         // so white text stays legible over a white document.
@@ -250,7 +464,12 @@ class CountdownOverlay {
 
         self.window = window
 
+        let removeEscapeMonitor = makeEscapeMonitor { [weak self] in
+            self?.cancel()
+        }
+
         defer {
+            removeEscapeMonitor()
             window.orderOut(nil)
             window.close()
             self.window = nil
@@ -261,19 +480,23 @@ class CountdownOverlay {
         var interrupted = false
 
         for count in CountdownLayout.sequence(duration: duration) {
-            if cancelled || Task.isCancelled {
-                interrupted = !cancelled
+            if cancelled || startedNow || Task.isCancelled {
+                interrupted = !cancelled && !startedNow
                 break
             }
-            withAnimation(.snappy) {
+            if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
                 model.count = count
+            } else {
+                withAnimation(.snappy) {
+                    model.count = count
+                }
             }
             model.tickStart = Date()
             nextDeadline = nextDeadline.advanced(by: tickDuration)
 
             let completedTick = await waitUntil(deadline: nextDeadline, clock: clock)
             if !completedTick {
-                interrupted = !cancelled
+                interrupted = !cancelled && !startedNow
                 break
             }
         }
@@ -286,14 +509,14 @@ class CountdownOverlay {
             }.value
         }
 
-        return !cancelled && !interrupted
+        return (startedNow || (!cancelled && !interrupted)) && !cancelled
     }
 
     private func waitUntil(
         deadline: ContinuousClock.Instant,
         clock: ContinuousClock
     ) async -> Bool {
-        guard !cancelled, !Task.isCancelled else { return false }
+        guard !cancelled, !startedNow, !Task.isCancelled else { return false }
 
         let task = Task<Void, Never> { @MainActor in
             _ = try? await clock.sleep(until: deadline)
@@ -312,7 +535,7 @@ class CountdownOverlay {
             task.cancel()
         }
 
-        return !cancelled && !Task.isCancelled
+        return !cancelled && !startedNow && !Task.isCancelled
     }
 }
 
@@ -323,20 +546,9 @@ class CountdownWindow: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
-/// Accepts the very first click even though the panel never becomes key, so a
-/// single click on the HUD cancels instead of merely focusing it.
+/// Accepts the first mouse click so the explicit Cancel and Start Now buttons
+/// inside the non-activating panel respond immediately, without cancelling on
+/// stray clicks elsewhere in the HUD.
 final class CountdownContentView: NSView {
-    var onClick: (() -> Void)?
-
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-
-    /// Keeps clicks here rather than in the hosted HUD, which would not get
-    /// the first click of a panel that never becomes key.
-    override func hitTest(_ point: NSPoint) -> NSView? {
-        frame.contains(point) ? self : nil
-    }
-
-    override func mouseDown(with event: NSEvent) {
-        onClick?()
-    }
 }

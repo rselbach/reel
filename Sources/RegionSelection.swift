@@ -64,11 +64,65 @@ enum RegionSelectionLabel {
     }
 }
 
+enum RegionAspectPreset: String, CaseIterable, Equatable {
+    case free
+    case widescreen
+    case standard
+    case square
+
+    var title: String {
+        switch self {
+        case .free: return "Free"
+        case .widescreen: return "16:9"
+        case .standard: return "4:3"
+        case .square: return "1:1"
+        }
+    }
+
+    var ratio: CGFloat? {
+        switch self {
+        case .free: return nil
+        case .widescreen: return 16.0 / 9.0
+        case .standard: return 4.0 / 3.0
+        case .square: return 1.0
+        }
+    }
+}
+
 enum RegionAspectConstraint {
     /// Held while dragging to lock the selection to the shape most demo
     /// recordings are eventually shown at.
     static let ratio: CGFloat = 16.0 / 9.0
     static let label = "16:9"
+
+    /// Reshapes an existing selection around its center to match `ratio`,
+    /// clamped inside `bounds` and respecting `minimumSize`.
+    static func applied(
+        ratio: CGFloat,
+        to rect: CGRect,
+        in bounds: CGRect,
+        minimumSize: CGFloat = RegionMath.minimumSelectionSize
+    ) -> CGRect {
+        let minHeight = max(minimumSize, minimumSize / ratio)
+        var width = rect.width
+        var height = width / ratio
+        if height > bounds.height {
+            height = bounds.height
+            width = height * ratio
+        }
+        if width > bounds.width {
+            width = bounds.width
+            height = width / ratio
+        }
+        if height < minHeight {
+            height = min(minHeight, bounds.height)
+            width = min(height * ratio, bounds.width)
+            height = width / ratio
+        }
+        let originX = min(max(bounds.minX, rect.midX - width / 2), bounds.maxX - width)
+        let originY = min(max(bounds.minY, rect.midY - height / 2), bounds.maxY - height)
+        return CGRect(x: originX, y: originY, width: width, height: height)
+    }
 
     /// Builds a ratio-locked rect between the anchor and the pointer. The
     /// dominant axis of the drag drives the size, so the selection follows
@@ -136,14 +190,23 @@ enum RegionAspectConstraint {
 }
 
 enum RegionAdjustment {
-    /// How close to an edge counts as grabbing a corner rather than the body.
+    /// How close to an edge counts as grabbing a corner or edge handle rather than the body.
     static let handleHitSize: CGFloat = 14
+    /// Minimum drag distance (in points) outside an existing selection before
+    /// wiping it to start a fresh selection, preventing 1px misses from clearing it.
+    static let redrawDragThreshold: CGFloat = 8
+    static let nudgeStep: CGFloat = 1
+    static let coarseNudgeStep: CGFloat = 10
 
     enum Handle: Equatable {
         case bottomLeft
         case bottomRight
         case topLeft
         case topRight
+        case left
+        case right
+        case top
+        case bottom
         case move
     }
 
@@ -161,8 +224,19 @@ enum RegionAdjustment {
         case (_, true, true, _): return .bottomRight
         case (true, _, _, true): return .topLeft
         case (_, true, _, true): return .topRight
+        case (true, false, false, false): return .left
+        case (false, true, false, false): return .right
+        case (false, false, true, false): return .bottom
+        case (false, false, false, true): return .top
         default: return rect.contains(point) ? .move : nil
         }
+    }
+
+    /// Nudges a selection by `(dx, dy)` while keeping it entirely within `bounds`.
+    static func nudged(rect: CGRect, dx: CGFloat, dy: CGFloat, bounds: CGRect) -> CGRect {
+        let x = min(max(bounds.minX, rect.origin.x + dx), max(bounds.minX, bounds.maxX - rect.width))
+        let y = min(max(bounds.minY, rect.origin.y + dy), max(bounds.minY, bounds.maxY - rect.height))
+        return CGRect(x: x, y: y, width: rect.width, height: rect.height)
     }
 
     /// Applies a drag to the selection, keeping it at least minimumSize on
@@ -213,6 +287,14 @@ enum RegionAdjustment {
         case .topRight:
             maxX = min(bounds.maxX, max(rect.maxX + delta.x, min(bounds.maxX, minX + minimumSize)))
             maxY = min(bounds.maxY, max(rect.maxY + delta.y, min(bounds.maxY, minY + minimumSize)))
+        case .left:
+            minX = max(bounds.minX, min(rect.minX + delta.x, max(bounds.minX, maxX - minimumSize)))
+        case .right:
+            maxX = min(bounds.maxX, max(rect.maxX + delta.x, min(bounds.maxX, minX + minimumSize)))
+        case .bottom:
+            minY = max(bounds.minY, min(rect.minY + delta.y, max(bounds.minY, maxY - minimumSize)))
+        case .top:
+            maxY = min(bounds.maxY, max(rect.maxY + delta.y, min(bounds.maxY, minY + minimumSize)))
         case .move:
             break
         }
@@ -228,6 +310,20 @@ enum RegionAdjustment {
         minimumSize: CGFloat,
         ratio: CGFloat
     ) -> CGRect {
+        switch handle {
+        case .left, .right, .top, .bottom:
+            return ratioLockedEdgeAdjustment(
+                rect: rect,
+                handle: handle,
+                delta: delta,
+                bounds: bounds,
+                minimumSize: minimumSize,
+                ratio: ratio
+            )
+        case .bottomLeft, .bottomRight, .topLeft, .topRight, .move:
+            break
+        }
+
         let anchor: CGPoint
         let originalCorner: CGPoint
         switch handle {
@@ -243,7 +339,7 @@ enum RegionAdjustment {
         case .topRight:
             anchor = CGPoint(x: rect.minX, y: rect.minY)
             originalCorner = CGPoint(x: rect.maxX, y: rect.maxY)
-        case .move:
+        case .left, .right, .top, .bottom, .move:
             return rect
         }
 
@@ -279,6 +375,51 @@ enum RegionAdjustment {
             ratio: ratio,
             minimumSize: minimumSize
         )
+    }
+
+    private static func ratioLockedEdgeAdjustment(
+        rect: CGRect,
+        handle: Handle,
+        delta: CGPoint,
+        bounds: CGRect,
+        minimumSize: CGFloat,
+        ratio: CGFloat
+    ) -> CGRect {
+        let minHeight = max(minimumSize, minimumSize / ratio)
+        let minWidth = minHeight * ratio
+
+        switch handle {
+        case .left:
+            let maxWidth = min(rect.maxX - bounds.minX, bounds.height * ratio)
+            let desiredWidth = rect.width - delta.x
+            let width = min(max(desiredWidth, minWidth), max(minWidth, maxWidth))
+            let height = width / ratio
+            let y = min(max(bounds.minY, rect.midY - height / 2), bounds.maxY - height)
+            return CGRect(x: rect.maxX - width, y: y, width: width, height: height)
+        case .right:
+            let maxWidth = min(bounds.maxX - rect.minX, bounds.height * ratio)
+            let desiredWidth = rect.width + delta.x
+            let width = min(max(desiredWidth, minWidth), max(minWidth, maxWidth))
+            let height = width / ratio
+            let y = min(max(bounds.minY, rect.midY - height / 2), bounds.maxY - height)
+            return CGRect(x: rect.minX, y: y, width: width, height: height)
+        case .bottom:
+            let maxHeight = min(rect.maxY - bounds.minY, bounds.width / ratio)
+            let desiredHeight = rect.height - delta.y
+            let height = min(max(desiredHeight, minHeight), max(minHeight, maxHeight))
+            let width = height * ratio
+            let x = min(max(bounds.minX, rect.midX - width / 2), bounds.maxX - width)
+            return CGRect(x: x, y: rect.maxY - height, width: width, height: height)
+        case .top:
+            let maxHeight = min(bounds.maxY - rect.minY, bounds.width / ratio)
+            let desiredHeight = rect.height + delta.y
+            let height = min(max(desiredHeight, minHeight), max(minHeight, maxHeight))
+            let width = height * ratio
+            let x = min(max(bounds.minX, rect.midX - width / 2), bounds.maxX - width)
+            return CGRect(x: x, y: rect.minY, width: width, height: height)
+        default:
+            return rect
+        }
     }
 
     private static func constrainedCoordinate(
@@ -502,9 +643,94 @@ final class RegionSelectionWindow: NSWindow {
         }
     }
 
+    override func keyUp(with event: NSEvent) {
+        guard selectionView?.handleKeyUp(event) == true else {
+            super.keyUp(with: event)
+            return
+        }
+    }
+
     override func flagsChanged(with event: NSEvent) {
         selectionView?.handleFlagsChanged(event)
     }
+}
+
+enum RegionActionBarLayout {
+    static let margin: CGFloat = 12
+
+    /// Places the floating action bar centered below the selection, flipping
+    /// above when too close to the bottom edge, or tucking inside when neither
+    /// fits. Clamps horizontally within `bounds`.
+    static func frame(for selectionRect: CGRect, barSize: CGSize, in bounds: CGRect) -> CGRect {
+        let minX = bounds.minX + margin
+        let maxX = max(minX, bounds.maxX - barSize.width - margin)
+        let x = min(max(minX, selectionRect.midX - barSize.width / 2), maxX)
+
+        let belowY = selectionRect.minY - margin - barSize.height
+        let aboveY = selectionRect.maxY + margin
+        let y: CGFloat
+        if belowY >= bounds.minY + margin {
+            y = belowY
+        } else if aboveY + barSize.height <= bounds.maxY - margin {
+            y = aboveY
+        } else {
+            y = min(
+                max(bounds.minY + margin, selectionRect.minY + margin),
+                max(bounds.minY + margin, bounds.maxY - barSize.height - margin)
+            )
+        }
+
+        return CGRect(origin: CGPoint(x: x, y: y), size: barSize)
+    }
+}
+
+enum RegionHintLayout {
+    static let topOffset: CGFloat = 80
+    static let bottomOffset: CGFloat = 32
+    static let collisionPadding: CGFloat = 12
+
+    /// Places the hint banner near the top of the screen, moving it to the
+    /// bottom whenever `selectionRect` would overlap it.
+    static func frame(hintSize: CGSize, selectionRect: CGRect?, in bounds: CGRect) -> CGRect {
+        let x = (bounds.width - hintSize.width) / 2
+        let topFrame = CGRect(
+            x: x,
+            y: max(bounds.minY + bottomOffset, bounds.maxY - topOffset),
+            width: hintSize.width,
+            height: hintSize.height
+        )
+        guard let selectionRect else { return topFrame }
+
+        let paddedTop = topFrame.insetBy(dx: -collisionPadding, dy: -collisionPadding)
+        if !paddedTop.intersects(selectionRect) {
+            return topFrame
+        }
+
+        let bottomFrame = CGRect(
+            x: x,
+            y: bounds.minY + bottomOffset,
+            width: hintSize.width,
+            height: hintSize.height
+        )
+        let paddedBottom = bottomFrame.insetBy(dx: -collisionPadding, dy: -collisionPadding)
+        if !paddedBottom.intersects(selectionRect) {
+            return bottomFrame
+        }
+
+        let topOverlap = paddedTop.intersection(selectionRect)
+        let bottomOverlap = paddedBottom.intersection(selectionRect)
+        let topArea = topOverlap.isNull ? 0 : topOverlap.width * topOverlap.height
+        let bottomArea = bottomOverlap.isNull ? 0 : bottomOverlap.width * bottomOverlap.height
+        return bottomArea < topArea ? bottomFrame : topFrame
+    }
+}
+
+private enum RegionKeyCode {
+    static let numpadEnter: UInt16 = 76
+    static let leftArrow: UInt16 = 123
+    static let rightArrow: UInt16 = 124
+    static let downArrow: UInt16 = 125
+    static let upArrow: UInt16 = 126
 }
 
 final class RegionSelectionView: NSView {
@@ -522,23 +748,36 @@ final class RegionSelectionView: NSView {
 
     private var phase: Phase = .idle
     private var startPoint: NSPoint?
-    private var currentRect: CGRect?
+    private(set) var currentRect: CGRect?
     private var activeHandle: RegionAdjustment.Handle?
     private var handleDragOrigin: CGPoint?
     private var rectAtHandleDragStart: CGRect?
+    private var pendingRedrawOrigin: CGPoint?
     private var lastDragPoint: CGPoint?
     private var isRatioLocked = false
+    private var isSpacePressed = false
+    private var selectedPreset: RegionAspectPreset = .free
     private let backingScaleFactor: CGFloat
     private let hintLabel: NSTextField
+    private let actionBar: NSVisualEffectView
+    private let presetControl: NSSegmentedControl
+    private var hoverTrackingArea: NSTrackingArea?
 
     private enum Hint {
-        static let draw = "Drag to select the area to record — hold ⇧ for 16:9, Esc to cancel"
-        static let adjust = "Drag to adjust — hold ⇧ for 16:9, Return to record, Esc to cancel"
+        static let draw = "Drag to select the area to record — hold ⇧ for 16:9, Space to pan, Esc to cancel"
+        static let adjust = "Drag handles or use Arrow keys to nudge — Space to pan, Return to record, Esc to cancel"
     }
 
     init(frame frameRect: NSRect, backingScaleFactor: CGFloat) {
         self.backingScaleFactor = backingScaleFactor
         hintLabel = NSTextField(labelWithString: Hint.draw)
+        actionBar = NSVisualEffectView(frame: .zero)
+        presetControl = NSSegmentedControl(
+            labels: RegionAspectPreset.allCases.map(\.title),
+            trackingMode: .selectOne,
+            target: nil,
+            action: nil
+        )
         super.init(frame: frameRect)
 
         hintLabel.font = NSFont.systemFont(ofSize: 14, weight: .medium)
@@ -546,25 +785,142 @@ final class RegionSelectionView: NSView {
         hintLabel.backgroundColor = NSColor.black.withAlphaComponent(0.6)
         hintLabel.drawsBackground = true
         hintLabel.alignment = .center
-        hintLabel.autoresizingMask = [.minXMargin, .maxXMargin, .minYMargin]
+        hintLabel.wantsLayer = true
+        hintLabel.layer?.cornerRadius = 6
+        hintLabel.layer?.masksToBounds = true
         addSubview(hintLabel)
+
+        setupActionBar()
         layoutHint()
     }
 
     required init?(coder: NSCoder) {
         backingScaleFactor = 1
         hintLabel = NSTextField(labelWithString: "")
+        actionBar = NSVisualEffectView(frame: .zero)
+        presetControl = NSSegmentedControl()
         super.init(coder: coder)
+    }
+
+    private func setupActionBar() {
+        actionBar.material = .hudWindow
+        actionBar.blendingMode = .withinWindow
+        actionBar.state = .active
+        actionBar.appearance = NSAppearance(named: .darkAqua)
+        actionBar.wantsLayer = true
+        actionBar.layer?.cornerRadius = 10
+        actionBar.layer?.masksToBounds = true
+        actionBar.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.55).cgColor
+        actionBar.isHidden = true
+
+        let cancelButton = NSButton(title: "Cancel", target: self, action: #selector(cancelButtonClicked))
+        cancelButton.bezelStyle = .rounded
+        cancelButton.controlSize = .regular
+
+        presetControl.selectedSegment = 0
+        presetControl.target = self
+        presetControl.action = #selector(presetChanged(_:))
+        presetControl.segmentStyle = .rounded
+
+        let recordButton = NSButton(title: "Record", target: self, action: #selector(recordButtonClicked))
+        recordButton.bezelStyle = .rounded
+        recordButton.bezelColor = .systemRed
+        recordButton.contentTintColor = .white
+        recordButton.controlSize = .regular
+
+        let stack = NSStackView(views: [cancelButton, presetControl, recordButton])
+        stack.orientation = .horizontal
+        stack.spacing = 8
+        stack.alignment = .centerY
+        stack.edgeInsets = NSEdgeInsets(top: 6, left: 10, bottom: 6, right: 10)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+
+        actionBar.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: actionBar.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: actionBar.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: actionBar.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: actionBar.bottomAnchor),
+        ])
+        addSubview(actionBar)
+    }
+
+    @objc private func cancelButtonClicked() {
+        onCancel?()
+    }
+
+    @objc private func recordButtonClicked() {
+        commit()
+    }
+
+    @objc private func presetChanged(_ sender: NSSegmentedControl) {
+        let presets = RegionAspectPreset.allCases
+        guard presets.indices.contains(sender.selectedSegment) else { return }
+        selectedPreset = presets[sender.selectedSegment]
+        if let ratio = selectedPreset.ratio, let rect = currentRect {
+            currentRect = RegionAspectConstraint.applied(
+                ratio: ratio,
+                to: rect,
+                in: bounds,
+                minimumSize: RegionMath.minimumSelectionSize
+            )
+            isRatioLocked = true
+            layoutChrome()
+            needsDisplay = true
+        } else {
+            isRatioLocked = false
+            needsDisplay = true
+        }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverTrackingArea {
+            removeTrackingArea(hoverTrackingArea)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseMoved, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
     }
 
     private func layoutHint() {
         hintLabel.sizeToFit()
-        hintLabel.frame = NSRect(
-            x: (bounds.width - hintLabel.frame.width - 24) / 2,
-            y: bounds.height - 80,
+        let hintSize = CGSize(
             width: hintLabel.frame.width + 24,
             height: hintLabel.frame.height + 12
         )
+        hintLabel.frame = RegionHintLayout.frame(
+            hintSize: hintSize,
+            selectionRect: currentRect,
+            in: bounds
+        )
+    }
+
+    private func layoutActionBar() {
+        guard phase == .adjusting, let rect = currentRect else {
+            actionBar.isHidden = true
+            return
+        }
+        actionBar.layoutSubtreeIfNeeded()
+        let barSize = actionBar.fittingSize
+        actionBar.frame = RegionActionBarLayout.frame(
+            for: rect,
+            barSize: barSize,
+            in: bounds
+        )
+        actionBar.isHidden = false
+    }
+
+    private func layoutChrome() {
+        layoutActionBar()
+        if !hintLabel.isHidden {
+            layoutHint()
+        }
     }
 
     private func showHint(_ text: String) {
@@ -580,8 +936,13 @@ final class RegionSelectionView: NSView {
         activeHandle = nil
         handleDragOrigin = nil
         rectAtHandleDragStart = nil
+        pendingRedrawOrigin = nil
         lastDragPoint = nil
         isRatioLocked = false
+        isSpacePressed = false
+        selectedPreset = .free
+        presetControl.selectedSegment = 0
+        actionBar.isHidden = true
         showHint(Hint.draw)
         needsDisplay = true
     }
@@ -592,9 +953,48 @@ final class RegionSelectionView: NSView {
         addCursorRect(bounds, cursor: .crosshair)
     }
 
+    override func mouseMoved(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        updateCursor(at: point)
+    }
+
+    private func updateCursor(at point: CGPoint) {
+        if !actionBar.isHidden, actionBar.frame.contains(point) {
+            NSCursor.arrow.set()
+            return
+        }
+        if isSpacePressed {
+            NSCursor.openHand.set()
+            return
+        }
+        guard phase == .adjusting, let rect = currentRect else {
+            NSCursor.crosshair.set()
+            return
+        }
+        switch RegionAdjustment.handle(at: point, in: rect) {
+        case .topLeft:
+            NSCursor.frameResize(position: .topLeft, directions: .all).set()
+        case .topRight:
+            NSCursor.frameResize(position: .topRight, directions: .all).set()
+        case .bottomLeft:
+            NSCursor.frameResize(position: .bottomLeft, directions: .all).set()
+        case .bottomRight:
+            NSCursor.frameResize(position: .bottomRight, directions: .all).set()
+        case .left, .right:
+            NSCursor.resizeLeftRight.set()
+        case .top, .bottom:
+            NSCursor.resizeUpDown.set()
+        case .move:
+            NSCursor.openHand.set()
+        case .none:
+            NSCursor.crosshair.set()
+        }
+    }
+
     override func mouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
-        isRatioLocked = false
+        isRatioLocked = selectedPreset.ratio != nil
+        pendingRedrawOrigin = nil
 
         // A double-click inside a drawn selection is the fast path to record.
         if phase == .adjusting, event.clickCount >= 2, let rect = currentRect, rect.contains(point) {
@@ -602,8 +1002,17 @@ final class RegionSelectionView: NSView {
             return
         }
 
-        // Grabbing the selection or one of its corners adjusts it; anywhere
-        // else starts a fresh selection.
+        // Holding Space pans an existing selection from anywhere.
+        if phase == .adjusting, isSpacePressed, let rect = currentRect {
+            activeHandle = .move
+            handleDragOrigin = point
+            rectAtHandleDragStart = rect
+            lastDragPoint = point
+            NSCursor.closedHand.set()
+            return
+        }
+
+        // Grabbing the selection or one of its 8 handles adjusts it.
         if phase == .adjusting,
             let rect = currentRect,
             let handle = RegionAdjustment.handle(at: point, in: rect)
@@ -612,21 +1021,67 @@ final class RegionSelectionView: NSView {
             handleDragOrigin = point
             rectAtHandleDragStart = rect
             lastDragPoint = point
+            if handle == .move {
+                NSCursor.closedHand.set()
+            }
             return
         }
 
+        // When a selection already exists, require a real drag past the
+        // threshold before wiping it so a 1px handle miss never clears work.
+        if phase == .adjusting, currentRect != nil {
+            pendingRedrawOrigin = point
+            lastDragPoint = point
+            return
+        }
+
+        beginFreshDraw(at: point)
+    }
+
+    private func beginFreshDraw(at point: CGPoint) {
         onSelectionStart?()
         phase = .drawing
         startPoint = point
         lastDragPoint = point
         currentRect = nil
         activeHandle = nil
+        actionBar.isHidden = true
         hintLabel.isHidden = true
         needsDisplay = true
     }
 
     override func mouseDragged(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
+
+        if let pendingOrigin = pendingRedrawOrigin {
+            let distance = hypot(point.x - pendingOrigin.x, point.y - pendingOrigin.y)
+            guard distance >= RegionAdjustment.redrawDragThreshold else {
+                lastDragPoint = point
+                return
+            }
+            pendingRedrawOrigin = nil
+            beginFreshDraw(at: pendingOrigin)
+        }
+
+        // Space-drag while drawing pans the anchor and rect together.
+        if phase == .drawing, isSpacePressed, let previous = lastDragPoint, let start = startPoint {
+            let dx = point.x - previous.x
+            let dy = point.y - previous.y
+            let shiftedStart = CGPoint(x: start.x + dx, y: start.y + dy)
+            if let rect = currentRect {
+                let shiftedRect = RegionAdjustment.nudged(rect: rect, dx: dx, dy: dy, bounds: bounds)
+                let appliedDx = shiftedRect.minX - rect.minX
+                let appliedDy = shiftedRect.minY - rect.minY
+                startPoint = CGPoint(x: start.x + appliedDx, y: start.y + appliedDy)
+                currentRect = shiftedRect
+            } else {
+                startPoint = shiftedStart
+            }
+            lastDragPoint = point
+            needsDisplay = true
+            return
+        }
+
         lastDragPoint = point
         applyDrag(to: point, shiftPressed: event.modifierFlags.contains(.shift))
     }
@@ -643,7 +1098,7 @@ final class RegionSelectionView: NSView {
     }
 
     private func applyDrag(to point: CGPoint, shiftPressed: Bool) {
-        let lockedRatio = shiftPressed ? RegionAspectConstraint.ratio : nil
+        let lockedRatio = selectedPreset.ratio ?? (shiftPressed ? RegionAspectConstraint.ratio : nil)
         isRatioLocked = lockedRatio != nil && activeHandle != .move
 
         if let handle = activeHandle,
@@ -658,16 +1113,18 @@ final class RegionSelectionView: NSView {
                 minimumSize: RegionMath.minimumSelectionSize,
                 lockedRatio: lockedRatio
             )
+            layoutChrome()
             needsDisplay = true
             return
         }
 
         guard let startPoint else { return }
-        if lockedRatio != nil {
+        if let lockedRatio {
             currentRect = RegionAspectConstraint.rect(
                 anchor: startPoint,
                 current: point,
-                in: bounds
+                in: bounds,
+                ratio: lockedRatio
             )
         } else {
             currentRect = CGRect(
@@ -681,13 +1138,22 @@ final class RegionSelectionView: NSView {
     }
 
     override func mouseUp(with event: NSEvent) {
-        isRatioLocked = false
+        let point = convert(event.locationInWindow, from: nil)
+        isRatioLocked = selectedPreset.ratio != nil
         lastDragPoint = nil
+
+        if pendingRedrawOrigin != nil {
+            pendingRedrawOrigin = nil
+            updateCursor(at: point)
+            return
+        }
 
         if activeHandle != nil {
             activeHandle = nil
             handleDragOrigin = nil
             rectAtHandleDragStart = nil
+            layoutChrome()
+            updateCursor(at: point)
             needsDisplay = true
             return
         }
@@ -701,7 +1167,9 @@ final class RegionSelectionView: NSView {
             // Stray click or tiny drag: keep waiting for a real selection.
             currentRect = nil
             phase = .idle
+            actionBar.isHidden = true
             showHint(Hint.draw)
+            updateCursor(at: point)
             needsDisplay = true
             return
         }
@@ -710,6 +1178,8 @@ final class RegionSelectionView: NSView {
         // nudged into place before recording starts.
         phase = .adjusting
         showHint(Hint.adjust)
+        layoutActionBar()
+        updateCursor(at: point)
         needsDisplay = true
     }
 
@@ -719,13 +1189,49 @@ final class RegionSelectionView: NSView {
         case KeyCode.escape:
             onCancel?()
             return true
-        case KeyCode.return:
+        case KeyCode.return, RegionKeyCode.numpadEnter:
             guard phase == .adjusting else { return true }
             commit()
+            return true
+        case KeyCode.space:
+            isSpacePressed = true
+            NSCursor.openHand.set()
+            return true
+        case RegionKeyCode.leftArrow,
+            RegionKeyCode.rightArrow,
+            RegionKeyCode.upArrow,
+            RegionKeyCode.downArrow:
+            guard phase == .adjusting, let rect = currentRect else { return false }
+            let step =
+                event.modifierFlags.contains(.shift)
+                ? RegionAdjustment.coarseNudgeStep
+                : RegionAdjustment.nudgeStep
+            let dx: CGFloat
+            let dy: CGFloat
+            switch event.keyCode {
+            case RegionKeyCode.leftArrow: (dx, dy) = (-step, 0)
+            case RegionKeyCode.rightArrow: (dx, dy) = (step, 0)
+            case RegionKeyCode.upArrow: (dx, dy) = (0, step)
+            case RegionKeyCode.downArrow: (dx, dy) = (0, -step)
+            default: (dx, dy) = (0, 0)
+            }
+            currentRect = RegionAdjustment.nudged(rect: rect, dx: dx, dy: dy, bounds: bounds)
+            layoutChrome()
+            needsDisplay = true
             return true
         default:
             return false
         }
+    }
+
+    func handleKeyUp(_ event: NSEvent) -> Bool {
+        guard event.keyCode == KeyCode.space else { return false }
+        isSpacePressed = false
+        if let window {
+            let point = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+            updateCursor(at: point)
+        }
+        return true
     }
 
     private func commit() {
@@ -759,20 +1265,24 @@ final class RegionSelectionView: NSView {
         drawSizeReadout(for: rect)
     }
 
-    /// Corner dots, so it is obvious the selection can still be changed.
+    /// 4 corner dots + 4 mid-edge dots so it is obvious any corner or edge can be resized.
     private func drawHandles(for rect: CGRect) {
         let size: CGFloat = 8
-        let corners = [
+        let handlePoints = [
             CGPoint(x: rect.minX, y: rect.minY),
             CGPoint(x: rect.maxX, y: rect.minY),
             CGPoint(x: rect.minX, y: rect.maxY),
             CGPoint(x: rect.maxX, y: rect.maxY),
+            CGPoint(x: rect.minX, y: rect.midY),
+            CGPoint(x: rect.maxX, y: rect.midY),
+            CGPoint(x: rect.midX, y: rect.minY),
+            CGPoint(x: rect.midX, y: rect.maxY),
         ]
 
-        for corner in corners {
+        for point in handlePoints {
             let dot = CGRect(
-                x: corner.x - size / 2,
-                y: corner.y - size / 2,
+                x: point.x - size / 2,
+                y: point.y - size / 2,
                 width: size,
                 height: size
             )
@@ -799,7 +1309,8 @@ final class RegionSelectionView: NSView {
             maxHeight: settings.videoResolution.maxHeight,
             codec: settings.videoCodec
         )
-        let text = (isRatioLocked ? "\(dimensions)  \(RegionAspectConstraint.label)" : dimensions) as NSString
+        let ratioTag = selectedPreset.ratio != nil ? selectedPreset.title : RegionAspectConstraint.label
+        let text = (isRatioLocked ? "\(dimensions)  \(ratioTag)" : dimensions) as NSString
         let textSize = text.size(withAttributes: attributes)
         let labelSize = CGSize(
             width: textSize.width + RegionSelectionLabel.padding.width * 2,
@@ -827,6 +1338,7 @@ final class RegionSelectionView: NSView {
 @MainActor
 final class CaptureBoundsIndicator {
     private var window: NSWindow?
+    private var isPaused = false
 
     func show(globalQuartzFrame: CGRect) {
         guard let cocoaFrame = cocoaRect(fromQuartz: globalQuartzFrame) else {
@@ -848,10 +1360,18 @@ final class CaptureBoundsIndicator {
         window.sharingType = .none
         window.isReleasedWhenClosed = false
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        window.contentView = CaptureBoundsView(frame: NSRect(origin: .zero, size: cocoaFrame.size))
+        let boundsView = CaptureBoundsView(frame: NSRect(origin: .zero, size: cocoaFrame.size))
+        boundsView.isPaused = isPaused
+        window.contentView = boundsView
         window.orderFrontRegardless()
 
         self.window = window
+    }
+
+    /// Switches between active recording (solid red) and paused (dashed orange).
+    func setPaused(_ paused: Bool) {
+        isPaused = paused
+        (window?.contentView as? CaptureBoundsView)?.isPaused = paused
     }
 
     /// Follows the recorded window as it is moved or resized.
@@ -866,16 +1386,31 @@ final class CaptureBoundsIndicator {
     }
 
     func hide() {
+        isPaused = false
         window?.orderOut(nil)
         window = nil
     }
 }
 
 final class CaptureBoundsView: NSView {
+    var isPaused = false {
+        didSet {
+            guard isPaused != oldValue else { return }
+            needsDisplay = true
+        }
+    }
+
     override func draw(_ dirtyRect: NSRect) {
-        NSColor.systemRed.withAlphaComponent(0.8).setStroke()
-        let path = NSBezierPath(rect: bounds.insetBy(dx: 1, dy: 1))
-        path.lineWidth = 2
+        let path = NSBezierPath(rect: bounds.insetBy(dx: 1.5, dy: 1.5))
+        if isPaused {
+            NSColor.systemOrange.withAlphaComponent(0.95).setStroke()
+            path.lineWidth = 2.5
+            let pattern: [CGFloat] = [8, 6]
+            path.setLineDash(pattern, count: pattern.count, phase: 0)
+        } else {
+            NSColor.systemRed.withAlphaComponent(0.8).setStroke()
+            path.lineWidth = 2
+        }
         path.stroke()
     }
 }

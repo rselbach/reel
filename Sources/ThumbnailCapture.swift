@@ -48,11 +48,33 @@ class ThumbnailCapture {
         return await capture(filter: filter, sourceSize: sourceSize, maxSize: maxSize, scale: scale)
     }
 
+    static func captureRegion(
+        _ display: SCDisplay,
+        rect: CGRect,
+        excludingApplications: [SCRunningApplication],
+        maxSize: CGSize = CGSize(width: 240, height: 150),
+        scale: CGFloat
+    ) async -> NSImage? {
+        let filter = SCContentFilter(
+            display: display,
+            excludingApplications: excludingApplications,
+            exceptingWindows: []
+        )
+        return await capture(
+            filter: filter,
+            sourceSize: rect.size,
+            maxSize: maxSize,
+            scale: scale,
+            sourceRect: rect
+        )
+    }
+
     private static func capture(
         filter: SCContentFilter,
         sourceSize: CGSize,
         maxSize: CGSize,
-        scale: CGFloat
+        scale: CGFloat,
+        sourceRect: CGRect? = nil
     ) async -> NSImage? {
         do {
             let config = SCStreamConfiguration()
@@ -63,6 +85,9 @@ class ThumbnailCapture {
                 return nil
             }
 
+            if let sourceRect {
+                config.sourceRect = sourceRect
+            }
             config.width = Int((targetSize.width * scale).rounded())
             config.height = Int((targetSize.height * scale).rounded())
             config.pixelFormat = kCVPixelFormatType_32BGRA

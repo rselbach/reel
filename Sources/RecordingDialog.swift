@@ -1,3 +1,4 @@
+import AVFoundation
 import ScreenCaptureKit
 import SwiftUI
 
@@ -51,19 +52,25 @@ enum RecordingPickerMode: CaseIterable, Identifiable {
 
 enum RecordingDialogText {
     static let search = "Search"
-    static let refreshHelp = "Refresh displays and windows"
+    static let clearSearch = "Clear search"
+    static let refreshHelp = "Refresh displays and windows (⌘R)"
     static let refresh = "Refresh"
     static let noWindows = "No open windows found."
-    static let noWindowsHint = "Open a window, then refresh."
+    static let noWindowsHint =
+        "Minimized windows and windows on other Spaces are hidden by macOS. Open or unminimize a window, then refresh."
     static let noSearchResults = "No windows match your search."
     static let selectArea = "Select Area..."
     static let startRecording = "Start Recording"
     static let newArea = "New Area"
-    static let newAreaHint = "Drag across the screen to choose an area, then press Return to start recording."
+    static let newAreaHint = "Drag across the screen to choose an area, then click Record or press Return."
     static let lastAreaHint = "Records the same part of the screen as last time."
     static let modeLabel = "Record"
     static let forThisRecording = "For this recording"
     static let recordCamera = "Camera"
+    static let systemDefaultDevice = "System Default"
+    static let cameraAccessDenied =
+        "Camera access denied. Enable it in System Settings → Privacy & Security → Camera."
+    static let noCameraAvailable = "No camera available."
 
     static func recordAudio(source: AppSettings.AudioSource) -> String {
         source.displayName
@@ -96,11 +103,23 @@ enum RecordingDialogLogic {
         }
     }
 
-    /// What the menu's quick-record item calls a display. With only one,
-    /// "Record Entire Screen" says more than its model name.
+    /// Legacy quick-record display label kept for backwards compatibility with
+    /// existing tests. Prefer `quickRecordTargetLabel(titles:index:)`.
     static func quickRecordDisplayLabel(titles: [String], index: Int) -> String? {
         guard titles.indices.contains(index) else { return nil }
         return titles.count == 1 ? "Entire Screen" : titles[index]
+    }
+
+    /// Standardized quick-record display label using "Display" terminology.
+    static func quickRecordTargetLabel(titles: [String], index: Int) -> String? {
+        guard titles.indices.contains(index) else { return nil }
+        return titles.count == 1 ? "Display" : titles[index]
+    }
+
+    /// Compact resolution badge shown on Display cards (e.g. "2560 × 1440").
+    static func displayResolutionBadge(width: Int, height: Int) -> String? {
+        guard width > 0, height > 0 else { return nil }
+        return "\(width) × \(height)"
     }
 
     static func windowTitle(appName: String?, windowTitle: String?) -> String {
@@ -115,6 +134,12 @@ enum RecordingDialogLogic {
     /// about to be reused.
     static func lastAreaLabel(size: CGSize) -> String {
         "Last Area (\(Int(size.width.rounded())) × \(Int(size.height.rounded())) px)"
+    }
+
+    /// Secondary label describing which display hosts the remembered area.
+    static func lastAreaSubtitle(displayName: String?) -> String? {
+        guard let displayName, !displayName.isEmpty else { return nil }
+        return "On \(displayName)"
     }
 
     /// A new area is drawn before anything records, so the button says so.
@@ -158,6 +183,43 @@ enum RecordingDialogLogic {
             return nil
         }
         return selectedWindowID
+    }
+
+    /// Auto-selects the first matching window when a search query is active and
+    /// the previous selection is absent or no longer visible.
+    static func selectionAfterSearch(
+        currentWindowID: CGWindowID?,
+        filteredWindowIDs: [CGWindowID],
+        query: String
+    ) -> CGWindowID? {
+        if let currentWindowID, filteredWindowIDs.contains(currentWindowID) {
+            return currentWindowID
+        }
+        guard !query.isEmpty else { return currentWindowID }
+        return filteredWindowIDs.first
+    }
+
+    /// Pressing Esc clears an active Window search query before closing the dialog.
+    static func shouldClearSearchOnEscape(mode: RecordingPickerMode, searchText: String) -> Bool {
+        mode == .window && !searchText.isEmpty
+    }
+
+    /// Inline pre-countdown camera warning shown in RecordingDialog when camera
+    /// recording is enabled but access is denied or no camera is connected.
+    static func cameraStatusWarning(
+        recordCamera: Bool,
+        authStatus: AVAuthorizationStatus,
+        hasAvailableCamera: Bool
+    ) -> String? {
+        guard recordCamera else { return nil }
+        switch authStatus {
+        case .denied, .restricted:
+            return RecordingDialogText.cameraAccessDenied
+        case .authorized, .notDetermined:
+            return hasAvailableCamera ? nil : RecordingDialogText.noCameraAvailable
+        @unknown default:
+            return nil
+        }
     }
 }
 
@@ -250,6 +312,15 @@ struct RecordingDialog: View {
         )
     /// Output pixel size of the remembered area, when there is one to reuse.
     let lastRegionOutputSize: CGSize?
+    /// Remembered area geometry (optional) used to show display name and preview thumbnail.
+    let lastRegion: RecordingRegion?
+    /// Explicit display name for the remembered area when not derived from `lastRegion`.
+    let lastRegionDisplayName: String?
+
+    private enum FocusField: Hashable {
+        case picker
+        case search
+    }
 
     @State private var displays: [SCDisplay]
     @State private var windows: [SCWindow]
@@ -261,15 +332,17 @@ struct RecordingDialog: View {
     @State private var reusesLastArea: Bool
     @State private var displayThumbnails: [CGDirectDisplayID: NSImage] = [:]
     @State private var windowThumbnails: [CGWindowID: NSImage] = [:]
+    @State private var lastRegionThumbnail: NSImage?
     @State private var isLoading = true
     @State private var refreshToken = 0
     @State private var searchText = ""
     @State private var recordAudio: Bool
     @State private var recordCamera: Bool
+    @State private var cameraAuthStatus: AVAuthorizationStatus = AVCaptureDevice.authorizationStatus(for: .video)
     @ObservedObject private var settings = AppSettings.shared
     @StateObject private var levelMonitor = AudioLevelMonitor()
     /// Arrow keys reach onMoveCommand only through a focused view.
-    @FocusState private var isPickerFocused: Bool
+    @FocusState private var focusedField: FocusField?
     @Environment(\.displayScale) private var displayScale
 
     init(
@@ -287,13 +360,19 @@ struct RecordingDialog: View {
                 displays: [SCDisplay],
                 windows: [SCWindow],
                 excludedApplications: [SCRunningApplication]
-            )
+            ),
+        lastRegion: RecordingRegion? = nil,
+        lastRegionDisplayName: String? = nil,
+        lastRegionThumbnail: NSImage? = nil
     ) {
         self.onStart = onStart
         self.onCancel = onCancel
         self.onGrantAccess = onGrantAccess
         self.onRefresh = onRefresh
         self.lastRegionOutputSize = lastRegionOutputSize
+        self.lastRegion = lastRegion
+        self.lastRegionDisplayName = lastRegionDisplayName
+        _lastRegionThumbnail = State(initialValue: lastRegionThumbnail)
         _recordAudio = State(initialValue: initialOverrides.recordAudio ?? false)
         _recordCamera = State(initialValue: initialOverrides.recordCamera ?? false)
         _displays = State(initialValue: availableDisplays)
@@ -453,6 +532,27 @@ struct RecordingDialog: View {
         }
     }
 
+    private var cameraStatusWarning: String? {
+        RecordingDialogLogic.cameraStatusWarning(
+            recordCamera: recordCamera,
+            authStatus: cameraAuthStatus,
+            hasAvailableCamera: settings.selectedCamera != nil
+        )
+    }
+
+    private var resolvedLastRegionDisplayName: String? {
+        if let lastRegionDisplayName, !lastRegionDisplayName.isEmpty {
+            return lastRegionDisplayName
+        }
+        guard let displayID = lastRegion?.displayID,
+            let index = displays.firstIndex(where: { $0.displayID == displayID })
+        else {
+            return nil
+        }
+        let titles = displayTitles
+        return titles.indices.contains(index) ? titles[index] : nil
+    }
+
     private var picker: some View {
         VStack(spacing: 0) {
             Picker(RecordingDialogText.modeLabel, selection: $mode) {
@@ -487,43 +587,68 @@ struct RecordingDialog: View {
 
             // Changing the microphone or camera for one take should not mean
             // opening Settings and coming back.
-            HStack(spacing: 12) {
+            HStack(spacing: 10) {
                 Text(RecordingDialogText.forThisRecording)
                     .font(.caption)
                     .foregroundColor(.secondary)
-                Toggle(
-                    RecordingDialogText.recordAudio(source: settings.audioSource),
-                    isOn: $recordAudio
-                )
-                Toggle(RecordingDialogText.recordCamera, isOn: $recordCamera)
 
-                if recordAudio, settings.audioSource.capturesMicrophone {
-                    AudioLevelMeter(level: levelMonitor.level)
-                        .frame(width: 80)
+                HStack(spacing: 4) {
+                    Toggle(
+                        RecordingDialogText.recordAudio(source: settings.audioSource),
+                        isOn: $recordAudio
+                    )
+                    if settings.audioSource.capturesMicrophone {
+                        micDeviceMenu
+                    }
                 }
 
-                Spacer()
+                HStack(spacing: 4) {
+                    Toggle(RecordingDialogText.recordCamera, isOn: $recordCamera)
+                    cameraDeviceMenu
+                }
+
+                if recordAudio, settings.audioSource.capturesMicrophone {
+                    AudioLevelMeter(level: levelMonitor.level, isSilent: levelMonitor.isSilent)
+                        .frame(width: 72)
+                }
+
+                Spacer(minLength: 0)
             }
             .padding(.horizontal, 16)
             .padding(.top, 10)
 
-            if recordAudio,
-                settings.audioSource.capturesMicrophone,
-                let error = levelMonitor.errorMessage
-            {
-                Text(error)
-                    .font(.caption)
-                    .foregroundColor(.orange)
-                    .lineLimit(1)
+            VStack(alignment: .leading, spacing: 4) {
+                if recordAudio, settings.audioSource.capturesMicrophone {
+                    AudioLevelStatusView(monitor: levelMonitor)
+                }
+
+                if let cameraWarning = cameraStatusWarning {
+                    HStack(alignment: .firstTextBaseline, spacing: 5) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                            .accessibilityHidden(true)
+                        Text(cameraWarning)
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 16)
+                }
             }
+            .padding(.horizontal, 16)
+            .padding(.top, 4)
 
             HStack {
                 Spacer()
 
                 Button("Cancel") {
-                    onCancel()
+                    if RecordingDialogLogic.shouldClearSearchOnEscape(mode: mode, searchText: searchText) {
+                        searchText = ""
+                        focusedField = .picker
+                    } else {
+                        onCancel()
+                    }
                 }
                 .keyboardShortcut(.cancelAction)
 
@@ -537,17 +662,33 @@ struct RecordingDialog: View {
             }
             .padding(16)
         }
+        .background {
+            keyboardShortcutButtons
+        }
         .focusable()
-        .focusEffectDisabled()
-        .focused($isPickerFocused)
+        .focused($focusedField, equals: .picker)
         .onMoveCommand { moveSelection($0) }
         .onAppear {
-            isPickerFocused = true
+            focusedField = .picker
+            cameraAuthStatus = AVCaptureDevice.authorizationStatus(for: .video)
             refreshMetering()
         }
         .onDisappear { levelMonitor.stop() }
+        .onChange(of: mode) {
+            if focusedField != .search {
+                focusedField = .picker
+            }
+        }
+        .onChange(of: searchText) {
+            autoSelectSearchMatch()
+        }
         .onChange(of: recordAudio) {
             refreshMetering()
+            restorePickerFocusIfNotSearching()
+        }
+        .onChange(of: recordCamera) {
+            cameraAuthStatus = AVCaptureDevice.authorizationStatus(for: .video)
+            restorePickerFocusIfNotSearching()
         }
         .onChange(of: settings.audioSource) {
             refreshMetering()
@@ -557,10 +698,140 @@ struct RecordingDialog: View {
         }
     }
 
+    /// Hidden keyboard-shortcut triggers for tab switching (⌘1/⌘2/⌘3), search focus (⌘F),
+    /// and refresh (⌘R) without cluttering the layout.
+    private var keyboardShortcutButtons: some View {
+        Group {
+            Button("") { mode = .display }
+                .keyboardShortcut("1", modifiers: .command)
+            Button("") { mode = .window }
+                .keyboardShortcut("2", modifiers: .command)
+            Button("") { mode = .area }
+                .keyboardShortcut("3", modifiers: .command)
+            Button("") {
+                mode = .window
+                focusedField = .search
+            }
+            .keyboardShortcut("f", modifiers: .command)
+            Button("") {
+                triggerRefresh()
+            }
+            .keyboardShortcut("r", modifiers: .command)
+            .disabled(isLoading)
+        }
+        .labelsHidden()
+        .frame(width: 0, height: 0)
+        .opacity(0)
+        .accessibilityHidden(true)
+    }
+
+    private var micDeviceMenu: some View {
+        let devices = settings.availableAudioDevices
+        let selectedName = settings.selectedAudioDevice?.localizedName ?? RecordingDialogText.systemDefaultDevice
+        return Menu {
+            Button {
+                settings.audioDeviceID = nil
+            } label: {
+                if settings.audioDeviceID == nil {
+                    Label(RecordingDialogText.systemDefaultDevice, systemImage: "checkmark")
+                } else {
+                    Text(RecordingDialogText.systemDefaultDevice)
+                }
+            }
+            if !devices.isEmpty {
+                Divider()
+                ForEach(devices, id: \.uniqueID) { device in
+                    Button {
+                        settings.audioDeviceID = device.uniqueID
+                    } label: {
+                        if settings.audioDeviceID == device.uniqueID {
+                            Label(device.localizedName, systemImage: "checkmark")
+                        } else {
+                            Text(device.localizedName)
+                        }
+                    }
+                }
+            }
+        } label: {
+            Image(systemName: "chevron.up.chevron.down")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .help("Microphone: \(selectedName)")
+        .accessibilityLabel("Select microphone")
+        .accessibilityValue(selectedName)
+    }
+
+    private var cameraDeviceMenu: some View {
+        let cameras = settings.availableCameras
+        let selectedName = settings.selectedCamera?.localizedName ?? RecordingDialogText.systemDefaultDevice
+        return Menu {
+            Button {
+                settings.cameraDeviceID = nil
+            } label: {
+                if settings.cameraDeviceID == nil {
+                    Label(RecordingDialogText.systemDefaultDevice, systemImage: "checkmark")
+                } else {
+                    Text(RecordingDialogText.systemDefaultDevice)
+                }
+            }
+            if !cameras.isEmpty {
+                Divider()
+                ForEach(cameras, id: \.uniqueID) { camera in
+                    Button {
+                        settings.cameraDeviceID = camera.uniqueID
+                    } label: {
+                        if settings.cameraDeviceID == camera.uniqueID {
+                            Label(camera.localizedName, systemImage: "checkmark")
+                        } else {
+                            Text(camera.localizedName)
+                        }
+                    }
+                }
+            }
+        } label: {
+            Image(systemName: "chevron.up.chevron.down")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .help("Camera: \(selectedName)")
+        .accessibilityLabel("Select camera")
+        .accessibilityValue(selectedName)
+    }
+
+    private func restorePickerFocusIfNotSearching() {
+        if focusedField != .search {
+            focusedField = .picker
+        }
+    }
+
+    private func autoSelectSearchMatch() {
+        let visible = filteredWindows
+        let nextID = RecordingDialogLogic.selectionAfterSearch(
+            currentWindowID: selectedWindow?.windowID,
+            filteredWindowIDs: visible.map(\.windowID),
+            query: searchText
+        )
+        if let nextID {
+            selectedWindow = visible.first { $0.windowID == nextID }
+        } else if !searchText.isEmpty {
+            selectedWindow = nil
+        }
+    }
+
+    private func triggerRefresh() {
+        guard !isLoading else { return }
+        isLoading = true
+        refreshToken &+= 1
+    }
+
     private var refreshButton: some View {
         Button {
-            isLoading = true
-            refreshToken &+= 1
+            triggerRefresh()
         } label: {
             Image(systemName: "arrow.clockwise")
         }
@@ -572,26 +843,41 @@ struct RecordingDialog: View {
 
     private var displayGrid: some View {
         let titles = displayTitles
-        return ScrollView {
-            LazyVGrid(
-                columns: [GridItem(.adaptive(minimum: 220, maximum: 250), spacing: Self.gridSpacing)],
-                spacing: Self.gridSpacing
-            ) {
-                ForEach(Array(displays.enumerated()), id: \.element.displayID) { index, display in
-                    let displayID = display.displayID
-                    ThumbnailCard(
-                        image: displayThumbnails[displayID],
-                        title: titles[index],
-                        isSelected: selectedDisplayID == displayID,
-                        isLoading: isLoading,
-                        thumbnailHeight: 150,
-                        action: { selectedDisplayID = displayID },
-                        onDoubleClick: { start(.display(displayID)) }
-                    )
+        return ScrollViewReader { proxy in
+            ScrollView {
+                LazyVGrid(
+                    columns: [GridItem(.adaptive(minimum: 220, maximum: 250), spacing: Self.gridSpacing)],
+                    spacing: Self.gridSpacing
+                ) {
+                    ForEach(Array(displays.enumerated()), id: \.element.displayID) { index, display in
+                        let displayID = display.displayID
+                        ThumbnailCard(
+                            image: displayThumbnails[displayID],
+                            title: titles[index],
+                            badge: RecordingDialogLogic.displayResolutionBadge(
+                                width: display.width,
+                                height: display.height
+                            ),
+                            isSelected: selectedDisplayID == displayID,
+                            isLoading: isLoading && displayThumbnails[displayID] == nil,
+                            thumbnailHeight: 150,
+                            action: {
+                                selectedDisplayID = displayID
+                                focusedField = .picker
+                            },
+                            onDoubleClick: { start(.display(displayID)) }
+                        )
+                        .id(displayID)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 16)
+            }
+            .onChange(of: selectedDisplayID) { _, newID in
+                if let newID {
+                    proxy.scrollTo(newID, anchor: .center)
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.bottom, 16)
         }
     }
 
@@ -602,9 +888,24 @@ struct RecordingDialog: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         } else {
             VStack(spacing: 12) {
-                TextField(RecordingDialogText.search, text: $searchText)
-                    .textFieldStyle(.roundedBorder)
-                    .padding(.horizontal, 16)
+                HStack(spacing: 6) {
+                    TextField(RecordingDialogText.search, text: $searchText)
+                        .textFieldStyle(.roundedBorder)
+                        .focused($focusedField, equals: .search)
+                    if !searchText.isEmpty {
+                        Button {
+                            searchText = ""
+                            focusedField = .picker
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.borderless)
+                        .help(RecordingDialogText.clearSearch)
+                        .accessibilityLabel(RecordingDialogText.clearSearch)
+                    }
+                }
+                .padding(.horizontal, 16)
 
                 if filteredWindows.isEmpty {
                     Text(RecordingDialogText.noSearchResults)
@@ -613,22 +914,33 @@ struct RecordingDialog: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                         .padding(.horizontal, 16)
                 } else {
-                    ScrollView {
-                        LazyVGrid(columns: columns, spacing: 12) {
-                            ForEach(filteredWindows, id: \.windowID) { window in
-                                ThumbnailCard(
-                                    image: windowThumbnails[window.windowID],
-                                    title: windowTitle(for: window),
-                                    appIcon: appIcon(for: window),
-                                    isSelected: selectedWindow?.windowID == window.windowID,
-                                    isLoading: isLoading,
-                                    action: { selectedWindow = window },
-                                    onDoubleClick: { start(.window(window)) }
-                                )
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            LazyVGrid(columns: columns, spacing: 12) {
+                                ForEach(filteredWindows, id: \.windowID) { window in
+                                    ThumbnailCard(
+                                        image: windowThumbnails[window.windowID],
+                                        title: windowTitle(for: window),
+                                        appIcon: appIcon(for: window),
+                                        isSelected: selectedWindow?.windowID == window.windowID,
+                                        isLoading: isLoading && windowThumbnails[window.windowID] == nil,
+                                        action: {
+                                            selectedWindow = window
+                                            focusedField = .picker
+                                        },
+                                        onDoubleClick: { start(.window(window)) }
+                                    )
+                                    .id(window.windowID)
+                                }
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.bottom, 16)
+                        }
+                        .onChange(of: selectedWindow?.windowID) { _, newID in
+                            if let newID {
+                                proxy.scrollTo(newID, anchor: .center)
                             }
                         }
-                        .padding(.horizontal, 16)
-                        .padding(.bottom, 16)
                     }
                 }
             }
@@ -651,18 +963,25 @@ struct RecordingDialog: View {
                     isLoading: false,
                     placeholderSymbol: "rectangle.dashed",
                     thumbnailHeight: 150,
-                    action: { reusesLastArea = false },
+                    action: {
+                        reusesLastArea = false
+                        focusedField = .picker
+                    },
                     onDoubleClick: { start(.region) }
                 )
                 if let lastRegionOutputSize {
                     ThumbnailCard(
-                        image: nil,
+                        image: lastRegionThumbnail,
                         title: RecordingDialogLogic.lastAreaLabel(size: lastRegionOutputSize),
+                        subtitle: RecordingDialogLogic.lastAreaSubtitle(displayName: resolvedLastRegionDisplayName),
                         isSelected: reusesLastArea,
                         isLoading: false,
                         placeholderSymbol: "arrow.counterclockwise",
                         thumbnailHeight: 150,
-                        action: { reusesLastArea = true },
+                        action: {
+                            reusesLastArea = true
+                            focusedField = .picker
+                        },
                         onDoubleClick: { start(.lastRegion) }
                     )
                 }
@@ -677,12 +996,17 @@ struct RecordingDialog: View {
 
     /// Shown in place of the window grid when no windows are open.
     private var emptyState: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 10) {
             Text(RecordingDialogText.noWindows)
                 .font(.subheadline)
             Text(RecordingDialogText.noWindowsHint)
                 .font(.caption)
                 .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Button(RecordingDialogText.refresh) {
+                triggerRefresh()
+            }
+            .disabled(isLoading)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 16)
@@ -710,8 +1034,12 @@ struct RecordingDialog: View {
         displays = content.displays
         windows = content.windows
         excludedApplications = content.excludedApplications
-        displayThumbnails = [:]
-        windowThumbnails = [:]
+        // Keep existing thumbnails on screen while fresh captures load so
+        // refreshing does not flash blank placeholders.
+        let validDisplayIDs = Set(displays.map(\.displayID))
+        let validWindowIDs = Set(windows.map(\.windowID))
+        displayThumbnails = displayThumbnails.filter { validDisplayIDs.contains($0.key) }
+        windowThumbnails = windowThumbnails.filter { validWindowIDs.contains($0.key) }
         // Replace a selected window with the refreshed ScreenCaptureKit
         // snapshot so resizing and other metadata changes reach the recorder.
         if let selected = selectedWindow {
@@ -755,6 +1083,24 @@ struct RecordingDialog: View {
                 if let result {
                     displayThumbnails[result.value.0] = result.value.1
                 }
+            }
+        }
+
+        if let lastRegion,
+            lastRegionThumbnail == nil,
+            let display = displays.first(where: { $0.displayID == lastRegion.displayID })
+        {
+            let boxedDisplay = UncheckedSendable(value: display)
+            let regionRect = lastRegion.rect
+            let regionImage = await ThumbnailCapture.captureRegion(
+                boxedDisplay.value,
+                rect: regionRect,
+                excludingApplications: boxedExcludedApplications.value,
+                maxSize: displaySize,
+                scale: scale
+            )
+            if !Task.isCancelled, let regionImage {
+                lastRegionThumbnail = regionImage
             }
         }
 
@@ -807,6 +1153,8 @@ struct RecordingDialog: View {
 struct ThumbnailCard: View {
     let image: NSImage?
     let title: String
+    var subtitle: String? = nil
+    var badge: String? = nil
     var appIcon: NSImage? = nil
     let isSelected: Bool
     let isLoading: Bool
@@ -823,7 +1171,8 @@ struct ThumbnailCard: View {
             card
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(title)
+        .help(subtitle.map { "\(title)\n\($0)" } ?? title)
+        .accessibilityLabel(subtitle.map { "\(title), \($0)" } ?? title)
         .accessibilityAddTraits(isSelected ? [.isSelected] : [])
         .simultaneousGesture(
             TapGesture(count: 2).onEnded { onDoubleClick?() }
@@ -831,7 +1180,7 @@ struct ThumbnailCard: View {
     }
 
     private var card: some View {
-        VStack(spacing: 6) {
+        VStack(spacing: 4) {
             ZStack {
                 // A faint fill rather than the control background, which
                 // matches the window and left icon-only cards without a box.
@@ -854,23 +1203,44 @@ struct ThumbnailCard: View {
                         .foregroundColor(.secondary)
                 }
             }
+            .overlay(alignment: .bottomTrailing) {
+                if let badge {
+                    Text(badge)
+                        .font(.system(size: 10, weight: .medium).monospacedDigit())
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(Color.black.opacity(0.65)))
+                        .padding(6)
+                }
+            }
             .overlay(
                 RoundedRectangle(cornerRadius: 6)
                     .stroke(isSelected ? Color.accentColor : Color.clear, lineWidth: 3)
             )
 
-            HStack(spacing: 4) {
-                if let appIcon {
-                    Image(nsImage: appIcon)
-                        .resizable()
-                        .frame(width: 14, height: 14)
+            VStack(spacing: 1) {
+                HStack(spacing: 4) {
+                    if let appIcon {
+                        Image(nsImage: appIcon)
+                            .resizable()
+                            .frame(width: 14, height: 14)
+                    }
+                    Text(title)
+                        .font(.caption)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                 }
-                Text(title)
-                    .font(.caption)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                .foregroundColor(isSelected ? .accentColor : .primary)
+
+                if let subtitle {
+                    Text(subtitle)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
             }
-            .foregroundColor(isSelected ? .accentColor : .primary)
         }
         .contentShape(Rectangle())
     }
