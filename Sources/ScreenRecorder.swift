@@ -369,8 +369,8 @@ private struct FrameWriter {
     let assetWriter: AVAssetWriter
     let bufferPool: CVPixelBufferPool?
     var startTime: CMTime?
-    let recordCamera: Bool
-    let cameraShape: AppSettings.CameraOverlayShape
+    var recordCamera: Bool
+    var cameraShape: AppSettings.CameraOverlayShape
     // Front cameras are mirrored in the on-screen preview; mirror the
     // composited output too so the recording matches what the user saw.
     let mirrorCamera: Bool
@@ -1312,6 +1312,24 @@ class ScreenRecorder: NSObject, ObservableObject {
                 max(fraction, CameraOverlayResizeLogic.minFraction),
                 CameraOverlayResizeLogic.maxFraction
             )
+        }
+    }
+
+    /// Updates the camera overlay shape the compositor uses while a recording
+    /// is in flight.
+    func updateCameraOverlayShape(_ shape: AppSettings.CameraOverlayShape) {
+        activeOptions?.cameraShape = shape
+        withFrameLock {
+            frameState.frameWriter?.cameraShape = shape
+        }
+    }
+
+    /// Disables camera compositing for the remainder of the current take when
+    /// the user hides the floating camera bubble.
+    func hideCameraOverlayForTake() {
+        activeOptions?.recordCamera = false
+        withFrameLock {
+            frameState.frameWriter?.recordCamera = false
         }
     }
 

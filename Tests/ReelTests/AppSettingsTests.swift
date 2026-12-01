@@ -999,11 +999,13 @@ final class AppSettingsTests: XCTestCase {
         XCTAssertEqual(HotkeyAction.toggleRecording.rawValue, 1)
         XCTAssertEqual(HotkeyAction.discardRecording.rawValue, 2)
         XCTAssertEqual(HotkeyAction.pauseRecording.rawValue, 3)
+        XCTAssertEqual(HotkeyAction.openRecordingPicker.rawValue, 4)
+        XCTAssertNil(HotkeyAction.openRecordingPicker.defaultCombo)
     }
 
     @MainActor
     func testDefaultShortcutsDoNotCollide() {
-        let defaults = HotkeyAction.allCases.map(\.defaultCombo)
+        let defaults = HotkeyAction.allCases.compactMap(\.defaultCombo)
         XCTAssertEqual(Set(defaults.map(\.displayString)).count, defaults.count)
         XCTAssertTrue(defaults.allSatisfy(\.isUsableGlobalShortcut))
     }
@@ -1058,6 +1060,7 @@ final class AppSettingsTests: XCTestCase {
             settings.recordingHotkey = originals[0].1
             settings.discardHotkey = originals[1].1
             settings.pauseHotkey = originals[2].1
+            settings.openPickerHotkey = originals[3].1
             settings.hotkeyError = nil
         }
         settings.resetHotkeys { _ in true }
@@ -1110,12 +1113,14 @@ final class AppSettingsTests: XCTestCase {
             settings.recordingHotkey = originals[0].1
             settings.discardHotkey = originals[1].1
             settings.pauseHotkey = originals[2].1
+            settings.openPickerHotkey = originals[3].1
             settings.hotkeyError = nil
         }
 
         settings.recordingHotkey = .init(keyCode: KeyCode.f1, modifiers: 0x100000)
         settings.discardHotkey = .init(keyCode: KeyCode.f2, modifiers: 0x100000)
         settings.pauseHotkey = .init(keyCode: KeyCode.f3, modifiers: 0x100000)
+        settings.openPickerHotkey = .init(keyCode: KeyCode.f4, modifiers: 0x100000)
         var registered: [HotkeyAction: AppSettings.HotkeyCombo] = [:]
 
         settings.resetHotkeys {
@@ -1124,9 +1129,14 @@ final class AppSettingsTests: XCTestCase {
         }
 
         XCTAssertTrue(settings.usesDefaultHotkeys)
+        XCTAssertNil(settings.openPickerHotkey)
         XCTAssertEqual(
             registered,
-            Dictionary(uniqueKeysWithValues: HotkeyAction.allCases.map { ($0, $0.defaultCombo) })
+            Dictionary(
+                uniqueKeysWithValues: HotkeyAction.allCases.compactMap { action in
+                    action.defaultCombo.map { (action, $0) }
+                }
+            )
         )
     }
 
@@ -1138,6 +1148,7 @@ final class AppSettingsTests: XCTestCase {
             settings.recordingHotkey = originals[0].1
             settings.discardHotkey = originals[1].1
             settings.pauseHotkey = originals[2].1
+            settings.openPickerHotkey = originals[3].1
             settings.hotkeyError = nil
         }
 
@@ -1602,12 +1613,12 @@ final class AppSettingsTests: XCTestCase {
         XCTAssertEqual(RecordingDialogLogic.displayTitles(names: [nil, ""]), ["Display 1", "Display 2"])
     }
 
-    func testQuickRecordCallsTheOnlyDisplayTheEntireScreen() {
+    func testQuickRecordCallsTheOnlyDisplayDisplay() {
         let one = ["Built-in Retina Display"]
         let two = ["Built-in Retina Display", "Studio Display"]
-        XCTAssertEqual(RecordingDialogLogic.quickRecordDisplayLabel(titles: one, index: 0), "Entire Screen")
-        XCTAssertEqual(RecordingDialogLogic.quickRecordDisplayLabel(titles: two, index: 1), "Studio Display")
-        XCTAssertNil(RecordingDialogLogic.quickRecordDisplayLabel(titles: two, index: 2))
+        XCTAssertEqual(RecordingDialogLogic.quickRecordTargetLabel(titles: one, index: 0), "Display")
+        XCTAssertEqual(RecordingDialogLogic.quickRecordTargetLabel(titles: two, index: 1), "Studio Display")
+        XCTAssertNil(RecordingDialogLogic.quickRecordTargetLabel(titles: two, index: 2))
     }
 
     func testRecordingSelectionUsesStableDisplayID() {

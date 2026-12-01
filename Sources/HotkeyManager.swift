@@ -25,20 +25,23 @@ enum HotkeyAction: UInt32, CaseIterable {
     case toggleRecording = 1
     case discardRecording = 2
     case pauseRecording = 3
+    case openRecordingPicker = 4
 
     var displayName: String {
         switch self {
         case .toggleRecording: return "Toggle recording"
         case .discardRecording: return "Discard recording"
         case .pauseRecording: return "Pause and resume"
+        case .openRecordingPicker: return "Open recording picker"
         }
     }
 
-    var defaultCombo: AppSettings.HotkeyCombo {
+    var defaultCombo: AppSettings.HotkeyCombo? {
         switch self {
         case .toggleRecording: return .default
         case .discardRecording: return .discardDefault
         case .pauseRecording: return .pauseDefault
+        case .openRecordingPicker: return nil
         }
     }
 }
@@ -250,12 +253,11 @@ class HotkeyManager: ObservableObject {
     }
 
     /// Replaces every shortcut as one transaction so swaps and default resets
-    /// cannot leave only some actions registered.
+    /// cannot leave only some actions registered. Actions omitted from
+    /// `replacements` are turned off.
     func updateHotkeys(_ replacements: [HotkeyAction: AppSettings.HotkeyCombo]) -> Bool {
         guard
-            HotkeyAction.allCases.allSatisfy({
-                replacements[$0]?.isUsableGlobalShortcut == true
-            })
+            replacements.values.allSatisfy(\.isUsableGlobalShortcut)
         else {
             return false
         }
@@ -266,15 +268,15 @@ class HotkeyManager: ObservableObject {
         }
 
         let previousCombos = combos
-        for (action, combo) in replacements {
-            combos[action] = combo
+        for action in HotkeyAction.allCases {
+            combos[action] = replacements[action]
         }
         guard isStarted, suspensionCount == 0 else { return true }
 
         for action in HotkeyAction.allCases {
             unregister(action)
         }
-        for action in HotkeyAction.allCases {
+        for action in HotkeyAction.allCases where combos[action] != nil {
             guard register(action, notifyOnFailure: false) else {
                 for registeredAction in HotkeyAction.allCases {
                     unregister(registeredAction)

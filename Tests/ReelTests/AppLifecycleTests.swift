@@ -467,6 +467,65 @@ final class AppLifecycleTests: XCTestCase {
         )
         XCTAssertNil(ErrorAlertAction.inferred(from: "Unexpected encoder error."))
     }
+
+    @MainActor
+    func testWindowShouldClosePostsCancelExportNotificationWhenConfirmed() {
+        let delegate = AppDelegate()
+        let window = PreviewWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 320, height: 240),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        window.isPreviewExporting = true
+
+        nonisolated(unsafe) var postedWindow: NSWindow?
+        let observer = NotificationCenter.default.addObserver(
+            forName: .reelPreviewCancelExportRequested,
+            object: window,
+            queue: .main
+        ) { notification in
+            postedWindow = notification.object as? NSWindow
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+
+        delegate.confirmCancelExportHandler = { false }
+        XCTAssertFalse(delegate.windowShouldClose(window))
+        XCTAssertNil(postedWindow)
+
+        delegate.confirmCancelExportHandler = { true }
+        XCTAssertTrue(delegate.windowShouldClose(window))
+        XCTAssertTrue(postedWindow === window)
+    }
+
+    @MainActor
+    func testPreviewWindowValidateMenuItemUsesDynamicUndoAndRedoTitles() {
+        let window = PreviewWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 320, height: 240),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        window.undoCommands.canUndo = { true }
+        window.undoCommands.undoActionName = { "Trim" }
+        window.undoCommands.canRedo = { true }
+        window.undoCommands.redoActionName = { "Add Zoom" }
+
+        let undoItem = NSMenuItem(title: "Undo", action: #selector(PreviewWindow.undo(_:)), keyEquivalent: "z")
+        let redoItem = NSMenuItem(title: "Redo", action: #selector(PreviewWindow.redo(_:)), keyEquivalent: "z")
+
+        XCTAssertTrue(window.validateMenuItem(undoItem))
+        XCTAssertEqual(undoItem.title, "Undo Trim")
+        XCTAssertTrue(window.validateMenuItem(redoItem))
+        XCTAssertEqual(redoItem.title, "Redo Add Zoom")
+
+        window.undoCommands.canUndo = { false }
+        window.undoCommands.canRedo = { false }
+        XCTAssertFalse(window.validateMenuItem(undoItem))
+        XCTAssertEqual(undoItem.title, "Undo")
+        XCTAssertFalse(window.validateMenuItem(redoItem))
+        XCTAssertEqual(redoItem.title, "Redo")
+    }
 }
 
 private final class CopyThreadRecorder: @unchecked Sendable {

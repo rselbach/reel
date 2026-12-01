@@ -175,7 +175,10 @@ final class HotkeyAndPermissionsTests: XCTestCase {
         manager.onHotkeyDisabled = { disabledMessages.append($0) }
 
         manager.start()
-        XCTAssertEqual(harness.activeRegistrations().count, HotkeyAction.allCases.count)
+        XCTAssertEqual(
+            harness.activeRegistrations().count,
+            HotkeyAction.allCases.compactMap(\.defaultCombo).count
+        )
         XCTAssertTrue(manager.failedActions.isEmpty)
         XCTAssertTrue(manager.isRegistered(.discardRecording))
         let registrationsAfterStart = harness.registerCallCount()
@@ -359,16 +362,17 @@ final class HotkeyAndPermissionsTests: XCTestCase {
         view.onCancel = { cancelCount += 1 }
 
         // Removing while not recording should not fire onCancel or touch registrations.
+        let defaultCount = HotkeyAction.allCases.compactMap(\.defaultCombo).count
         view.viewWillMove(toWindow: nil)
         XCTAssertEqual(cancelCount, 0)
-        XCTAssertEqual(harness.activeRegistrations().count, HotkeyAction.allCases.count)
+        XCTAssertEqual(harness.activeRegistrations().count, defaultCount)
 
         view.startRecording()
         XCTAssertTrue(harness.activeRegistrations().isEmpty)
 
         view.viewWillMove(toWindow: nil)
         XCTAssertEqual(cancelCount, 1)
-        XCTAssertEqual(harness.activeRegistrations().count, HotkeyAction.allCases.count)
+        XCTAssertEqual(harness.activeRegistrations().count, defaultCount)
     }
 
     @MainActor

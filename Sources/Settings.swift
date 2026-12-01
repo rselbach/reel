@@ -375,6 +375,7 @@ class AppSettings: ObservableObject {
         static let recordingHotkey = "recordingHotkey"
         static let discardHotkey = "discardHotkey"
         static let pauseHotkey = "pauseHotkey"
+        static let openPickerHotkey = "openPickerHotkey"
         static let countdownDuration = "countdownDuration"
         static let recordAudio = "recordAudio"
         static let audioSource = "audioSource"
@@ -586,6 +587,13 @@ class AppSettings: ObservableObject {
         }
     }
 
+    /// Optional global shortcut to open the recording picker dialog (off by default).
+    @Published var openPickerHotkey: HotkeyCombo? {
+        didSet {
+            persistHotkey(openPickerHotkey, key: DefaultsKey.openPickerHotkey)
+        }
+    }
+
     /// Non-nil when a shortcut conflicts or cannot be registered globally.
     @Published var hotkeyError: String?
 
@@ -594,6 +602,7 @@ class AppSettings: ObservableObject {
         case .toggleRecording: return recordingHotkey
         case .discardRecording: return discardHotkey
         case .pauseRecording: return pauseHotkey
+        case .openRecordingPicker: return openPickerHotkey
         }
     }
 
@@ -631,6 +640,7 @@ class AppSettings: ObservableObject {
         case .toggleRecording: recordingHotkey = combo
         case .discardRecording: discardHotkey = combo
         case .pauseRecording: pauseHotkey = combo
+        case .openRecordingPicker: openPickerHotkey = combo
         }
     }
 
@@ -640,7 +650,9 @@ class AppSettings: ObservableObject {
         }
     ) {
         let defaults = Dictionary(
-            uniqueKeysWithValues: HotkeyAction.allCases.map { ($0, $0.defaultCombo) }
+            uniqueKeysWithValues: HotkeyAction.allCases.compactMap { action in
+                action.defaultCombo.map { (action, $0) }
+            }
         )
         guard register(defaults) else {
             hotkeyError = HotkeyRegistrationText.defaultsMessage
@@ -650,6 +662,7 @@ class AppSettings: ObservableObject {
         recordingHotkey = HotkeyAction.toggleRecording.defaultCombo
         discardHotkey = HotkeyAction.discardRecording.defaultCombo
         pauseHotkey = HotkeyAction.pauseRecording.defaultCombo
+        openPickerHotkey = HotkeyAction.openRecordingPicker.defaultCombo
         hotkeyError = nil
     }
 
@@ -1451,7 +1464,7 @@ class AppSettings: ObservableObject {
     static func loadHotkey(
         from defaults: UserDefaults,
         key: String,
-        fallback: HotkeyCombo
+        fallback: HotkeyCombo?
     ) -> HotkeyCombo? {
         if let data = defaults.data(forKey: key) {
             do {
@@ -1489,10 +1502,10 @@ class AppSettings: ObservableObject {
             }
             if used.insert(combo).inserted {
                 resolved[action] = combo
-            } else if used.insert(action.defaultCombo).inserted {
+            } else if let defaultCombo = action.defaultCombo, used.insert(defaultCombo).inserted {
                 logger.warning(
                     "Stored hotkey for \(action.displayName) collided with another action; falling back to default")
-                resolved[action] = action.defaultCombo
+                resolved[action] = defaultCombo
             } else {
                 logger.warning(
                     "Stored hotkey and default for \(action.displayName) collided with another action; turning off")
@@ -1556,11 +1569,17 @@ class AppSettings: ObservableObject {
                 key: DefaultsKey.pauseHotkey,
                 fallback: .pauseDefault
             ),
+            .openRecordingPicker: Self.loadHotkey(
+                from: defaults,
+                key: DefaultsKey.openPickerHotkey,
+                fallback: nil
+            ),
         ]
         let resolvedHotkeys = Self.deduplicatedHotkeys(loadedHotkeys)
         self.recordingHotkey = resolvedHotkeys[.toggleRecording] ?? nil
         self.discardHotkey = resolvedHotkeys[.discardRecording] ?? nil
         self.pauseHotkey = resolvedHotkeys[.pauseRecording] ?? nil
+        self.openPickerHotkey = resolvedHotkeys[.openRecordingPicker] ?? nil
 
         self.countdownDuration = Self.sanitizedCountdownDuration(
             defaults.object(forKey: DefaultsKey.countdownDuration) as? Int ?? 3

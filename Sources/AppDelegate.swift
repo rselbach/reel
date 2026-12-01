@@ -163,9 +163,21 @@ final class PreviewWindow: NSWindow {
     override func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         switch menuItem.action {
         case #selector(undo(_:)):
-            return undoCommands.canUndo()
+            let canUndo = undoCommands.canUndo()
+            if canUndo, let actionName = undoCommands.undoActionName(), !actionName.isEmpty {
+                menuItem.title = "\(MainMenuText.undo) \(actionName)"
+            } else {
+                menuItem.title = MainMenuText.undo
+            }
+            return canUndo
         case #selector(redo(_:)):
-            return undoCommands.canRedo()
+            let canRedo = undoCommands.canRedo()
+            if canRedo, let actionName = undoCommands.redoActionName(), !actionName.isEmpty {
+                menuItem.title = "\(MainMenuText.redo) \(actionName)"
+            } else {
+                menuItem.title = MainMenuText.redo
+            }
+            return canRedo
         case #selector(copy(_:)):
             return true
         default:
@@ -780,6 +792,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         screenRecorder.onPauseStateChanged = { [weak self] isPaused in
             self?.updatePauseState(isPaused)
         }
+        screenRecorder.onWarning = { [weak self] message in
+            self?.showStatusToast(message, duration: .seconds(4))
+        }
         screenRecorder.requestSaveDestination = { [weak self] request in
             await self?.promptForSaveDestination(request)
         }
@@ -985,6 +1000,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 self?.screenRecorder.togglePause()
             case .discardRecording:
                 self?.discardRecording(fromShortcut: true)
+            case .openRecordingPicker:
+                self?.showRecordingDialog()
             }
         }
 
@@ -993,11 +1010,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
 
         HotkeyManager.shared.onRegistrationStateChanged = { [weak self] in
+            SettingsRuntimeState.shared.failedHotkeyActions = HotkeyManager.shared.failedActions
             self?.rebuildMenu()
             self?.applyStatusItemAppearance()
         }
 
         HotkeyManager.shared.start()
+        SettingsRuntimeState.shared.failedHotkeyActions = HotkeyManager.shared.failedActions
     }
 
     private func handleToggleRecording(overrides: RecordingOverrides = .none) {
@@ -1204,11 +1223,16 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let startItem = NSMenuItem(
                 title: AppMenuText.startRecording, action: #selector(showRecordingDialog), keyEquivalent: "")
             menu.addItem(startItem)
+            if AppSettings.shared.hotkey(for: .openRecordingPicker) != nil {
+                showShortcut(of: .openRecordingPicker, on: startItem)
+            }
             // The toggle shortcut records the remembered target without the
             // picker, so it labels that item. With nothing remembered, the
             // shortcut opens the picker, and labels Start Recording instead.
             guard let quickTitle = quickRecordTitle else {
-                showShortcut(of: .toggleRecording, on: startItem)
+                if AppSettings.shared.hotkey(for: .openRecordingPicker) == nil {
+                    showShortcut(of: .toggleRecording, on: startItem)
+                }
                 return
             }
             let quickItem = NSMenuItem(title: quickTitle, action: #selector(recordRememberedTarget), keyEquivalent: "")
@@ -1531,7 +1555,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         else {
             return true
         }
-        return confirmCancelExportHandler?() ?? confirmCancelInFlightExport()
+        let shouldClose = confirmCancelExportHandler?() ?? confirmCancelInFlightExport()
+        if shouldClose {
+            NotificationCenter.default.post(name: .reelPreviewCancelExportRequested, object: previewWindow)
+        }
+        return shouldClose
     }
 
     private func confirmCancelInFlightExport() -> Bool {
@@ -1702,6 +1730,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         }
 
+        cameraOverlayController?.setPaused(isPaused)
+        captureBoundsIndicator?.setPaused(isPaused)
         applyStatusItemAppearance()
         updateElapsedTitle()
         rebuildMenu()
@@ -1742,9 +1772,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func showDiscardToast() {
+        showStatusToast(AppMenuText.recordingDiscarded)
+    }
+
+    private func showStatusToast(_ message: String, duration: Duration = .milliseconds(1600)) {
         let hud = discardToastHUD ?? StatusToastHUD()
         discardToastHUD = hud
-        hud.show(message: AppMenuText.recordingDiscarded)
+        hud.show(message: message, duration: duration)
     }
 
     private func confirmDiscard() -> Bool {
@@ -1807,10 +1841,35 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func showPreview(for url: URL) {
         // Each preview's buttons act on their own window, never on whichever
         // preview opened last.
-        weak var window: NSWindow?
+        weak var window: PreviewWindow?
         let undoCommands = PreviewUndoCommands()
         let shareSource = PreviewShareSource()
         let takeOverrides = lastRecordingOverrides
+        let targetName: String? = quickRecordTitle.map { title in
+            if title.hasPrefix(QuickRecordTitle.prefix) {
+                return String(title.dropFirst(QuickRecordTitle.prefix.count))
+            }
+            return title
+        }
+        let trashRecording: () -> Bool = { [weak self] in
+            do {
+                try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+            } catch {
+                let alert = NSAlert()
+                alert.messageText = AppMenuText.couldNotDeleteRecording
+                alert.informativeText = error.localizedDescription
+                alert.alertStyle = .warning
+                alert.addButton(withTitle: "OK")
+                alert.runModal()
+                return false
+            }
+            AppSettings.shared.forgetRecentRecording(url)
+            if self?.screenRecorder.lastRecordedURL == url {
+                self?.screenRecorder.lastRecordedURL = nil
+            }
+            self?.rebuildMenu()
+            return true
+        }
         let previewView = PostRecordingView(
             videoURL: url,
             undoCommands: undoCommands,
@@ -1840,24 +1899,19 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     self?.showRecordingDialog()
                 }
             },
-            onDelete: { [weak self] in
-                do {
-                    try FileManager.default.trashItem(at: url, resultingItemURL: nil)
-                } catch {
-                    let alert = NSAlert()
-                    alert.messageText = AppMenuText.couldNotDeleteRecording
-                    alert.informativeText = error.localizedDescription
-                    alert.alertStyle = .warning
-                    alert.addButton(withTitle: "OK")
-                    alert.runModal()
-                    return
-                }
-                AppSettings.shared.forgetRecentRecording(url)
-                if self?.screenRecorder.lastRecordedURL == url {
-                    self?.screenRecorder.lastRecordedURL = nil
-                }
-                self?.rebuildMenu()
+            onDelete: {
+                guard trashRecording() else { return }
                 window?.close()
+            },
+            targetName: targetName,
+            onDiscardAndRecordAgain: { [weak self] in
+                guard trashRecording() else { return }
+                self?.closePreview(window) {
+                    self?.handleToggleRecording(overrides: takeOverrides)
+                }
+            },
+            onExportingStateChanged: { exporting in
+                window?.isPreviewExporting = exporting
             }
         )
 
@@ -1955,7 +2009,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                         self.screenRecorder.availableWindows,
                         self.screenRecorder.captureExcludedApplications
                     )
-                }
+                },
+                lastRegion: self.screenRecorder.selectedRegion
             )
 
             self.recordingDialogWindow = self.makeWindow(
@@ -1990,7 +2045,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         else {
             return nil
         }
-        return RecordingDialogLogic.quickRecordDisplayLabel(
+        return RecordingDialogLogic.quickRecordTargetLabel(
             titles: RecordingDialogLogic.displayTitles(names: RecordingDialogLogic.screenNames(for: displayIDs)),
             index: index
         )
@@ -2135,7 +2190,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         activeCountdown = countdown
         let shouldStart = await countdown.show(
             targetFrame: screenRecorder.countdownTargetFrame,
-            duration: AppSettings.shared.countdownDuration
+            duration: AppSettings.shared.countdownDuration,
+            onStartNow: {
+                logger.info("Countdown skipped via Start Now")
+            }
         )
 
         guard shouldStart, !Task.isCancelled else {
@@ -2209,6 +2267,18 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             },
             onSizeChangeEnded: { fraction in
                 AppSettings.shared.cameraSizeFraction = fraction
+            },
+            initialNormalizedPosition: AppSettings.shared.cameraOverlayNormalizedOrigin,
+            onPositionChangeEnded: { origin in
+                AppSettings.shared.cameraOverlayNormalizedOrigin = origin
+            },
+            onShapeChanged: { [weak self] newShape in
+                AppSettings.shared.cameraShape = newShape
+                self?.screenRecorder.updateCameraOverlayShape(newShape)
+            },
+            onHideRequested: { [weak self] in
+                self?.screenRecorder.hideCameraOverlayForTake()
+                self?.hideCameraOverlay()
             }
         )
     }
@@ -2309,7 +2379,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             settingsWindow = makeWindow(
                 title: AppMenuText.settingsWindowTitle,
                 styleMask: [.titled, .closable, .miniaturizable],
-                contentViewController: SettingsPane.makeTabViewController()
+                contentViewController: SettingsPane.makeTabViewController(
+                    isRecording: screenRecorder.isRecording,
+                    failedHotkeyActions: HotkeyManager.shared.failedActions
+                )
             )
         }
         if let pane,

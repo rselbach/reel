@@ -562,8 +562,6 @@ struct AudioPane: View {
     var isRecording = false
 
     @StateObject private var levelMonitor = AudioLevelMonitor()
-    @State private var silentSince: Date?
-    @State private var isLikelySilent = false
 
     private var effectiveIsRecording: Bool {
         isRecording || runtimeState.isRecording
@@ -614,15 +612,11 @@ struct AudioPane: View {
                             CaptionText(SettingsText.meterPausedWhileRecording)
                         } else {
                             LabeledContent(AudioLevelText.label) {
-                                AudioLevelMeter(level: levelMonitor.level)
+                                AudioLevelMeter(level: levelMonitor.level, isSilent: levelMonitor.isSilent)
                                     .frame(width: 160)
                             }
 
-                            if let error = levelMonitor.errorMessage {
-                                CaptionText(error, color: .orange)
-                            } else if levelMonitor.isRunning && isLikelySilent {
-                                CaptionText(AudioLevelText.silent, color: .orange)
-                            }
+                            AudioLevelStatusView(monitor: levelMonitor)
                         }
                     }
 
@@ -657,12 +651,9 @@ struct AudioPane: View {
         .onAppear { refreshMetering() }
         .onDisappear {
             levelMonitor.stop()
-            resetSilenceTracking()
         }
         .onChange(of: shouldMeter) { refreshMetering() }
         .onChange(of: settings.audioDeviceID) { refreshMetering() }
-        .onChange(of: levelMonitor.level) { updateSilenceState() }
-        .onChange(of: levelMonitor.isRunning) { updateSilenceState() }
         .onReceive(
             NotificationCenter.default.publisher(for: AVCaptureDevice.wasConnectedNotification)
         ) { _ in
@@ -678,36 +669,11 @@ struct AudioPane: View {
     }
 
     private func refreshMetering() {
-        resetSilenceTracking()
         guard shouldMeter else {
             levelMonitor.stop()
             return
         }
         levelMonitor.start(device: settings.resolvedAudioDevice().device)
-    }
-
-    private func resetSilenceTracking() {
-        silentSince = nil
-        isLikelySilent = false
-    }
-
-    private func updateSilenceState() {
-        guard levelMonitor.isRunning else {
-            resetSilenceTracking()
-            return
-        }
-        if AudioLevelScale.isAudible(level: levelMonitor.level) {
-            resetSilenceTracking()
-        } else {
-            let now = Date()
-            if let silentSince {
-                if now.timeIntervalSince(silentSince) >= 1.5 {
-                    isLikelySilent = true
-                }
-            } else {
-                silentSince = now
-            }
-        }
     }
 }
 
