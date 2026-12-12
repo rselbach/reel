@@ -12,6 +12,7 @@ permissions:
 
 jobs:
   build:
+    environment: release
     runs-on: macos-26
 
     steps:
