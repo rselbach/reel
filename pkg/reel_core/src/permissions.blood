@@ -1,0 +1,338 @@
+namespace reel_core
+
+// ============================================================================
+// User-Facing Permission & Welcome Copy
+// ============================================================================
+
+pub const PERM_REQUIRED_TITLE: str = "Screen Recording Permission Required"
+pub const PERM_PICKER_EXPLAINER: str = "Reel needs screen recording access to show your displays and windows."
+pub const PERM_GRANT_ACCESS: str = "Grant Access..."
+pub const PERM_GRANT: str = "Grant..."
+pub const PERM_GRANTED: str = "Granted"
+pub const PERM_RELAUNCH: str = "Relaunch Reel"
+pub const PERM_RELAUNCH_TO_APPLY: str = "Relaunch Reel to Apply Screen Recording Permission"
+pub const PERM_RELAUNCH_SHORT: str = "Relaunch"
+pub const PERM_DRAG_HINT: str = "Drag the Reel icon above into the list in System Settings, or turn on Reel if it's listed."
+pub const PERM_TOGGLE_HINT: str = "Turn on Reel in the list in System Settings."
+pub const PERM_RELAUNCH_HINT: str = "Allowed. Relaunch Reel to start recording."
+pub const PERM_OPEN_SETTINGS_FAILED: str = "Could not open System Settings"
+pub const PERM_RELAUNCH_FAILED: str = "Could not relaunch Reel"
+
+pub const WELCOME_TITLE: str = "Welcome to Reel"
+pub const WELCOME_MENU_BAR_EXPLAINER: str = "Reel lives in your menu bar — look for the record icon near your clock. Click it to choose what to record; while recording, click to stop or right-click to pause or discard."
+pub const WELCOME_HOTKEY_PREFIX: str = "Or toggle recording from anywhere with"
+pub const WELCOME_SHORTCUT_CONFLICT_SUFFIX: str = "conflicts with another app"
+pub const WELCOME_FIX_SHORTCUT: str = "Fix in Settings..."
+pub const WELCOME_DRAG_ICON_HINT: str = "Drag icon into System Settings"
+pub const WELCOME_OPEN_PICKER: str = "Open Recording Picker"
+pub const WELCOME_SKIP_FOR_NOW: str = "Skip for Now"
+
+pub const SYSTEM_SETTINGS_BUNDLE_ID: str = "com.apple.systempreferences"
+pub const SCREEN_RECORDING_PROBE_ARG: str = "--probe-screen-recording"
+pub const GUIDE_GAP: f64 = 16.0
+
+// ============================================================================
+// Privacy Permissions & States
+// ============================================================================
+
+/// macOS privacy permissions Reel requests. Screen recording comes last because
+/// macOS may require Reel to relaunch before a new grant takes effect.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum PrivacyPermission {
+    Microphone,
+    Camera,
+    ScreenRecording,
+}
+
+pub fn PrivacyPermission.all() -> Vec<PrivacyPermission> {
+    let items: Vec<PrivacyPermission> = []
+    items.push(.Microphone)
+    items.push(.Camera)
+    items.push(.ScreenRecording)
+    items
+}
+
+pub fn PrivacyPermission.title(p: PrivacyPermission) -> str {
+    match p {
+        .Microphone => "Microphone",
+        .Camera => "Camera",
+        .ScreenRecording => "Screen & System Audio Recording",
+    }
+}
+
+pub fn PrivacyPermission.detail(p: PrivacyPermission) -> str {
+    match p {
+        .Microphone => "Records your voice along with the screen.",
+        .Camera => "Optional. Shows you in a bubble over the recording.",
+        .ScreenRecording => "Required to record your displays, windows, and the sound your Mac plays.",
+    }
+}
+
+pub fn PrivacyPermission.settings_url(p: PrivacyPermission) -> str {
+    match p {
+        .ScreenRecording => "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
+        .Microphone => "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone",
+        .Camera => "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera",
+    }
+}
+
+pub fn PrivacyPermission.accepts_dropped_app(p: PrivacyPermission) -> bool {
+    p == .ScreenRecording
+}
+
+pub fn PrivacyPermission.is_required(p: PrivacyPermission) -> bool {
+    p == .ScreenRecording
+}
+
+pub fn PrivacyPermission.system_settings_unavailable_message(p: PrivacyPermission) -> str {
+    let name = p.title()
+    "Open System Settings, then go to Privacy & Security → $name."
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum PermissionState {
+    Unknown,
+    NotDetermined,
+    Denied,
+    Granted,
+    NeedsRelaunch,
+}
+
+pub fn PermissionState.is_granted(s: PermissionState) -> bool {
+    s == .Granted
+}
+
+pub fn PermissionState.needs_settings_guide(s: PermissionState) -> bool {
+    s == .Denied
+}
+
+@derive(Copy, Eq, Show)
+pub struct ScreenAccessCheck {
+    pub in_effect: bool,
+    pub allowed_in_settings: bool,
+}
+
+pub fn PermissionState.resolve_screen_recording(check: ScreenAccessCheck) -> PermissionState {
+    if check.in_effect {
+        .Granted
+    } else if check.allowed_in_settings {
+        .NeedsRelaunch
+    } else {
+        .Denied
+    }
+}
+
+pub fn PermissionState.row_message(s: PermissionState, permission: PrivacyPermission, is_guiding: bool) -> str {
+    if s == .NeedsRelaunch {
+        return PERM_RELAUNCH_HINT
+    }
+    if !is_guiding {
+        return permission.detail()
+    }
+    if permission.accepts_dropped_app() {
+        PERM_DRAG_HINT
+    } else {
+        PERM_TOGGLE_HINT
+    }
+}
+
+pub fn PermissionState.action_label(s: PermissionState, relaunch_available: bool) -> Option<str> {
+    match s {
+        .Granted => .None,
+        .Unknown | .NotDetermined | .Denied => .Some(PERM_GRANT),
+        .NeedsRelaunch => if relaunch_available { .Some(PERM_RELAUNCH_SHORT) } else { .None },
+    }
+}
+
+// ============================================================================
+// Welcome Gate & ScreenCaptureKit Probe Gate
+// ============================================================================
+
+/// The Welcome window returns on every launch until screen recording access is
+/// granted, and on first launch even if access was already granted.
+pub fn should_show_welcome(has_shown_welcome: bool, screen_recording: PermissionState) -> bool {
+    !has_shown_welcome || screen_recording != .Granted
+}
+
+pub fn should_request_screen_capture_on_launch(screen_recording: PermissionState) -> bool {
+    screen_recording == .Granted
+}
+
+@derive(Eq, Show)
+pub struct WelcomePrimaryAction {
+    pub label: str,
+    pub is_default_button: bool,
+    pub opens_picker: bool,
+}
+
+/// Skipping setup stays possible, while continuing to the recording picker is
+/// the default button only once screen recording is actually granted.
+pub fn welcome_primary_action(screen_recording: PermissionState) -> WelcomePrimaryAction {
+    if screen_recording == .Granted {
+        WelcomePrimaryAction {
+            label: WELCOME_OPEN_PICKER,
+            is_default_button: true,
+            opens_picker: true,
+        }
+    } else {
+        WelcomePrimaryAction {
+            label: WELCOME_SKIP_FOR_NOW,
+            is_default_button: false,
+            opens_picker: false,
+        }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ScreenCaptureGateDecision {
+    AllowImmediate,
+    ProbeFreshProcess,
+    Deny,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ScreenCaptureGateInput {
+    pub has_permission: bool,
+    pub preflight_allowed: bool,
+    pub probe_result: Option<bool> = .None,
+}
+
+/// Never enumerate ScreenCaptureKit before access is known. If neither cached
+/// permission nor preflight reports granted, request a fresh-process probe
+/// when `probe_result` is `.None`, or decide based on the probe outcome.
+pub fn evaluate_screen_capture_gate(input: ScreenCaptureGateInput) -> ScreenCaptureGateDecision {
+    if input.has_permission || input.preflight_allowed {
+        return .AllowImmediate
+    }
+    match input.probe_result {
+        .None => .ProbeFreshProcess,
+        .Some(true) => .AllowImmediate,
+        .Some(false) => .Deny,
+    }
+}
+
+// ============================================================================
+// Permission Snapshot & Refresh Transitions
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct PermissionSnapshot {
+    pub microphone: PermissionState = .Unknown,
+    pub camera: PermissionState = .Unknown,
+    pub screen_recording: PermissionState = .Unknown,
+    pub guiding: Option<PrivacyPermission> = .None,
+    pub screen_allowed_in_settings: bool = false,
+}
+
+@derive(Copy, Eq, Show)
+pub struct PermissionRefreshOutcome {
+    pub changed: bool,
+    pub should_request_sck: bool,
+    pub should_end_guide: bool,
+}
+
+pub fn PermissionSnapshot.state_of(snap: PermissionSnapshot, p: PrivacyPermission) -> PermissionState {
+    match p {
+        .Microphone => snap.microphone,
+        .Camera => snap.camera,
+        .ScreenRecording => snap.screen_recording,
+    }
+}
+
+pub fn PermissionSnapshot.begin_guide(mut snap: PermissionSnapshot, p: PrivacyPermission) {
+    snap.guiding = .Some(p)
+}
+
+pub fn PermissionSnapshot.end_guide(mut snap: PermissionSnapshot) {
+    snap.guiding = .None
+}
+
+pub fn PermissionSnapshot.refresh(
+    mut snap: PermissionSnapshot,
+    screen: ScreenAccessCheck,
+    mic_state: PermissionState,
+    cam_state: PermissionState,
+) -> PermissionRefreshOutcome {
+    let became_allowed = !screen.in_effect && screen.allowed_in_settings && !snap.screen_allowed_in_settings
+    if !screen.in_effect {
+        snap.screen_allowed_in_settings = screen.allowed_in_settings
+    }
+    let next_screen = PermissionState.resolve_screen_recording(ScreenAccessCheck {
+        in_effect: screen.in_effect,
+        allowed_in_settings: snap.screen_allowed_in_settings,
+    })
+    let changed = next_screen != snap.screen_recording
+        || mic_state != snap.microphone
+        || cam_state != snap.camera
+
+    snap.screen_recording = next_screen
+    snap.microphone = mic_state
+    snap.camera = cam_state
+
+    let should_end_guide = match snap.guiding {
+        .Some(g) => snap.state_of(g) != .Denied,
+        .None => false,
+    }
+    if should_end_guide {
+        snap.guiding = .None
+    }
+
+    PermissionRefreshOutcome {
+        changed,
+        should_request_sck: became_allowed,
+        should_end_guide,
+    }
+}
+
+// ============================================================================
+// System Settings Side-by-Side Guide Placement Math (Cocoa Coordinates)
+// ============================================================================
+
+/// Places Reel's window beside System Settings: to its right when that fits,
+/// else to its left, else against the right edge of `visible_frame`.
+pub fn guide_window_frame(
+    window_size: ScreenSize,
+    settings_frame: ScreenRect,
+    visible_frame: ScreenRect,
+) -> ScreenRect {
+    let top = std.f64.min(settings_frame.max_y(), visible_frame.max_y())
+    let y = std.f64.max(visible_frame.min_y(), top - window_size.height)
+    let x = if settings_frame.max_x() + GUIDE_GAP + window_size.width <= visible_frame.max_x() {
+        settings_frame.max_x() + GUIDE_GAP
+    } else if settings_frame.min_x() - GUIDE_GAP - window_size.width >= visible_frame.min_x() {
+        settings_frame.min_x() - GUIDE_GAP - window_size.width
+    } else {
+        visible_frame.max_x() - window_size.width
+    }
+    ScreenRect {
+        x,
+        y,
+        width: window_size.width,
+        height: window_size.height,
+    }
+}
+
+/// Center of the app list in a Privacy & Security pane (right of sidebar,
+/// slightly above center), used as the drag-hint drop target.
+pub fn guide_drop_target(settings_frame: ScreenRect) -> ScreenPoint {
+    ScreenPoint {
+        x: settings_frame.min_x() + settings_frame.width * 0.62,
+        y: settings_frame.min_y() + settings_frame.height * 0.55,
+    }
+}
+
+/// Returns true when activating another application means the user left
+/// System Settings (and Reel), so the floating guide should end.
+pub fn guide_should_end_on_activate(activated_bundle_id: str, own_bundle_id: str) -> bool {
+    if activated_bundle_id == SYSTEM_SETTINGS_BUNDLE_ID {
+        return false
+    }
+    if !own_bundle_id.is_empty() && activated_bundle_id == own_bundle_id {
+        return false
+    }
+    true
+}
+
+pub fn guide_should_end_on_terminate(terminated_bundle_id: str) -> bool {
+    terminated_bundle_id == SYSTEM_SETTINGS_BUNDLE_ID
+}

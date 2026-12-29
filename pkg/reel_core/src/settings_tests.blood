@@ -1,0 +1,379 @@
+namespace reel_core
+
+test "video codec limits profile level and storage round trip" {
+    assert VideoCodec.H264.max_width() == 4096
+    assert VideoCodec.H264.max_height() == 2304
+    assert VideoCodec.Hevc.max_width() == 8192
+    assert VideoCodec.Hevc.max_height() == 4320
+    assert VideoCodec.H264.profile_level().is_some()
+    assert VideoCodec.Hevc.profile_level().is_none()
+
+    assert VideoCodec.from_stored("h264") == .Some(.H264)
+    assert VideoCodec.from_stored("HEVC (smaller files)") == .Some(.Hevc)
+    assert VideoCodec.from_stored("unknown") == .None
+}
+
+test "video quality bitrates quality factors and legacy label migration" {
+    let levels = VideoQuality.all()
+    assert levels.len() == 4
+    assert levels[0].display_name() == "Smaller file"
+    assert levels[1].display_name() == "Balanced"
+    assert levels[2].display_name() == "High"
+    assert levels[3].display_name() == "Best"
+
+    assert VideoQuality.SmallerFile.encoder_quality() < VideoQuality.Balanced.encoder_quality()
+    assert VideoQuality.Balanced.encoder_quality() < VideoQuality.High.encoder_quality()
+    assert VideoQuality.High.encoder_quality() < VideoQuality.Best.encoder_quality()
+
+    let br_1080 = VideoQuality.Balanced.estimated_bitrate(1920, 1080, 30)
+    assert VideoQuality.Balanced.estimated_bitrate(3840, 2160, 30) == br_1080 * 4
+    assert VideoQuality.Balanced.estimated_bitrate(1920, 1080, 60) == br_1080 * 2
+    assert VideoQuality.SmallerFile.estimated_bitrate(1920, 1080, 30) < br_1080
+    assert VideoQuality.Balanced.estimated_bitrate(0, 1080, 30) == 0
+
+    assert VideoQuality.from_stored("Low (5 Mbps)") == .Some(.SmallerFile)
+    assert VideoQuality.from_stored("Medium (10 Mbps)") == .Some(.Balanced)
+    assert VideoQuality.from_stored("High (20 Mbps)") == .Some(.High)
+    assert VideoQuality.from_stored("Maximum (50 Mbps)") == .Some(.Best)
+    assert VideoQuality.from_stored("Best") == .Some(.Best)
+    assert VideoQuality.from_stored("bogus") == .None
+}
+
+test "resolution order frame rate and countdown sanitization" {
+    let res = VideoResolution.all()
+    assert res.len() == 4
+    assert res[0] == .P720
+    assert res[1] == .P1080
+    assert res[2] == .P1440
+    assert res[3] == .Native
+    assert VideoResolution.P720.max_height() == .Some(720)
+    assert VideoResolution.P1080.max_height() == .Some(1080)
+    assert VideoResolution.P1440.max_height() == .Some(1440)
+    assert VideoResolution.Native.max_height() == .None
+
+    assert sanitize_frame_rate(0) == 30
+    assert sanitize_frame_rate(-10) == 30
+    assert sanitize_frame_rate(30) == 30
+    assert sanitize_frame_rate(45) == 30
+    assert sanitize_frame_rate(50) == 60
+    assert sanitize_frame_rate(60) == 60
+    assert FrameRate.from_fps(60) == .Fps60
+    assert FrameRate.Fps30.fps() == 30
+
+    assert sanitize_countdown_duration(0) == 0
+    assert sanitize_countdown_duration(3) == 3
+    assert sanitize_countdown_duration(5) == 5
+    assert sanitize_countdown_duration(10) == 10
+    assert sanitize_countdown_duration(7) == 3
+    assert CountdownDuration.from_seconds(10) == .Sec10
+    assert CountdownDuration.Off.seconds() == 0
+}
+
+test "camera placement clamps custom coordinates and resets on corner pick" {
+    let p = CameraPlacement.defaults()
+    assert p.effective_origin() == (1.0, 0.0)
+    assert p.size_preset() == .Some(.Medium)
+
+    let dragged = p.with_custom_origin(1.5, -0.25)
+    assert dragged.effective_origin() == (1.0, 0.0)
+
+    let mid = p.with_custom_origin(0.35, 0.72)
+    assert mid.effective_origin() == (0.35, 0.72)
+
+    let cornered = mid.with_corner(.TopLeft)
+    assert cornered.custom_x.is_none()
+    assert cornered.custom_y.is_none()
+    assert cornered.effective_origin() == (0.0, 1.0)
+
+    assert sanitize_camera_size_fraction(std.f64.NAN) == 0.20
+    assert sanitize_camera_size_fraction(std.f64.INFINITY) == 0.20
+    assert sanitize_camera_size_fraction(0.01) == CAMERA_MIN_SIZE_FRACTION
+    assert sanitize_camera_size_fraction(0.95) == CAMERA_MAX_SIZE_FRACTION
+    assert p.with_size_fraction(0.15).size_preset() == .Some(.Small)
+    assert p.with_size_fraction(0.25).size_preset() == .Some(.Large)
+    assert p.with_size_fraction(0.33).size_preset() == .None
+}
+
+test "backdrop watermark and post recording action" {
+    let backdrops = WindowBackdrop.all()
+    assert backdrops.len() == 5
+    assert !WindowBackdrop.Charcoal.is_gradient()
+    assert !WindowBackdrop.Slate.is_gradient()
+    assert !WindowBackdrop.Linen.is_gradient()
+    assert WindowBackdrop.Dusk.is_gradient()
+    assert WindowBackdrop.Mist.is_gradient()
+
+    assert WatermarkPosition.all().len() == 7
+    assert WatermarkPosition.from_stored("Top") == .Some(.Top)
+    assert WatermarkPosition.from_stored("Bottom") == .Some(.Bottom)
+    assert WatermarkPosition.from_stored("bottomRight") == .Some(.BottomRight)
+    assert trimmed_nonblank_watermark(true, "  Greendale Study Room F  ") == .Some("Greendale Study Room F")
+    assert trimmed_nonblank_watermark(true, "   \t\n  ") == .None
+    assert trimmed_nonblank_watermark(false, "Troy Barnes") == .None
+
+    assert PostRecordingAction.from_legacy_flags(LegacyPostActionFlags { show_preview: true, open_finder: true }) == .Preview
+    assert PostRecordingAction.from_legacy_flags(LegacyPostActionFlags { show_preview: false, open_finder: true }) == .RevealInFinder
+    assert PostRecordingAction.from_legacy_flags(LegacyPostActionFlags { show_preview: false, open_finder: false }) == .DoNothing
+    assert PostRecordingAction.RevealInFinder.display_name() == "Reveal in Finder"
+}
+
+test "hotkey defaults display usability conflict suspension and rollback" {
+    let defaults = HotkeySet.defaults()
+    assert defaults.toggle_recording.map { move b => b.display_string() } == .Some("⇧⌘R")
+    assert defaults.pause_recording.map { move b => b.display_string() } == .Some("⇧⌘P")
+    assert defaults.discard_recording.map { move b => b.display_string() } == .Some("⌥⇧⌘R")
+    assert defaults.open_picker.is_none()
+    assert defaults.uses_defaults()
+
+    // Shift-only and unsupported keys are rejected.
+    let shift_only = HotkeyBinding { key_code: KEY_R, modifiers: MOD_SHIFT }
+    assert !shift_only.is_usable()
+    let unknown_key = HotkeyBinding { key_code: 255, modifiers: MOD_COMMAND }
+    assert !unknown_key.is_usable()
+    assert unknown_key.display_string() == "⌘Key 255"
+
+    assert decide_hotkey_press(KEY_ESCAPE, 0) == .Cancel
+    assert decide_hotkey_press(KEY_R, 0) == .PassThrough
+    assert decide_hotkey_press(KEY_R, MOD_SHIFT) is .Reject { .. }
+    assert decide_hotkey_press(KEY_R, MOD_COMMAND | MOD_SHIFT | 0x10000) == .Record(HotkeyBinding.toggle_default())
+
+    // Conflict rejection + OS registration rollback + nested suspension.
+    let coord = HotkeyCoordinator.new(defaults)
+    let ok_conflict = coord.update_binding(
+        .DiscardRecording,
+        .Some(HotkeyBinding.toggle_default()),
+        { (_a: HotkeyAction, _b: Option<HotkeyBinding>) -> bool => true },
+    )
+    assert !ok_conflict
+    assert coord.bindings.discard_recording == .Some(HotkeyBinding.discard_default())
+    assert coord.last_error == .Some("⇧⌘R is already used by toggle recording.")
+
+    let custom_f12 = HotkeyBinding { key_code: KEY_F12, modifiers: MOD_COMMAND }
+    let ok_fail = coord.update_binding(
+        .ToggleRecording,
+        .Some(custom_f12),
+        { (_a: HotkeyAction, _b: Option<HotkeyBinding>) -> bool => false },
+    )
+    assert !ok_fail
+    assert coord.bindings.toggle_recording == .Some(HotkeyBinding.toggle_default())
+    assert coord.last_error == .Some("Could not register ⌘F12. It may already be used by macOS or another app.")
+
+    // Nesting suspend/resume defers registration.
+    assert coord.suspend()
+    assert !coord.suspend()
+    assert coord.is_suspended()
+    let ok_while_suspended = coord.update_binding(
+        .OpenPicker,
+        .Some(custom_f12),
+        { (_a: HotkeyAction, _b: Option<HotkeyBinding>) -> bool => false },
+    )
+    assert ok_while_suspended
+    assert coord.bindings.open_picker == .Some(custom_f12)
+    assert !coord.resume()
+    assert coord.resume()
+    assert !coord.is_suspended()
+
+    // Auto-repeat deduplication.
+    assert coord.handle_key_down(.ToggleRecording)
+    assert !coord.handle_key_down(.ToggleRecording)
+    coord.handle_key_up(.ToggleRecording)
+    assert coord.handle_key_down(.ToggleRecording)
+    coord.clear_held_actions()
+    assert coord.handle_key_down(.ToggleRecording)
+
+    // Deduplication on colliding stored hotkeys.
+    let dup = HotkeySet {
+        toggle_recording: .Some(HotkeyBinding.discard_default()),
+        discard_recording: .Some(HotkeyBinding.discard_default()),
+        pause_recording: .None,
+        open_picker: .None,
+    }
+    let deduped = dup.deduplicated()
+    assert deduped.toggle_recording == .Some(HotkeyBinding.discard_default())
+    assert deduped.discard_recording.is_none()
+
+    // Carbon modifier translation and atomic swap rollback.
+    assert HotkeyBinding.toggle_default().carbon_modifiers() == (0x0100 | 0x0200)
+    assert HotkeyBinding.discard_default().carbon_modifiers() == (0x0100 | 0x0200 | 0x0800)
+    let swapped = HotkeySet {
+        toggle_recording: .Some(HotkeyBinding.pause_default()),
+        pause_recording: .Some(HotkeyBinding.toggle_default()),
+        discard_recording: .Some(HotkeyBinding.discard_default()),
+        open_picker: .None,
+    }
+    let coord2 = HotkeyCoordinator.new(HotkeySet.defaults())
+    assert !coord2.update_all(swapped, { _s => false })
+    assert coord2.bindings == HotkeySet.defaults()
+    assert coord2.update_all(swapped, { _s => true })
+    assert coord2.bindings == swapped
+    assert coord2.reset_to_defaults({ _s => true })
+    assert coord2.bindings.uses_defaults()
+}
+
+test "capture profiles built-ins apply save match and delete without clobbering devices" {
+    let builtins = built_in_profiles()
+    assert builtins.len() == 4
+    assert builtins[0].name == "Default"
+    assert builtins[1].name == "Quick Bug Report"
+    assert builtins[2].name == "4K Demo"
+    assert builtins[3].name == "GIF Snippet"
+
+    let s = AppSettings.defaults("/Users/troy/Movies/Reel")
+    s.audio_device_id = .Some("com.greendale.troy-mic")
+    s.audio_device_name = .Some("Troy's Podcast Mic")
+    s.output_directory = "/Users/troy/Greendale Takes"
+
+    s.apply_profile(builtins[1])
+    assert s.video_resolution == .P1080
+    assert s.countdown_duration == 0
+    assert s.record_audio
+    // Device identity, output folder, and hotkeys are preserved.
+    assert s.audio_device_id == .Some("com.greendale.troy-mic")
+    assert s.output_directory == "/Users/troy/Greendale Takes"
+    assert s.hotkeys.uses_defaults()
+    assert s.matching_profile().map { move p => p.id } == .Some("builtin.quick-bug-report")
+
+    // Customize outside any preset.
+    s.video_resolution = .P1440
+    s.frame_rate = 60
+    assert s.matching_profile().is_none()
+
+    // Reject blank name; save custom profile; case-insensitive overwrite keeps ID.
+    assert s.save_current_as_profile("   ", "custom.1").is_none()
+    let saved = s.save_current_as_profile("Greendale Study Session", "custom.greendale")
+    assert saved.is_some()
+    assert s.matching_profile().map { move p => p.name } == .Some("Greendale Study Session")
+
+    s.countdown_duration = 5
+    let updated = s.save_current_as_profile("greendale study session", "custom.unused")
+    assert updated.map { move p => p.id } == .Some("custom.greendale")
+    assert s.custom_profiles.len() == 1
+
+    // Built-in cannot be deleted; custom can.
+    assert !s.delete_custom_profile("builtin.default")
+    assert s.delete_custom_profile("custom.greendale")
+    assert s.custom_profiles.is_empty()
+}
+
+test "settings json round trip legacy migration and immutable take snapshot" {
+    let s = AppSettings.defaults("/Users/abed/Movies/Reel")
+    s.video_codec = .Hevc
+    s.video_resolution = .P1440
+    s.frame_rate = 60
+    s.record_audio = true
+    s.audio_source = .Both
+    s.mic_volume = 1.25
+    s.system_audio_volume = 0.75
+    s.keep_separate_audio_tracks = true
+    s.watermark_enabled = true
+    s.watermark_text = "Greendale Community College"
+    s.remembered_target = .Some(.Window { bundle_id: "com.greendale.study", title: .Some("Spanish 101") })
+
+    let encoded = s.encode_json()
+    let decoded = AppSettings.decode_json(encoded)?
+    assert decoded == s
+
+    // Legacy migration from old labels, camera preset, and broken hotkey modifiers.
+    let legacy = LegacySettingsPayload {
+        window_background: .Some("Dusk (gradient)"),
+        frame_rate: .Some(45),
+        video_quality: .Some("Medium (10 Mbps)"),
+        video_resolution: .Some("1080p"),
+        video_codec: .Some("H.264 (most compatible)"),
+        show_preview_after_recording: .Some(false),
+        open_finder_after_recording: .Some(true),
+        countdown_duration: .Some(99),
+        record_audio: .Some(true),
+        audio_source: .Some("System Audio"),
+        mic_volume: .Some(3.5),
+        system_audio_volume: .Some(-0.4),
+        camera_position: .Some("Top Left"),
+        camera_size: .Some("Large"),
+        camera_shape: .Some("Rectangle"),
+        text_overlay_enabled: .Some(true),
+        text_overlay_text: .Some("  Cool Cool Cool  "),
+        text_overlay_position: .Some("Top"),
+        recording_hotkey: .Some(HotkeyBinding { key_code: KEY_R, modifiers: LEGACY_BROKEN_MODIFIERS }),
+        output_directory: .Some("/Users/abed/Movies/Greendale"),
+    }
+    let migrated = AppSettings.migrate_legacy(legacy, "/Users/abed/Movies/Reel")
+    assert migrated.window_backdrop == .Dusk
+    assert migrated.frame_rate == 30
+    assert migrated.video_quality == .Balanced
+    assert migrated.video_resolution == .P1080
+    assert migrated.post_recording_action == .RevealInFinder
+    assert migrated.countdown_duration == 3
+    assert migrated.audio_source == .System
+    assert migrated.mic_volume == 2.0
+    assert migrated.system_audio_volume == 0.0
+    assert migrated.camera_placement.corner == .TopLeft
+    assert migrated.camera_placement.size_fraction == 0.25
+    assert migrated.camera_shape == .RoundedSquare
+    assert migrated.watermark_position == .Top
+    assert migrated.active_watermark() == .Some("Cool Cool Cool")
+    assert migrated.hotkeys.toggle_recording == .Some(HotkeyBinding.toggle_default())
+
+    // Immutable take snapshot does not change when AppSettings is later mutated.
+    let snap = TakeSettingsSnapshot.from_settings(
+        s,
+        TakeOverrides { record_audio: .None, record_camera: .Some(true) },
+        "/Users/abed/Movies/Reel",
+        true,
+    )
+    s.video_quality = .SmallerFile
+    s.show_cursor = false
+    assert snap.video_quality == .Balanced
+    assert snap.show_cursor
+    assert snap.record_camera
+    assert snap.mirror_camera
+    assert snap.watermark.map { move w => w.text } == .Some("Greendale Community College")
+}
+
+test "encoder dimension capping storage summary and git commit urls" {
+    // 16:10 Retina capped to 1080p stays even and aspect-preserving.
+    let capped = compute_output_dimensions(3456, 2160, .P1080, .H264)
+    assert capped.width == 1728
+    assert capped.height == 1080
+    assert capped.width % 2 == 0
+    assert capped.height % 2 == 0
+
+    // 5K fits natively under HEVC but downscales to 4096x2304 under H.264.
+    let under_hevc = compute_output_dimensions(5120, 2880, .Native, .Hevc)
+    let under_h264 = compute_output_dimensions(5120, 2880, .Native, .H264)
+    assert under_hevc == VideoDimensions { width: 5120, height: 2880 }
+    assert under_h264 == VideoDimensions { width: 4096, height: 2304 }
+
+    // Portrait 5K downscales to 1296x2304 under H.264.
+    let portrait = compute_output_dimensions(2880, 5120, .Native, .H264)
+    assert portrait == VideoDimensions { width: 1296, height: 2304 }
+
+    // Storage duration & summary formatting.
+    assert format_storage_duration(0.0) == "0m"
+    assert format_storage_duration(30.0) == "<1m"
+    assert format_storage_duration(125.0) == "2m"
+    assert format_storage_duration(3600.0) == "1h"
+    assert format_storage_duration(5400.0) == "1h 30m"
+    let summary = format_storage_summary(1920, 1080, 30, .Balanced, .Some(10000000000))
+    assert summary.contains("MB/min")
+    assert summary.contains("fits in free space")
+    assert h264_native_cap_note(.H264, .Native).is_some()
+    assert h264_native_cap_note(.Hevc, .Native).is_none()
+    assert h264_native_cap_note(.H264, .P1080).is_none()
+
+    // About / Git commit URL validation.
+    assert github_commit_url("   DeadBeef   ") == .Some("https://github.com/rselbach/reel/commit/deadbeef")
+    assert github_commit_url("dev").is_none()
+    assert github_commit_url("abc123").is_none()
+    assert github_commit_url("zzzzzzzz").is_none()
+    let about = AboutInfo.from_bundle(.Some("0.8.0"), .Some("abc1234"))
+    assert about.version == "0.8.0"
+    assert about.display_commit == "abc1234"
+    assert about.commit_url == .Some("https://github.com/rselbach/reel/commit/abc1234")
+    assert about.repository_url == GITHUB_REPOSITORY_URL
+
+    // Device fallback copy with Community data.
+    assert disconnected_device_label(.Some("Troy's Blue Yeti")) == "Troy's Blue Yeti (Disconnected)"
+    assert disconnected_device_label(.Some("   ")) == "Unavailable device"
+    assert device_fallback_warning(.Some("Greendale USB Mic"), "MacBook Pro Microphone", "microphone")
+        == "Greendale USB Mic is disconnected. Using MacBook Pro Microphone instead."
+}

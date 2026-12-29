@@ -1,0 +1,2134 @@
+namespace reel_core
+
+// ============================================================================
+// Internal numeric & text helpers (prefixed to avoid namespace collisions)
+// ============================================================================
+
+priv fn settings_round_u64(x: f64) -> u64 {
+    if !std.f64.is_finite(x) || x <= 0.0 {
+        return 0
+    }
+    (x + 0.5).to_u64()
+}
+
+priv fn settings_floor_u64(x: f64) -> u64 {
+    if !std.f64.is_finite(x) || x <= 0.0 {
+        return 0
+    }
+    x.to_u64()
+}
+
+priv fn settings_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn settings_eq_ignore_ascii_case(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        let la = if ca >= 65 && ca <= 90 { ca + 32 } else { ca }
+        let lb = if cb >= 65 && cb <= 90 { cb + 32 } else { cb }
+        if la != lb {
+            return false
+        }
+    }
+    true
+}
+
+// ============================================================================
+// Video Codec, Quality, Resolution & Frame Rate
+// ============================================================================
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum VideoCodec {
+    H264,
+    Hevc,
+}
+
+pub fn VideoCodec.display_name(c: VideoCodec) -> str {
+    match c {
+        .H264 => "H.264 (most compatible)",
+        .Hevc => "HEVC (smaller files)",
+    }
+}
+
+pub fn VideoCodec.storage_key(c: VideoCodec) -> str {
+    match c {
+        .H264 => "h264",
+        .Hevc => "hevc",
+    }
+}
+
+pub fn VideoCodec.max_width(c: VideoCodec) -> u64 {
+    match c {
+        .H264 => 4096,
+        .Hevc => 8192,
+    }
+}
+
+pub fn VideoCodec.max_height(c: VideoCodec) -> u64 {
+    match c {
+        .H264 => 2304,
+        .Hevc => 4320,
+    }
+}
+
+pub fn VideoCodec.profile_level(c: VideoCodec) -> Option<str> {
+    match c {
+        .H264 => .Some("H264_High_AutoLevel"),
+        .Hevc => .None,
+    }
+}
+
+pub fn VideoCodec.from_stored(raw: str) -> Option<VideoCodec> {
+    if raw == "h264" || raw == "H.264 (most compatible)" || raw == "H264" {
+        return .Some(.H264)
+    }
+    if raw == "hevc" || raw == "HEVC (smaller files)" || raw == "Hevc" {
+        return .Some(.Hevc)
+    }
+    .None
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum VideoQuality {
+    SmallerFile,
+    Balanced,
+    High,
+    Best,
+}
+
+pub fn VideoQuality.all() -> Vec<VideoQuality> {
+    let items: Vec<VideoQuality> = []
+    items.push(.SmallerFile)
+    items.push(.Balanced)
+    items.push(.High)
+    items.push(.Best)
+    items
+}
+
+pub fn VideoQuality.display_name(q: VideoQuality) -> str {
+    match q {
+        .SmallerFile => "Smaller file",
+        .Balanced => "Balanced",
+        .High => "High",
+        .Best => "Best",
+    }
+}
+
+pub fn VideoQuality.storage_key(q: VideoQuality) -> str {
+    match q {
+        .SmallerFile => "low",
+        .Balanced => "medium",
+        .High => "high",
+        .Best => "maximum",
+    }
+}
+
+pub fn VideoQuality.encoder_quality(q: VideoQuality) -> f64 {
+    match q {
+        .SmallerFile => 0.5,
+        .Balanced => 0.75,
+        .High => 0.85,
+        .Best => 0.95,
+    }
+}
+
+pub fn VideoQuality.estimated_bits_per_pixel(q: VideoQuality) -> f64 {
+    match q {
+        .SmallerFile => 0.08,
+        .Balanced => 0.12,
+        .High => 0.17,
+        .Best => 0.30,
+    }
+}
+
+pub fn VideoQuality.estimated_bitrate(q: VideoQuality, width: u64, height: u64, frame_rate: u64) -> u64 {
+    if width == 0 || height == 0 || frame_rate == 0 {
+        return 0
+    }
+    let pixels_per_sec = width.to_f64() * height.to_f64() * frame_rate.to_f64()
+    settings_round_u64(pixels_per_sec * q.estimated_bits_per_pixel())
+}
+
+pub fn VideoQuality.from_stored(raw: str) -> Option<VideoQuality> {
+    if raw == "low" || raw == "Smaller file" || raw == "Low (5 Mbps)" || raw == "SmallerFile" {
+        return .Some(.SmallerFile)
+    }
+    if raw == "medium" || raw == "Balanced" || raw == "Medium (10 Mbps)" {
+        return .Some(.Balanced)
+    }
+    if raw == "high" || raw == "High" || raw == "High (20 Mbps)" {
+        return .Some(.High)
+    }
+    if raw == "maximum" || raw == "Best" || raw == "Maximum (50 Mbps)" {
+        return .Some(.Best)
+    }
+    .None
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum VideoResolution {
+    P720,
+    P1080,
+    P1440,
+    Native,
+}
+
+pub fn VideoResolution.all() -> Vec<VideoResolution> {
+    let items: Vec<VideoResolution> = []
+    items.push(.P720)
+    items.push(.P1080)
+    items.push(.P1440)
+    items.push(.Native)
+    items
+}
+
+pub fn VideoResolution.display_name(r: VideoResolution) -> str {
+    match r {
+        .P720 => "720p",
+        .P1080 => "1080p",
+        .P1440 => "1440p",
+        .Native => "Native (full detail)",
+    }
+}
+
+pub fn VideoResolution.storage_key(r: VideoResolution) -> str {
+    match r {
+        .P720 => "p720",
+        .P1080 => "p1080",
+        .P1440 => "p1440",
+        .Native => "native",
+    }
+}
+
+pub fn VideoResolution.max_height(r: VideoResolution) -> Option<u64> {
+    match r {
+        .P720 => .Some(720),
+        .P1080 => .Some(1080),
+        .P1440 => .Some(1440),
+        .Native => .None,
+    }
+}
+
+pub fn VideoResolution.from_stored(raw: str) -> Option<VideoResolution> {
+    if raw == "p720" || raw == "720p" || raw == "P720" {
+        return .Some(.P720)
+    }
+    if raw == "p1080" || raw == "1080p" || raw == "P1080" {
+        return .Some(.P1080)
+    }
+    if raw == "p1440" || raw == "1440p" || raw == "P1440" {
+        return .Some(.P1440)
+    }
+    if raw == "native" || raw == "Native (full detail)" || raw == "Native" {
+        return .Some(.Native)
+    }
+    .None
+}
+
+pub const DEFAULT_FRAME_RATE: u64 = 30
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum FrameRate {
+    Fps30,
+    Fps60,
+}
+
+pub fn FrameRate.fps(fr: FrameRate) -> u64 {
+    match fr {
+        .Fps30 => 30,
+        .Fps60 => 60,
+    }
+}
+
+pub fn sanitize_frame_rate(fps: i64) -> u64 {
+    if fps <= 0 {
+        return DEFAULT_FRAME_RATE
+    }
+    if fps == 30 {
+        return 30
+    }
+    if fps == 60 {
+        return 60
+    }
+    let dist30 = std.i64.abs(30 - fps)
+    let dist60 = std.i64.abs(60 - fps)
+    if dist60 < dist30 {
+        60
+    } else {
+        30
+    }
+}
+
+pub fn FrameRate.from_fps(fps: i64) -> FrameRate {
+    if sanitize_frame_rate(fps) == 60 {
+        .Fps60
+    } else {
+        .Fps30
+    }
+}
+
+// ============================================================================
+// Audio Source, Countdown, Camera & Overlays
+// ============================================================================
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum AudioSource {
+    Off,
+    Mic,
+    System,
+    Both,
+}
+
+pub fn AudioSource.display_name(a: AudioSource) -> str {
+    match a {
+        .Off => "Off",
+        .Mic => "Microphone",
+        .System => "System Audio",
+        .Both => "Microphone and System Audio",
+    }
+}
+
+pub fn AudioSource.storage_key(a: AudioSource) -> str {
+    match a {
+        .Off => "off",
+        .Mic => "microphone",
+        .System => "systemAudio",
+        .Both => "microphoneAndSystemAudio",
+    }
+}
+
+pub fn AudioSource.is_enabled(a: AudioSource) -> bool {
+    a != .Off
+}
+
+pub fn AudioSource.captures_microphone(a: AudioSource) -> bool {
+    a == .Mic || a == .Both
+}
+
+pub fn AudioSource.captures_system_audio(a: AudioSource) -> bool {
+    a == .System || a == .Both
+}
+
+pub fn AudioSource.from_stored(raw: str) -> Option<AudioSource> {
+    if raw == "off" || raw == "Off" {
+        return .Some(.Off)
+    }
+    if raw == "microphone" || raw == "Microphone" || raw == "mic" || raw == "Mic" {
+        return .Some(.Mic)
+    }
+    if raw == "systemAudio" || raw == "System Audio" || raw == "system" || raw == "System" {
+        return .Some(.System)
+    }
+    if raw == "microphoneAndSystemAudio" || raw == "Microphone and System Audio" || raw == "both" || raw == "Both" {
+        return .Some(.Both)
+    }
+    .None
+}
+
+pub fn sanitize_audio_volume(volume: f64) -> f64 {
+    if !std.f64.is_finite(volume) {
+        return 1.0
+    }
+    std.f64.clamp(volume, 0.0, 2.0)
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum CountdownDuration {
+    Off,
+    Sec3,
+    Sec5,
+    Sec10,
+}
+
+pub fn CountdownDuration.seconds(c: CountdownDuration) -> u64 {
+    match c {
+        .Off => 0,
+        .Sec3 => 3,
+        .Sec5 => 5,
+        .Sec10 => 10,
+    }
+}
+
+pub fn sanitize_countdown_duration(seconds: i64) -> u64 {
+    if seconds == 0 || seconds == 3 || seconds == 5 || seconds == 10 {
+        return seconds.to_u64()
+    }
+    3
+}
+
+pub fn CountdownDuration.from_seconds(seconds: i64) -> CountdownDuration {
+    match sanitize_countdown_duration(seconds) {
+        0 => .Off,
+        3 => .Sec3,
+        5 => .Sec5,
+        10 => .Sec10,
+        _ => .Sec3,
+    }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum CameraShape {
+    Circle,
+    RoundedSquare,
+}
+
+pub fn CameraShape.display_name(s: CameraShape) -> str {
+    match s {
+        .Circle => "Circle",
+        .RoundedSquare => "Rounded Square",
+    }
+}
+
+pub fn CameraShape.storage_key(s: CameraShape) -> str {
+    match s {
+        .Circle => "circle",
+        .RoundedSquare => "rectangle",
+    }
+}
+
+pub fn CameraShape.from_stored(raw: str) -> Option<CameraShape> {
+    if raw == "circle" || raw == "Circle" {
+        return .Some(.Circle)
+    }
+    if raw == "rectangle" || raw == "Rectangle" || raw == "roundedSquare" || raw == "Rounded Square" || raw == "RoundedSquare" {
+        return .Some(.RoundedSquare)
+    }
+    .None
+}
+
+pub const CAMERA_MIN_SIZE_FRACTION: f64 = 0.08
+pub const CAMERA_MAX_SIZE_FRACTION: f64 = 0.50
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum CameraSize {
+    Small,
+    Medium,
+    Large,
+}
+
+pub fn CameraSize.display_name(s: CameraSize) -> str {
+    match s {
+        .Small => "Small",
+        .Medium => "Medium",
+        .Large => "Large",
+    }
+}
+
+pub fn CameraSize.storage_key(s: CameraSize) -> str {
+    match s {
+        .Small => "small",
+        .Medium => "medium",
+        .Large => "large",
+    }
+}
+
+pub fn CameraSize.fraction(s: CameraSize) -> f64 {
+    match s {
+        .Small => 0.15,
+        .Medium => 0.20,
+        .Large => 0.25,
+    }
+}
+
+pub fn CameraSize.from_stored(raw: str) -> Option<CameraSize> {
+    if raw == "small" || raw == "Small" {
+        return .Some(.Small)
+    }
+    if raw == "medium" || raw == "Medium" {
+        return .Some(.Medium)
+    }
+    if raw == "large" || raw == "Large" {
+        return .Some(.Large)
+    }
+    .None
+}
+
+pub fn sanitize_camera_size_fraction(fraction: f64) -> f64 {
+    if !std.f64.is_finite(fraction) {
+        return CameraSize.Medium.fraction()
+    }
+    std.f64.clamp(fraction, CAMERA_MIN_SIZE_FRACTION, CAMERA_MAX_SIZE_FRACTION)
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum CameraCorner {
+    BottomLeft,
+    BottomRight,
+    TopLeft,
+    TopRight,
+}
+
+pub fn CameraCorner.display_name(c: CameraCorner) -> str {
+    match c {
+        .BottomLeft => "Bottom Left",
+        .BottomRight => "Bottom Right",
+        .TopLeft => "Top Left",
+        .TopRight => "Top Right",
+    }
+}
+
+pub fn CameraCorner.storage_key(c: CameraCorner) -> str {
+    match c {
+        .BottomLeft => "bottomLeft",
+        .BottomRight => "bottomRight",
+        .TopLeft => "topLeft",
+        .TopRight => "topRight",
+    }
+}
+
+pub fn CameraCorner.normalized_origin(c: CameraCorner) -> (f64, f64) {
+    match c {
+        .BottomLeft => (0.0, 0.0),
+        .BottomRight => (1.0, 0.0),
+        .TopLeft => (0.0, 1.0),
+        .TopRight => (1.0, 1.0),
+    }
+}
+
+pub fn CameraCorner.from_stored(raw: str) -> Option<CameraCorner> {
+    if raw == "bottomLeft" || raw == "Bottom Left" || raw == "BottomLeft" {
+        return .Some(.BottomLeft)
+    }
+    if raw == "bottomRight" || raw == "Bottom Right" || raw == "BottomRight" {
+        return .Some(.BottomRight)
+    }
+    if raw == "topLeft" || raw == "Top Left" || raw == "TopLeft" {
+        return .Some(.TopLeft)
+    }
+    if raw == "topRight" || raw == "Top Right" || raw == "TopRight" {
+        return .Some(.TopRight)
+    }
+    .None
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct CameraPlacement {
+    pub corner: CameraCorner = .BottomRight,
+    pub custom_x: Option<f64> = .None,
+    pub custom_y: Option<f64> = .None,
+    pub size_fraction: f64 = 0.20,
+}
+
+pub fn CameraPlacement.defaults() -> CameraPlacement {
+    CameraPlacement {
+        corner: .BottomRight,
+        custom_x: .None,
+        custom_y: .None,
+        size_fraction: CameraSize.Medium.fraction(),
+    }
+}
+
+pub fn CameraPlacement.sanitized(p: CameraPlacement) -> CameraPlacement {
+    let sx: Option<f64> = match p.custom_x {
+        .Some(v) => .Some(if std.f64.is_finite(v) { std.f64.clamp(v, 0.0, 1.0) } else { 1.0 }),
+        .None => .None,
+    }
+    let sy: Option<f64> = match p.custom_y {
+        .Some(v) => .Some(if std.f64.is_finite(v) { std.f64.clamp(v, 0.0, 1.0) } else { 0.0 }),
+        .None => .None,
+    }
+    let (cx, cy): (Option<f64>, Option<f64>) = match (sx, sy) {
+        (.Some(x), .Some(y)) => (.Some(x), .Some(y)),
+        _ => (.None, .None),
+    }
+    CameraPlacement {
+        corner: p.corner,
+        custom_x: cx,
+        custom_y: cy,
+        size_fraction: sanitize_camera_size_fraction(p.size_fraction),
+    }
+}
+
+pub fn CameraPlacement.effective_origin(p: CameraPlacement) -> (f64, f64) {
+    match (p.custom_x, p.custom_y) {
+        (.Some(x), .Some(y)) => (
+            if std.f64.is_finite(x) { std.f64.clamp(x, 0.0, 1.0) } else { 1.0 },
+            if std.f64.is_finite(y) { std.f64.clamp(y, 0.0, 1.0) } else { 0.0 },
+        ),
+        _ => p.corner.normalized_origin(),
+    }
+}
+
+pub fn CameraPlacement.with_corner(p: CameraPlacement, corner: CameraCorner) -> CameraPlacement {
+    CameraPlacement {
+        corner,
+        custom_x: .None,
+        custom_y: .None,
+        size_fraction: sanitize_camera_size_fraction(p.size_fraction),
+    }
+}
+
+pub fn CameraPlacement.with_custom_origin(p: CameraPlacement, x: f64, y: f64) -> CameraPlacement {
+    let sx = if std.f64.is_finite(x) { std.f64.clamp(x, 0.0, 1.0) } else { 1.0 }
+    let sy = if std.f64.is_finite(y) { std.f64.clamp(y, 0.0, 1.0) } else { 0.0 }
+    CameraPlacement {
+        corner: p.corner,
+        custom_x: .Some(sx),
+        custom_y: .Some(sy),
+        size_fraction: sanitize_camera_size_fraction(p.size_fraction),
+    }
+}
+
+pub fn CameraPlacement.with_size_fraction(p: CameraPlacement, fraction: f64) -> CameraPlacement {
+    CameraPlacement {
+        corner: p.corner,
+        custom_x: p.custom_x,
+        custom_y: p.custom_y,
+        size_fraction: sanitize_camera_size_fraction(fraction),
+    }
+}
+
+pub fn CameraPlacement.size_preset(p: CameraPlacement) -> Option<CameraSize> {
+    if std.f64.abs(p.size_fraction - CameraSize.Small.fraction()) < 0.001 {
+        return .Some(.Small)
+    }
+    if std.f64.abs(p.size_fraction - CameraSize.Medium.fraction()) < 0.001 {
+        return .Some(.Medium)
+    }
+    if std.f64.abs(p.size_fraction - CameraSize.Large.fraction()) < 0.001 {
+        return .Some(.Large)
+    }
+    .None
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum WindowBackdrop {
+    Charcoal,
+    Slate,
+    Linen,
+    Dusk,
+    Mist,
+}
+
+pub fn WindowBackdrop.all() -> Vec<WindowBackdrop> {
+    let items: Vec<WindowBackdrop> = []
+    items.push(.Charcoal)
+    items.push(.Slate)
+    items.push(.Linen)
+    items.push(.Dusk)
+    items.push(.Mist)
+    items
+}
+
+pub fn WindowBackdrop.display_name(b: WindowBackdrop) -> str {
+    match b {
+        .Charcoal => "Charcoal",
+        .Slate => "Slate",
+        .Linen => "Linen",
+        .Dusk => "Dusk (gradient)",
+        .Mist => "Mist (gradient)",
+    }
+}
+
+pub fn WindowBackdrop.storage_key(b: WindowBackdrop) -> str {
+    match b {
+        .Charcoal => "charcoal",
+        .Slate => "slate",
+        .Linen => "linen",
+        .Dusk => "dusk",
+        .Mist => "mist",
+    }
+}
+
+pub fn WindowBackdrop.is_gradient(b: WindowBackdrop) -> bool {
+    b == .Dusk || b == .Mist
+}
+
+pub fn WindowBackdrop.from_stored(raw: str) -> Option<WindowBackdrop> {
+    if raw == "charcoal" || raw == "Charcoal" {
+        return .Some(.Charcoal)
+    }
+    if raw == "slate" || raw == "Slate" {
+        return .Some(.Slate)
+    }
+    if raw == "linen" || raw == "Linen" {
+        return .Some(.Linen)
+    }
+    if raw == "dusk" || raw == "Dusk (gradient)" || raw == "Dusk" {
+        return .Some(.Dusk)
+    }
+    if raw == "mist" || raw == "Mist (gradient)" || raw == "Mist" {
+        return .Some(.Mist)
+    }
+    .None
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum WatermarkPosition {
+    TopLeft,
+    Top,
+    TopRight,
+    Center,
+    BottomLeft,
+    Bottom,
+    BottomRight,
+}
+
+pub fn WatermarkPosition.all() -> Vec<WatermarkPosition> {
+    let items: Vec<WatermarkPosition> = []
+    items.push(.TopLeft)
+    items.push(.Top)
+    items.push(.TopRight)
+    items.push(.Center)
+    items.push(.BottomLeft)
+    items.push(.Bottom)
+    items.push(.BottomRight)
+    items
+}
+
+pub fn WatermarkPosition.display_name(p: WatermarkPosition) -> str {
+    match p {
+        .TopLeft => "Top Left",
+        .Top => "Top Center",
+        .TopRight => "Top Right",
+        .Center => "Center",
+        .BottomLeft => "Bottom Left",
+        .Bottom => "Bottom Center",
+        .BottomRight => "Bottom Right",
+    }
+}
+
+pub fn WatermarkPosition.storage_key(p: WatermarkPosition) -> str {
+    match p {
+        .TopLeft => "topLeft",
+        .Top => "top",
+        .TopRight => "topRight",
+        .Center => "center",
+        .BottomLeft => "bottomLeft",
+        .Bottom => "bottom",
+        .BottomRight => "bottomRight",
+    }
+}
+
+pub fn WatermarkPosition.from_stored(raw: str) -> Option<WatermarkPosition> {
+    if raw == "topLeft" || raw == "Top Left" || raw == "TopLeft" {
+        return .Some(.TopLeft)
+    }
+    if raw == "top" || raw == "Top" || raw == "Top Center" {
+        return .Some(.Top)
+    }
+    if raw == "topRight" || raw == "Top Right" || raw == "TopRight" {
+        return .Some(.TopRight)
+    }
+    if raw == "center" || raw == "Center" {
+        return .Some(.Center)
+    }
+    if raw == "bottomLeft" || raw == "Bottom Left" || raw == "BottomLeft" {
+        return .Some(.BottomLeft)
+    }
+    if raw == "bottom" || raw == "Bottom" || raw == "Bottom Center" {
+        return .Some(.Bottom)
+    }
+    if raw == "bottomRight" || raw == "Bottom Right" || raw == "BottomRight" {
+        return .Some(.BottomRight)
+    }
+    .None
+}
+
+pub fn trimmed_nonblank_watermark(enabled: bool, text: str) -> Option<str> {
+    if !enabled {
+        return .None
+    }
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        .None
+    } else {
+        .Some(move trimmed)
+    }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum PostRecordingAction {
+    Preview,
+    RevealInFinder,
+    DoNothing,
+}
+
+pub fn PostRecordingAction.display_name(a: PostRecordingAction) -> str {
+    match a {
+        .Preview => "Show Preview",
+        .RevealInFinder => "Reveal in Finder",
+        .DoNothing => "Do Nothing",
+    }
+}
+
+pub fn PostRecordingAction.shows_preview(a: PostRecordingAction) -> bool {
+    a == .Preview
+}
+
+pub fn PostRecordingAction.reveals_in_finder(a: PostRecordingAction) -> bool {
+    a == .RevealInFinder
+}
+
+@derive(Copy, Eq, Show)
+pub struct LegacyPostActionFlags {
+    pub show_preview: bool,
+    pub open_finder: bool,
+}
+
+pub fn PostRecordingAction.from_legacy_flags(flags: LegacyPostActionFlags) -> PostRecordingAction {
+    if flags.show_preview {
+        .Preview
+    } else if flags.open_finder {
+        .RevealInFinder
+    } else {
+        .DoNothing
+    }
+}
+
+// ============================================================================
+// Global Hotkeys: Bindings, Actions, Conflicts, Suspension & Rollback
+// ============================================================================
+
+pub const MOD_SHIFT: u32 = 0x20000
+pub const MOD_CONTROL: u32 = 0x40000
+pub const MOD_OPTION: u32 = 0x80000
+pub const MOD_COMMAND: u32 = 0x100000
+pub const MOD_MASK: u32 = 0x1E0000
+pub const MOD_NON_SHIFT_MASK: u32 = 0x1C0000
+pub const LEGACY_BROKEN_MODIFIERS: u32 = 0x180500
+
+pub const KEY_A: u16 = 0
+pub const KEY_S: u16 = 1
+pub const KEY_D: u16 = 2
+pub const KEY_F: u16 = 3
+pub const KEY_H: u16 = 4
+pub const KEY_G: u16 = 5
+pub const KEY_Z: u16 = 6
+pub const KEY_X: u16 = 7
+pub const KEY_C: u16 = 8
+pub const KEY_V: u16 = 9
+pub const KEY_B: u16 = 11
+pub const KEY_Q: u16 = 12
+pub const KEY_W: u16 = 13
+pub const KEY_E: u16 = 14
+pub const KEY_R: u16 = 15
+pub const KEY_Y: u16 = 16
+pub const KEY_T: u16 = 17
+pub const KEY_ONE: u16 = 18
+pub const KEY_TWO: u16 = 19
+pub const KEY_THREE: u16 = 20
+pub const KEY_FOUR: u16 = 21
+pub const KEY_SIX: u16 = 22
+pub const KEY_FIVE: u16 = 23
+pub const KEY_NINE: u16 = 25
+pub const KEY_SEVEN: u16 = 26
+pub const KEY_EIGHT: u16 = 28
+pub const KEY_ZERO: u16 = 29
+pub const KEY_O: u16 = 31
+pub const KEY_U: u16 = 32
+pub const KEY_I: u16 = 34
+pub const KEY_P: u16 = 35
+pub const KEY_RETURN: u16 = 36
+pub const KEY_L: u16 = 37
+pub const KEY_J: u16 = 38
+pub const KEY_K: u16 = 40
+pub const KEY_N: u16 = 45
+pub const KEY_M: u16 = 46
+pub const KEY_TAB: u16 = 48
+pub const KEY_SPACE: u16 = 49
+pub const KEY_DELETE: u16 = 51
+pub const KEY_ESCAPE: u16 = 53
+pub const KEY_F5: u16 = 96
+pub const KEY_F6: u16 = 97
+pub const KEY_F7: u16 = 98
+pub const KEY_F3: u16 = 99
+pub const KEY_F8: u16 = 100
+pub const KEY_F9: u16 = 101
+pub const KEY_F11: u16 = 103
+pub const KEY_F10: u16 = 109
+pub const KEY_F12: u16 = 111
+pub const KEY_FORWARD_DELETE: u16 = 117
+pub const KEY_F4: u16 = 118
+pub const KEY_F2: u16 = 120
+pub const KEY_F1: u16 = 122
+
+pub fn key_code_name(key_code: u16) -> Option<str> {
+    match key_code {
+        0 => .Some("A"),
+        1 => .Some("S"),
+        2 => .Some("D"),
+        3 => .Some("F"),
+        4 => .Some("H"),
+        5 => .Some("G"),
+        6 => .Some("Z"),
+        7 => .Some("X"),
+        8 => .Some("C"),
+        9 => .Some("V"),
+        11 => .Some("B"),
+        12 => .Some("Q"),
+        13 => .Some("W"),
+        14 => .Some("E"),
+        15 => .Some("R"),
+        16 => .Some("Y"),
+        17 => .Some("T"),
+        18 => .Some("1"),
+        19 => .Some("2"),
+        20 => .Some("3"),
+        21 => .Some("4"),
+        22 => .Some("6"),
+        23 => .Some("5"),
+        25 => .Some("9"),
+        26 => .Some("7"),
+        28 => .Some("8"),
+        29 => .Some("0"),
+        31 => .Some("O"),
+        32 => .Some("U"),
+        34 => .Some("I"),
+        35 => .Some("P"),
+        36 => .Some("↩"),
+        37 => .Some("L"),
+        38 => .Some("J"),
+        40 => .Some("K"),
+        45 => .Some("N"),
+        46 => .Some("M"),
+        48 => .Some("⇥"),
+        49 => .Some("Space"),
+        51 => .Some("⌫"),
+        53 => .Some("⎋"),
+        96 => .Some("F5"),
+        97 => .Some("F6"),
+        98 => .Some("F7"),
+        99 => .Some("F3"),
+        100 => .Some("F8"),
+        101 => .Some("F9"),
+        103 => .Some("F11"),
+        109 => .Some("F10"),
+        111 => .Some("F12"),
+        117 => .Some("⌦"),
+        118 => .Some("F4"),
+        120 => .Some("F2"),
+        122 => .Some("F1"),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct HotkeyBinding {
+    pub key_code: u16,
+    pub modifiers: u32,
+}
+
+pub fn HotkeyBinding.toggle_default() -> HotkeyBinding {
+    HotkeyBinding { key_code: KEY_R, modifiers: MOD_COMMAND | MOD_SHIFT }
+}
+
+pub fn HotkeyBinding.pause_default() -> HotkeyBinding {
+    HotkeyBinding { key_code: KEY_P, modifiers: MOD_COMMAND | MOD_SHIFT }
+}
+
+pub fn HotkeyBinding.discard_default() -> HotkeyBinding {
+    HotkeyBinding { key_code: KEY_R, modifiers: MOD_COMMAND | MOD_OPTION | MOD_SHIFT }
+}
+
+pub fn HotkeyBinding.is_usable(b: HotkeyBinding) -> bool {
+    key_code_name(b.key_code).is_some() && (b.modifiers & MOD_NON_SHIFT_MASK) != 0
+}
+
+pub fn HotkeyBinding.display_string(b: HotkeyBinding) -> str {
+    let out = ""
+    if (b.modifiers & MOD_CONTROL) != 0 {
+        out.push("⌃")
+    }
+    if (b.modifiers & MOD_OPTION) != 0 {
+        out.push("⌥")
+    }
+    if (b.modifiers & MOD_SHIFT) != 0 {
+        out.push("⇧")
+    }
+    if (b.modifiers & MOD_COMMAND) != 0 {
+        out.push("⌘")
+    }
+    match key_code_name(b.key_code) {
+        .Some(name) => out.push(name),
+        .None => out.push("Key ${b.key_code}"),
+    }
+    out
+}
+
+pub fn HotkeyBinding.carbon_modifiers(b: HotkeyBinding) -> u32 {
+    let carbon: u32 = 0
+    if (b.modifiers & MOD_CONTROL) != 0 {
+        carbon = carbon | 0x1000
+    }
+    if (b.modifiers & MOD_OPTION) != 0 {
+        carbon = carbon | 0x0800
+    }
+    if (b.modifiers & MOD_SHIFT) != 0 {
+        carbon = carbon | 0x0200
+    }
+    if (b.modifiers & MOD_COMMAND) != 0 {
+        carbon = carbon | 0x0100
+    }
+    carbon
+}
+
+pub fn migrate_legacy_hotkey(binding: HotkeyBinding, fallback: Option<HotkeyBinding>) -> Option<HotkeyBinding> {
+    if binding.key_code == KEY_R && binding.modifiers == LEGACY_BROKEN_MODIFIERS {
+        return fallback
+    }
+    if !binding.is_usable() {
+        return fallback
+    }
+    .Some(binding)
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum HotkeyAction {
+    ToggleRecording,
+    DiscardRecording,
+    PauseRecording,
+    OpenPicker,
+}
+
+pub fn HotkeyAction.all() -> Vec<HotkeyAction> {
+    let items: Vec<HotkeyAction> = []
+    items.push(.ToggleRecording)
+    items.push(.DiscardRecording)
+    items.push(.PauseRecording)
+    items.push(.OpenPicker)
+    items
+}
+
+pub fn HotkeyAction.action_id(a: HotkeyAction) -> u32 {
+    match a {
+        .ToggleRecording => 1,
+        .DiscardRecording => 2,
+        .PauseRecording => 3,
+        .OpenPicker => 4,
+    }
+}
+
+pub fn HotkeyAction.display_name(a: HotkeyAction) -> str {
+    match a {
+        .ToggleRecording => "Toggle recording",
+        .DiscardRecording => "Discard recording",
+        .PauseRecording => "Pause and resume",
+        .OpenPicker => "Open recording picker",
+    }
+}
+
+pub fn HotkeyAction.default_binding(a: HotkeyAction) -> Option<HotkeyBinding> {
+    match a {
+        .ToggleRecording => .Some(HotkeyBinding.toggle_default()),
+        .DiscardRecording => .Some(HotkeyBinding.discard_default()),
+        .PauseRecording => .Some(HotkeyBinding.pause_default()),
+        .OpenPicker => .None,
+    }
+}
+
+pub const HOTKEY_MISSING_MODIFIER_MSG: str = "Include ⌘, ⌥, or ⌃ in a global shortcut."
+pub const HOTKEY_UNSUPPORTED_KEY_MSG: str = "That key cannot be used as a global shortcut."
+pub const HOTKEY_DEFAULTS_REGISTER_FAILED_MSG: str = "Could not restore the default shortcuts. One may already be used by macOS or another app."
+
+pub fn hotkey_conflict_message(shortcut: str, other: HotkeyAction) -> str {
+    let lower = settings_ascii_lower(other.display_name())
+    "$shortcut is already used by $lower."
+}
+
+pub fn hotkey_registration_failed_message(shortcut: str) -> str {
+    "Could not register $shortcut. It may already be used by macOS or another app."
+}
+
+@derive(Eq, Show)
+pub enum HotkeyRecorderDecision {
+    Cancel,
+    PassThrough,
+    Reject { reason: str },
+    Record(HotkeyBinding),
+}
+
+pub fn decide_hotkey_press(key_code: u16, raw_modifiers: u32) -> HotkeyRecorderDecision {
+    let masked = raw_modifiers & MOD_MASK
+    if key_code == KEY_ESCAPE && masked == 0 {
+        return .Cancel
+    }
+    if masked == 0 {
+        return .PassThrough
+    }
+    if (masked & MOD_NON_SHIFT_MASK) == 0 {
+        return .Reject { reason: HOTKEY_MISSING_MODIFIER_MSG }
+    }
+    let candidate = HotkeyBinding { key_code, modifiers: masked }
+    if !candidate.is_usable() {
+        return .Reject { reason: HOTKEY_UNSUPPORTED_KEY_MSG }
+    }
+    .Record(candidate)
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct HotkeySet {
+    pub toggle_recording: Option<HotkeyBinding> = .None,
+    pub pause_recording: Option<HotkeyBinding> = .None,
+    pub discard_recording: Option<HotkeyBinding> = .None,
+    pub open_picker: Option<HotkeyBinding> = .None,
+}
+
+pub fn HotkeySet.defaults() -> HotkeySet {
+    HotkeySet {
+        toggle_recording: HotkeyAction.ToggleRecording.default_binding(),
+        pause_recording: HotkeyAction.PauseRecording.default_binding(),
+        discard_recording: HotkeyAction.DiscardRecording.default_binding(),
+        open_picker: HotkeyAction.OpenPicker.default_binding(),
+    }
+}
+
+pub fn HotkeySet.get(s: HotkeySet, action: HotkeyAction) -> Option<HotkeyBinding> {
+    match action {
+        .ToggleRecording => s.toggle_recording,
+        .PauseRecording => s.pause_recording,
+        .DiscardRecording => s.discard_recording,
+        .OpenPicker => s.open_picker,
+    }
+}
+
+pub fn HotkeySet.set(mut s: HotkeySet, action: HotkeyAction, binding: Option<HotkeyBinding>) {
+    match action {
+        .ToggleRecording => { s.toggle_recording = binding },
+        .PauseRecording => { s.pause_recording = binding },
+        .DiscardRecording => { s.discard_recording = binding },
+        .OpenPicker => { s.open_picker = binding },
+    }
+}
+
+pub fn HotkeySet.uses_defaults(s: HotkeySet) -> bool {
+    s == HotkeySet.defaults()
+}
+
+pub fn HotkeySet.find_conflict(s: HotkeySet, action: HotkeyAction, candidate: HotkeyBinding) -> Option<HotkeyAction> {
+    for other in HotkeyAction.all() {
+        if other != action {
+            if s.get(other) is .Some(existing) {
+                if existing == candidate {
+                    return .Some(other)
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn HotkeySet.deduplicated(s: HotkeySet) -> HotkeySet {
+    let resolved = HotkeySet {
+        toggle_recording: .None,
+        pause_recording: .None,
+        discard_recording: .None,
+        open_picker: .None,
+    }
+    let used: Vec<HotkeyBinding> = []
+    for action in HotkeyAction.all() {
+        match s.get(action) {
+            .None => { resolved.set(action, .None) },
+            .Some(binding) => {
+                if !binding.is_usable() {
+                    match action.default_binding() {
+                        .Some(fb) if !used.contains(fb) => {
+                            used.push(fb)
+                            resolved.set(action, .Some(fb))
+                        },
+                        _ => { resolved.set(action, .None) },
+                    }
+                } else if !used.contains(binding) {
+                    used.push(binding)
+                    resolved.set(action, .Some(binding))
+                } else {
+                    match action.default_binding() {
+                        .Some(fb) if !used.contains(fb) => {
+                            used.push(fb)
+                            resolved.set(action, .Some(fb))
+                        },
+                        _ => { resolved.set(action, .None) },
+                    }
+                }
+            },
+        }
+    }
+    resolved
+}
+
+@derive(Eq, Show)
+pub struct HotkeyCoordinator {
+    pub bindings: HotkeySet,
+    pub suspension_depth: u64 = 0,
+    pub failed_actions: Vec<HotkeyAction>,
+    pub held_actions: Vec<HotkeyAction>,
+    pub last_error: Option<str> = .None,
+}
+
+pub fn HotkeyCoordinator.new(bindings: HotkeySet) -> HotkeyCoordinator {
+    HotkeyCoordinator {
+        bindings: bindings.deduplicated(),
+        suspension_depth: 0,
+        failed_actions: [],
+        held_actions: [],
+        last_error: .None,
+    }
+}
+
+pub fn HotkeyCoordinator.is_suspended(c: HotkeyCoordinator) -> bool {
+    c.suspension_depth > 0
+}
+
+pub fn HotkeyCoordinator.suspend(mut c: HotkeyCoordinator) -> bool {
+    c.suspension_depth = c.suspension_depth + 1
+    c.suspension_depth == 1
+}
+
+pub fn HotkeyCoordinator.resume(mut c: HotkeyCoordinator) -> bool {
+    if c.suspension_depth == 0 {
+        return false
+    }
+    c.suspension_depth = c.suspension_depth - 1
+    c.suspension_depth == 0
+}
+
+pub fn HotkeyCoordinator.mark_failed(mut c: HotkeyCoordinator, action: HotkeyAction, failed: bool) {
+    if failed {
+        if !c.failed_actions.contains(action) {
+            c.failed_actions.push(action)
+        }
+    } else {
+        let kept: Vec<HotkeyAction> = []
+        for a in c.failed_actions {
+            if a != action {
+                kept.push(a)
+            }
+        }
+        c.failed_actions = move kept
+    }
+}
+
+pub fn HotkeyCoordinator.is_failed(c: HotkeyCoordinator, action: HotkeyAction) -> bool {
+    c.failed_actions.contains(action)
+}
+
+pub fn HotkeyCoordinator.handle_key_down(mut c: HotkeyCoordinator, action: HotkeyAction) -> bool {
+    if c.held_actions.contains(action) {
+        return false
+    }
+    c.held_actions.push(action)
+    true
+}
+
+pub fn HotkeyCoordinator.handle_key_up(mut c: HotkeyCoordinator, action: HotkeyAction) {
+    let kept: Vec<HotkeyAction> = []
+    for a in c.held_actions {
+        if a != action {
+            kept.push(a)
+        }
+    }
+    c.held_actions = move kept
+}
+
+pub fn HotkeyCoordinator.clear_held_actions(mut c: HotkeyCoordinator) {
+    c.held_actions.clear()
+}
+
+/// Validates and updates one shortcut, deferring OS registration while suspended
+/// and rolling back cleanly if OS registration fails.
+pub fn HotkeyCoordinator.update_binding(
+    mut c: HotkeyCoordinator,
+    action: HotkeyAction,
+    binding: Option<HotkeyBinding>,
+    register: (HotkeyAction, Option<HotkeyBinding>) -> bool,
+) -> bool {
+    match binding {
+        .None => {
+            if !c.is_suspended() {
+                let _ = register(action, .None)
+            }
+            c.bindings.set(action, .None)
+            c.mark_failed(action, false)
+            c.last_error = .None
+            true
+        },
+        .Some(combo) => {
+            if !combo.is_usable() {
+                c.last_error = .Some(HOTKEY_UNSUPPORTED_KEY_MSG)
+                return false
+            }
+            if c.bindings.find_conflict(action, combo) is .Some(other) {
+                c.last_error = .Some(hotkey_conflict_message(combo.display_string(), other))
+                return false
+            }
+            let previous = c.bindings.get(action)
+            if !c.is_suspended() {
+                if !register(action, .Some(combo)) {
+                    let _ = register(action, previous)
+                    c.last_error = .Some(hotkey_registration_failed_message(combo.display_string()))
+                    return false
+                }
+            }
+            c.bindings.set(action, .Some(combo))
+            c.mark_failed(action, false)
+            c.last_error = .None
+            true
+        },
+    }
+}
+
+/// Atomically replaces all shortcuts, validating usability and uniqueness and
+/// rolling back cleanly if OS registration fails.
+pub fn HotkeyCoordinator.update_all(
+    mut c: HotkeyCoordinator,
+    replacements: HotkeySet,
+    register_all: HotkeySet -> bool,
+) -> bool {
+    let seen: Vec<HotkeyBinding> = []
+    for action in HotkeyAction.all() {
+        if replacements.get(action) is .Some(combo) {
+            if !combo.is_usable() {
+                c.last_error = .Some(HOTKEY_UNSUPPORTED_KEY_MSG)
+                return false
+            }
+            if seen.contains(combo) {
+                c.last_error = .Some(hotkey_conflict_message(combo.display_string(), action))
+                return false
+            }
+            seen.push(combo)
+        }
+    }
+    let previous = c.bindings
+    if !c.is_suspended() {
+        if !register_all(replacements) {
+            let _ = register_all(previous)
+            c.last_error = .Some(HOTKEY_DEFAULTS_REGISTER_FAILED_MSG)
+            return false
+        }
+    }
+    c.bindings = replacements
+    c.failed_actions.clear()
+    c.last_error = .None
+    true
+}
+
+/// Atomically restores all default shortcuts, rolling back every change on failure.
+pub fn HotkeyCoordinator.reset_to_defaults(
+    mut c: HotkeyCoordinator,
+    register_all: HotkeySet -> bool,
+) -> bool {
+    c.update_all(HotkeySet.defaults(), register_all)
+}
+
+// ============================================================================
+// Capture Profiles
+// ============================================================================
+
+@derive(Eq, Show, std.Json)
+pub struct CaptureProfile {
+    pub id: str,
+    pub name: str,
+    pub is_built_in: bool = false,
+    pub video_resolution: VideoResolution = .Native,
+    pub frame_rate: u64 = 30,
+    pub video_codec: VideoCodec = .H264,
+    pub video_quality: VideoQuality = .Balanced,
+    pub record_audio: bool = false,
+    pub audio_source: AudioSource = .Mic,
+    pub record_camera: bool = false,
+    pub show_cursor: bool = true,
+    pub highlight_clicks: bool = true,
+    pub frame_window_recordings: bool = false,
+    pub countdown_duration: u64 = 3,
+}
+
+pub fn built_in_profiles() -> Vec<CaptureProfile> {
+    let list: Vec<CaptureProfile> = []
+    list.push(CaptureProfile {
+        id: "builtin.default",
+        name: "Default",
+        is_built_in: true,
+        video_resolution: .Native,
+        frame_rate: 30,
+        video_codec: .H264,
+        video_quality: .Balanced,
+        record_audio: false,
+        audio_source: .Mic,
+        record_camera: false,
+        show_cursor: true,
+        highlight_clicks: true,
+        frame_window_recordings: false,
+        countdown_duration: 3,
+    })
+    list.push(CaptureProfile {
+        id: "builtin.quick-bug-report",
+        name: "Quick Bug Report",
+        is_built_in: true,
+        video_resolution: .P1080,
+        frame_rate: 30,
+        video_codec: .H264,
+        video_quality: .SmallerFile,
+        record_audio: true,
+        audio_source: .Mic,
+        record_camera: false,
+        show_cursor: true,
+        highlight_clicks: true,
+        frame_window_recordings: false,
+        countdown_duration: 0,
+    })
+    list.push(CaptureProfile {
+        id: "builtin.4k-demo",
+        name: "4K Demo",
+        is_built_in: true,
+        video_resolution: .Native,
+        frame_rate: 60,
+        video_codec: .Hevc,
+        video_quality: .High,
+        record_audio: true,
+        audio_source: .Both,
+        record_camera: true,
+        show_cursor: true,
+        highlight_clicks: true,
+        frame_window_recordings: true,
+        countdown_duration: 3,
+    })
+    list.push(CaptureProfile {
+        id: "builtin.gif-snippet",
+        name: "GIF Snippet",
+        is_built_in: true,
+        video_resolution: .P720,
+        frame_rate: 30,
+        video_codec: .H264,
+        video_quality: .Balanced,
+        record_audio: false,
+        audio_source: .Mic,
+        record_camera: false,
+        show_cursor: true,
+        highlight_clicks: true,
+        frame_window_recordings: false,
+        countdown_duration: 0,
+    })
+    list
+}
+
+pub fn CaptureProfile.sanitized_custom(p: CaptureProfile) -> CaptureProfile {
+    CaptureProfile {
+        id: p.id.clone(),
+        name: p.name.trim(),
+        is_built_in: false,
+        video_resolution: p.video_resolution,
+        frame_rate: sanitize_frame_rate(p.frame_rate.to_i64()),
+        video_codec: p.video_codec,
+        video_quality: p.video_quality,
+        record_audio: p.record_audio,
+        audio_source: p.audio_source,
+        record_camera: p.record_camera,
+        show_cursor: p.show_cursor,
+        highlight_clicks: p.highlight_clicks,
+        frame_window_recordings: p.frame_window_recordings,
+        countdown_duration: sanitize_countdown_duration(p.countdown_duration.to_i64()),
+    }
+}
+
+// ============================================================================
+// AppSettings, Legacy Migration & TakeSettingsSnapshot
+// ============================================================================
+
+@derive(Eq, Show, std.Json)
+pub struct AppSettings {
+    pub launch_at_login: bool = false,
+    pub has_shown_welcome: bool = false,
+    pub show_cursor: bool = true,
+    pub highlight_clicks: bool = true,
+    pub frame_window_recordings: bool = false,
+    pub window_backdrop: WindowBackdrop = .Charcoal,
+    pub frame_rate: u64 = 30,
+    pub video_quality: VideoQuality = .Balanced,
+    pub video_resolution: VideoResolution = .Native,
+    pub video_codec: VideoCodec = .H264,
+    pub output_directory: str = "",
+    pub ask_where_to_save: bool = false,
+    pub post_recording_action: PostRecordingAction = .Preview,
+    pub play_sound_cues: bool = true,
+    pub hotkeys: HotkeySet = HotkeySet {
+        toggle_recording: .Some(HotkeyBinding { key_code: 15, modifiers: 0x120000 }),
+        pause_recording: .Some(HotkeyBinding { key_code: 35, modifiers: 0x120000 }),
+        discard_recording: .Some(HotkeyBinding { key_code: 15, modifiers: 0x1A0000 }),
+        open_picker: .None,
+    },
+    pub countdown_duration: u64 = 3,
+    pub record_audio: bool = false,
+    pub audio_source: AudioSource = .Mic,
+    pub audio_device_id: Option<str> = .None,
+    pub audio_device_name: Option<str> = .None,
+    pub mic_volume: f64 = 1.0,
+    pub system_audio_volume: f64 = 1.0,
+    pub keep_separate_audio_tracks: bool = false,
+    pub record_camera: bool = false,
+    pub camera_device_id: Option<str> = .None,
+    pub camera_device_name: Option<str> = .None,
+    pub camera_placement: CameraPlacement = CameraPlacement {
+        corner: .BottomRight,
+        custom_x: .None,
+        custom_y: .None,
+        size_fraction: 0.20,
+    },
+    pub camera_shape: CameraShape = .Circle,
+    pub watermark_enabled: bool = false,
+    pub watermark_text: str = "",
+    pub watermark_position: WatermarkPosition = .BottomRight,
+    pub recent_recordings: Vec<str>,
+    pub remembered_target: Option<RememberedTarget> = .None,
+    pub custom_profiles: Vec<CaptureProfile>,
+}
+
+pub fn AppSettings.defaults(output_directory: str) -> AppSettings {
+    AppSettings {
+        launch_at_login: false,
+        has_shown_welcome: false,
+        show_cursor: true,
+        highlight_clicks: true,
+        frame_window_recordings: false,
+        window_backdrop: .Charcoal,
+        frame_rate: DEFAULT_FRAME_RATE,
+        video_quality: .Balanced,
+        video_resolution: .Native,
+        video_codec: .H264,
+        output_directory: output_directory.clone(),
+        ask_where_to_save: false,
+        post_recording_action: .Preview,
+        play_sound_cues: true,
+        hotkeys: HotkeySet.defaults(),
+        countdown_duration: 3,
+        record_audio: false,
+        audio_source: .Mic,
+        audio_device_id: .None,
+        audio_device_name: .None,
+        mic_volume: 1.0,
+        system_audio_volume: 1.0,
+        keep_separate_audio_tracks: false,
+        record_camera: false,
+        camera_device_id: .None,
+        camera_device_name: .None,
+        camera_placement: CameraPlacement.defaults(),
+        camera_shape: .Circle,
+        watermark_enabled: false,
+        watermark_text: "",
+        watermark_position: .BottomRight,
+        recent_recordings: [],
+        remembered_target: .None,
+        custom_profiles: [],
+    }
+}
+
+pub fn AppSettings.sanitized(s: AppSettings) -> AppSettings {
+    let clean_profiles: Vec<CaptureProfile> = []
+    for p in s.custom_profiles {
+        let sp = p.sanitized_custom()
+        if !sp.name.is_empty() {
+            clean_profiles.push(move sp)
+        }
+    }
+    let clean_recents: Vec<str> = []
+    for path in s.recent_recordings {
+        if !clean_recents.contains(path) && clean_recents.len() < 5 {
+            clean_recents.push(path.clone())
+        }
+    }
+    let audio_name: Option<str> = if s.audio_device_id.is_some() { s.audio_device_name.clone() } else { .None }
+    let camera_name: Option<str> = if s.camera_device_id.is_some() { s.camera_device_name.clone() } else { .None }
+    AppSettings {
+        launch_at_login: s.launch_at_login,
+        has_shown_welcome: s.has_shown_welcome,
+        show_cursor: s.show_cursor,
+        highlight_clicks: s.highlight_clicks,
+        frame_window_recordings: s.frame_window_recordings,
+        window_backdrop: s.window_backdrop,
+        frame_rate: sanitize_frame_rate(s.frame_rate.to_i64()),
+        video_quality: s.video_quality,
+        video_resolution: s.video_resolution,
+        video_codec: s.video_codec,
+        output_directory: s.output_directory.clone(),
+        ask_where_to_save: s.ask_where_to_save,
+        post_recording_action: s.post_recording_action,
+        play_sound_cues: s.play_sound_cues,
+        hotkeys: s.hotkeys.deduplicated(),
+        countdown_duration: sanitize_countdown_duration(s.countdown_duration.to_i64()),
+        record_audio: s.record_audio,
+        audio_source: s.audio_source,
+        audio_device_id: s.audio_device_id.clone(),
+        audio_device_name: move audio_name,
+        mic_volume: sanitize_audio_volume(s.mic_volume),
+        system_audio_volume: sanitize_audio_volume(s.system_audio_volume),
+        keep_separate_audio_tracks: s.keep_separate_audio_tracks,
+        record_camera: s.record_camera,
+        camera_device_id: s.camera_device_id.clone(),
+        camera_device_name: move camera_name,
+        camera_placement: s.camera_placement.sanitized(),
+        camera_shape: s.camera_shape,
+        watermark_enabled: s.watermark_enabled,
+        watermark_text: s.watermark_text.clone(),
+        watermark_position: s.watermark_position,
+        recent_recordings: move clean_recents,
+        remembered_target: s.remembered_target.clone(),
+        custom_profiles: move clean_profiles,
+    }
+}
+
+pub fn AppSettings.encode_json(s: AppSettings) -> str {
+    std.json.encode(s)
+}
+
+pub fn AppSettings.decode_json(raw: str) -> AppSettings fails { std.json.Bad } {
+    let decoded: AppSettings = std.json.decode(raw)?
+    decoded.sanitized()
+}
+
+pub fn AppSettings.active_watermark(s: AppSettings) -> Option<str> {
+    trimmed_nonblank_watermark(s.watermark_enabled, s.watermark_text)
+}
+
+pub fn AppSettings.all_profiles(s: AppSettings) -> Vec<CaptureProfile> {
+    let all = built_in_profiles()
+    for p in s.custom_profiles {
+        all.push(p.clone())
+    }
+    all
+}
+
+pub fn AppSettings.matches_profile(s: AppSettings, p: CaptureProfile) -> bool {
+    p.video_resolution == s.video_resolution
+        && p.frame_rate == s.frame_rate
+        && p.video_codec == s.video_codec
+        && p.video_quality == s.video_quality
+        && p.record_audio == s.record_audio
+        && p.audio_source == s.audio_source
+        && p.record_camera == s.record_camera
+        && p.show_cursor == s.show_cursor
+        && p.highlight_clicks == s.highlight_clicks
+        && p.frame_window_recordings == s.frame_window_recordings
+        && p.countdown_duration == s.countdown_duration
+}
+
+pub fn AppSettings.matching_profile(s: AppSettings) -> Option<CaptureProfile> {
+    let all = s.all_profiles()
+    for p in move all {
+        if s.matches_profile(p) {
+            return .Some(move p)
+        }
+    }
+    .None
+}
+
+/// Applies capture choices from a profile while leaving device identity,
+/// output folder, recents, and shortcuts untouched.
+pub fn AppSettings.apply_profile(mut s: AppSettings, p: CaptureProfile) {
+    s.video_resolution = p.video_resolution
+    s.frame_rate = sanitize_frame_rate(p.frame_rate.to_i64())
+    s.video_codec = p.video_codec
+    s.video_quality = p.video_quality
+    s.record_audio = p.record_audio
+    s.audio_source = p.audio_source
+    s.record_camera = p.record_camera
+    s.show_cursor = p.show_cursor
+    s.highlight_clicks = p.highlight_clicks
+    s.frame_window_recordings = p.frame_window_recordings
+    s.countdown_duration = sanitize_countdown_duration(p.countdown_duration.to_i64())
+}
+
+pub fn AppSettings.save_current_as_profile(
+    mut s: AppSettings,
+    raw_name: str,
+    new_id: str,
+) -> Option<CaptureProfile> {
+    let trimmed = raw_name.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let existing_idx: Option<u64> = .None
+    for i in 0..s.custom_profiles.len() {
+        if settings_eq_ignore_ascii_case(s.custom_profiles[i].name, trimmed) {
+            existing_idx = .Some(i)
+            break
+        }
+    }
+    let profile_id = match existing_idx {
+        .Some(idx) => s.custom_profiles[idx].id.clone(),
+        .None => new_id.clone(),
+    }
+    let profile = CaptureProfile {
+        id: move profile_id,
+        name: move trimmed,
+        is_built_in: false,
+        video_resolution: s.video_resolution,
+        frame_rate: s.frame_rate,
+        video_codec: s.video_codec,
+        video_quality: s.video_quality,
+        record_audio: s.record_audio,
+        audio_source: s.audio_source,
+        record_camera: s.record_camera,
+        show_cursor: s.show_cursor,
+        highlight_clicks: s.highlight_clicks,
+        frame_window_recordings: s.frame_window_recordings,
+        countdown_duration: s.countdown_duration,
+    }
+    match existing_idx {
+        .Some(idx) => {
+            s.custom_profiles[idx] = profile.clone()
+        },
+        .None => {
+            s.custom_profiles.push(profile.clone())
+        },
+    }
+    .Some(move profile)
+}
+
+pub fn AppSettings.delete_custom_profile(mut s: AppSettings, id: str) -> bool {
+    let kept: Vec<CaptureProfile> = []
+    let removed = false
+    for p in move std.mem.take(mut s.custom_profiles) {
+        if p.id == id && !p.is_built_in {
+            removed = true
+        } else {
+            kept.push(move p)
+        }
+    }
+    s.custom_profiles = move kept
+    removed
+}
+
+/// Legacy settings payload mirroring pre-Blood Swift UserDefaults keys/values.
+@derive(Eq, Show, std.Json)
+pub struct LegacySettingsPayload {
+    pub window_background: Option<str> = .None,
+    pub frame_rate: Option<i64> = .None,
+    pub video_quality: Option<str> = .None,
+    pub video_resolution: Option<str> = .None,
+    pub video_codec: Option<str> = .None,
+    pub show_preview_after_recording: Option<bool> = .None,
+    pub open_finder_after_recording: Option<bool> = .None,
+    pub countdown_duration: Option<i64> = .None,
+    pub record_audio: Option<bool> = .None,
+    pub audio_source: Option<str> = .None,
+    pub mic_volume: Option<f64> = .None,
+    pub system_audio_volume: Option<f64> = .None,
+    pub camera_position: Option<str> = .None,
+    pub camera_size: Option<str> = .None,
+    pub camera_size_fraction: Option<f64> = .None,
+    pub camera_shape: Option<str> = .None,
+    pub text_overlay_enabled: Option<bool> = .None,
+    pub text_overlay_text: Option<str> = .None,
+    pub text_overlay_position: Option<str> = .None,
+    pub recording_hotkey: Option<HotkeyBinding> = .None,
+    pub output_directory: Option<str> = .None,
+}
+
+pub fn AppSettings.migrate_legacy(legacy: LegacySettingsPayload, default_output_dir: str) -> AppSettings {
+    let s = AppSettings.defaults(default_output_dir)
+    if legacy.window_background is .Some(raw) {
+        if WindowBackdrop.from_stored(raw) is .Some(val) {
+            s.window_backdrop = val
+        }
+    }
+    if legacy.frame_rate is .Some(fps) {
+        s.frame_rate = sanitize_frame_rate(fps)
+    }
+    if legacy.video_quality is .Some(raw) {
+        if VideoQuality.from_stored(raw) is .Some(val) {
+            s.video_quality = val
+        }
+    }
+    if legacy.video_resolution is .Some(raw) {
+        if VideoResolution.from_stored(raw) is .Some(val) {
+            s.video_resolution = val
+        }
+    }
+    if legacy.video_codec is .Some(raw) {
+        if VideoCodec.from_stored(raw) is .Some(val) {
+            s.video_codec = val
+        }
+    }
+    let show_preview = legacy.show_preview_after_recording ?? true
+    let open_finder = legacy.open_finder_after_recording ?? true
+    s.post_recording_action = PostRecordingAction.from_legacy_flags(LegacyPostActionFlags {
+        show_preview,
+        open_finder,
+    })
+    if legacy.countdown_duration is .Some(sec) {
+        s.countdown_duration = sanitize_countdown_duration(sec)
+    }
+    if legacy.record_audio is .Some(v) {
+        s.record_audio = v
+    }
+    if legacy.audio_source is .Some(raw) {
+        if AudioSource.from_stored(raw) is .Some(val) {
+            s.audio_source = val
+        }
+    }
+    if legacy.mic_volume is .Some(v) {
+        s.mic_volume = sanitize_audio_volume(v)
+    }
+    if legacy.system_audio_volume is .Some(v) {
+        s.system_audio_volume = sanitize_audio_volume(v)
+    }
+    if legacy.camera_position is .Some(raw) {
+        if CameraCorner.from_stored(raw) is .Some(val) {
+            s.camera_placement = s.camera_placement.with_corner(val)
+        }
+    }
+    if legacy.camera_size_fraction is .Some(frac) {
+        s.camera_placement = s.camera_placement.with_size_fraction(frac)
+    } else if legacy.camera_size is .Some(raw) {
+        if CameraSize.from_stored(raw) is .Some(preset) {
+            s.camera_placement = s.camera_placement.with_size_fraction(preset.fraction())
+        }
+    }
+    if legacy.camera_shape is .Some(raw) {
+        if CameraShape.from_stored(raw) is .Some(val) {
+            s.camera_shape = val
+        }
+    }
+    if legacy.text_overlay_enabled is .Some(v) {
+        s.watermark_enabled = v
+    }
+    if legacy.text_overlay_text is .Some(txt) {
+        s.watermark_text = txt.clone()
+    }
+    if legacy.text_overlay_position is .Some(raw) {
+        if WatermarkPosition.from_stored(raw) is .Some(val) {
+            s.watermark_position = val
+        }
+    }
+    if legacy.recording_hotkey is .Some(hk) {
+        let migrated = migrate_legacy_hotkey(hk, HotkeyAction.ToggleRecording.default_binding())
+        s.hotkeys.set(.ToggleRecording, migrated)
+    }
+    if legacy.output_directory is .Some(dir) {
+        if !dir.is_empty() {
+            s.output_directory = dir.clone()
+        }
+    }
+    s.sanitized()
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct TakeOverrides {
+    pub record_audio: Option<bool> = .None,
+    pub record_camera: Option<bool> = .None,
+}
+
+pub fn TakeOverrides.none() -> TakeOverrides {
+    TakeOverrides { record_audio: .None, record_camera: .None }
+}
+
+pub fn TakeOverrides.is_empty(o: TakeOverrides) -> bool {
+    o.record_audio.is_none() && o.record_camera.is_none()
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WatermarkSnapshot {
+    pub text: str,
+    pub position: WatermarkPosition,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TakeSettingsSnapshot {
+    pub frame_rate: u64,
+    pub show_cursor: bool,
+    pub highlight_clicks: bool,
+    pub frame_window_recordings: bool,
+    pub window_backdrop: WindowBackdrop,
+    pub video_quality: VideoQuality,
+    pub video_resolution: VideoResolution,
+    pub video_codec: VideoCodec,
+    pub output_directory: str,
+    pub ask_where_to_save: bool,
+    pub post_recording_action: PostRecordingAction,
+    pub play_sound_cues: bool,
+    pub countdown_duration: u64,
+    pub record_audio: bool,
+    pub audio_source: AudioSource,
+    pub audio_device_id: Option<str>,
+    pub mic_volume: f64,
+    pub system_audio_volume: f64,
+    pub keep_separate_audio_tracks: bool,
+    pub record_camera: bool,
+    pub camera_device_id: Option<str>,
+    pub mirror_camera: bool,
+    pub camera_shape: CameraShape,
+    pub camera_placement: CameraPlacement,
+    pub watermark: Option<WatermarkSnapshot>,
+}
+
+pub fn TakeSettingsSnapshot.from_settings(
+    s: AppSettings,
+    overrides: TakeOverrides,
+    effective_output_directory: str,
+    camera_is_front_facing: bool,
+) -> TakeSettingsSnapshot {
+    let wants_audio = (overrides.record_audio ?? s.record_audio) && s.audio_source.is_enabled()
+    let wants_camera = overrides.record_camera ?? s.record_camera
+    let watermark: Option<WatermarkSnapshot> = match s.active_watermark() {
+        .Some(txt) => .Some(WatermarkSnapshot { text: move txt, position: s.watermark_position }),
+        .None => .None,
+    }
+    TakeSettingsSnapshot {
+        frame_rate: s.frame_rate,
+        show_cursor: s.show_cursor,
+        highlight_clicks: s.highlight_clicks,
+        frame_window_recordings: s.frame_window_recordings,
+        window_backdrop: s.window_backdrop,
+        video_quality: s.video_quality,
+        video_resolution: s.video_resolution,
+        video_codec: s.video_codec,
+        output_directory: effective_output_directory.clone(),
+        ask_where_to_save: s.ask_where_to_save,
+        post_recording_action: s.post_recording_action,
+        play_sound_cues: s.play_sound_cues,
+        countdown_duration: s.countdown_duration,
+        record_audio: wants_audio,
+        audio_source: s.audio_source,
+        audio_device_id: if wants_audio && s.audio_source.captures_microphone() { s.audio_device_id.clone() } else { .None },
+        mic_volume: s.mic_volume,
+        system_audio_volume: s.system_audio_volume,
+        keep_separate_audio_tracks: s.keep_separate_audio_tracks,
+        record_camera: wants_camera,
+        camera_device_id: if wants_camera { s.camera_device_id.clone() } else { .None },
+        mirror_camera: wants_camera && camera_is_front_facing,
+        camera_shape: s.camera_shape,
+        camera_placement: s.camera_placement,
+        watermark: move watermark,
+    }
+}
+
+// ============================================================================
+// Device Fallback Copy
+// ============================================================================
+
+pub fn disconnected_device_label(saved_name: Option<str>) -> str {
+    match saved_name {
+        .Some(name) => {
+            let trimmed = name.trim()
+            if trimmed.is_empty() {
+                "Unavailable device"
+            } else {
+                "$trimmed (Disconnected)"
+            }
+        },
+        .None => "Unavailable device",
+    }
+}
+
+pub fn device_fallback_warning(missing_name: Option<str>, fallback_name: str, kind: str) -> str {
+    let missing = match missing_name {
+        .Some(name) => {
+            let trimmed = name.trim()
+            if trimmed.is_empty() { "Saved $kind" } else { move trimmed }
+        },
+        .None => "Saved $kind",
+    }
+    "$missing is disconnected. Using $fallback_name instead."
+}
+
+// ============================================================================
+// Encoder Dimension Capping & Storage Rate / Capacity Math
+// ============================================================================
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct VideoDimensions {
+    pub width: u64,
+    pub height: u64,
+}
+
+/// Shrinks dimensions to fit an encoder ceiling while preserving aspect ratio
+/// and rounding down to even pixel dimensions. Zero dimensions are returned
+/// unchanged so upstream validation can reject them.
+pub fn fit_encoder_dimensions(width: u64, height: u64, max_width: u64, max_height: u64) -> VideoDimensions {
+    if width == 0 || height == 0 {
+        return VideoDimensions { width, height }
+    }
+    let scale_w = max_width.to_f64() / width.to_f64()
+    let scale_h = max_height.to_f64() / height.to_f64()
+    let scale = std.f64.min(1.0, std.f64.min(scale_w, scale_h))
+    let raw_w = settings_floor_u64(width.to_f64() * scale)
+    let raw_h = settings_floor_u64(height.to_f64() * scale)
+    let clamped_w = if raw_w < 2 { 2 } else { raw_w }
+    let clamped_h = if raw_h < 2 { 2 } else { raw_h }
+    VideoDimensions {
+        width: clamped_w - (clamped_w % 2),
+        height: clamped_h - (clamped_h % 2),
+    }
+}
+
+/// Applies the configured resolution height cap (aspect-preserving), then the
+/// selected codec's encoder ceiling (H.264 4096x2304, HEVC 8192x4320).
+pub fn compute_output_dimensions(
+    width: u64,
+    height: u64,
+    resolution: VideoResolution,
+    codec: VideoCodec,
+) -> VideoDimensions {
+    if width == 0 || height == 0 {
+        return fit_encoder_dimensions(width, height, codec.max_width(), codec.max_height())
+    }
+    let scaled_w = width.to_f64()
+    let scaled_h = height.to_f64()
+    if resolution.max_height() is .Some(cap_h) {
+        let cap_f = cap_h.to_f64()
+        if scaled_h > cap_f {
+            let scale = cap_f / scaled_h
+            scaled_w = scaled_w * scale
+            scaled_h = scaled_h * scale
+        }
+    }
+    fit_encoder_dimensions(
+        settings_round_u64(scaled_w),
+        settings_round_u64(scaled_h),
+        codec.max_width(),
+        codec.max_height(),
+    )
+}
+
+pub fn estimated_bytes_per_second_for_bitrate(bitrate: u64) -> u64 {
+    settings_floor_u64((bitrate.to_f64() / 8.0) * 1.1)
+}
+
+pub fn estimated_mb_per_minute(
+    width: u64,
+    height: u64,
+    frame_rate: u64,
+    quality: VideoQuality,
+) -> f64 {
+    let bitrate = quality.estimated_bitrate(width, height, frame_rate)
+    let bps = estimated_bytes_per_second_for_bitrate(bitrate)
+    (bps.to_f64() * 60.0) / 1000000.0
+}
+
+pub fn format_storage_duration(seconds: f64) -> str {
+    if !std.f64.is_finite(seconds) || seconds <= 0.0 {
+        return "0m"
+    }
+    let total_minutes = settings_floor_u64(seconds / 60.0)
+    if total_minutes < 1 {
+        return "<1m"
+    }
+    let hours = total_minutes / 60
+    let mins = total_minutes % 60
+    if hours > 0 {
+        if mins > 0 {
+            "${hours}h ${mins}m"
+        } else {
+            "${hours}h"
+        }
+    } else {
+        "${mins}m"
+    }
+}
+
+pub fn format_storage_summary(
+    width: u64,
+    height: u64,
+    frame_rate: u64,
+    quality: VideoQuality,
+    available_bytes: Option<u64>,
+) -> str {
+    let mb_per_min = estimated_mb_per_minute(width, height, frame_rate, quality)
+    let rounded = settings_round_u64(mb_per_min)
+    let display_mb = if rounded < 1 { 1 } else { rounded }
+    let rate_text = "~${display_mb} MB/min"
+    match available_bytes {
+        .None => rate_text,
+        .Some(avail) => {
+            let bitrate = quality.estimated_bitrate(width, height, frame_rate)
+            let bps = estimated_bytes_per_second_for_bitrate(bitrate)
+            let secs = if bps == 0 {
+                std.f64.INFINITY
+            } else {
+                avail.to_f64() / bps.to_f64()
+            }
+            let dur = format_storage_duration(secs)
+            "$rate_text · ~$dur fits in free space"
+        },
+    }
+}
+
+pub fn h264_native_cap_note(codec: VideoCodec, resolution: VideoResolution) -> Option<str> {
+    if codec == .H264 && resolution == .Native {
+        .Some("H.264 caps native output at 4096 × 2304 (4K). Switch to HEVC for 5K/6K displays.")
+    } else {
+        .None
+    }
+}
+
+// ============================================================================
+// About & Git Commit URL Validation
+// ============================================================================
+
+pub const GITHUB_REPOSITORY_URL: str = "https://github.com/rselbach/reel"
+
+pub fn is_valid_commit_sha(commit: str) -> bool {
+    let n = commit.len()
+    if n < 7 || n > 40 {
+        return false
+    }
+    for i in 0..n {
+        let b = commit.byte(i)
+        let is_digit = b >= 48 && b <= 57
+        let is_lower_hex = b >= 97 && b <= 102
+        let is_upper_hex = b >= 65 && b <= 70
+        if !is_digit && !is_lower_hex && !is_upper_hex {
+            return false
+        }
+    }
+    true
+}
+
+pub fn normalize_commit_sha(commit: str) -> Option<str> {
+    let trimmed = settings_ascii_lower(commit.trim())
+    if trimmed == "dev" || !is_valid_commit_sha(trimmed) {
+        return .None
+    }
+    .Some(move trimmed)
+}
+
+pub fn github_commit_url(commit: str) -> Option<str> {
+    match normalize_commit_sha(commit) {
+        .Some(sha) => .Some("https://github.com/rselbach/reel/commit/$sha"),
+        .None => .None,
+    }
+}
+
+@derive(Eq, Show)
+pub struct AboutInfo {
+    pub version: str,
+    pub display_commit: str,
+    pub commit_url: Option<str>,
+    pub repository_url: str,
+}
+
+pub fn AboutInfo.from_bundle(version: Option<str>, raw_commit: Option<str>) -> AboutInfo {
+    let ver = match version {
+        .Some(v) => {
+            let t = v.trim()
+            if t.is_empty() { "Unknown" } else { move t }
+        },
+        .None => "Unknown",
+    }
+    let commit_in = raw_commit ?? "dev"
+    let normalized = normalize_commit_sha(commit_in)
+    let display = match normalized {
+        .Some(sha) => sha.clone(),
+        .None => commit_in.clone(),
+    }
+    let url = github_commit_url(commit_in)
+    AboutInfo {
+        version: move ver,
+        display_commit: move display,
+        commit_url: move url,
+        repository_url: GITHUB_REPOSITORY_URL,
+    }
+}

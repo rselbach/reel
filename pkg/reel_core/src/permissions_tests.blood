@@ -1,0 +1,138 @@
+namespace reel_core
+
+test "privacy permissions deep links order and recovery copy" {
+    let all = PrivacyPermission.all()
+    assert all.len() == 3
+    assert all[0] == .Microphone
+    assert all[1] == .Camera
+    assert all[2] == .ScreenRecording
+
+    assert PrivacyPermission.ScreenRecording.settings_url()
+        == "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+    assert PrivacyPermission.Microphone.settings_url()
+        == "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+    assert PrivacyPermission.Camera.settings_url()
+        == "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera"
+
+    assert PrivacyPermission.ScreenRecording.accepts_dropped_app()
+    assert !PrivacyPermission.Microphone.accepts_dropped_app()
+    assert !PrivacyPermission.Camera.accepts_dropped_app()
+
+    assert PrivacyPermission.Microphone.system_settings_unavailable_message()
+        == "Open System Settings, then go to Privacy & Security → Microphone."
+    assert PrivacyPermission.ScreenRecording.system_settings_unavailable_message()
+        == "Open System Settings, then go to Privacy & Security → Screen & System Audio Recording."
+}
+
+test "permission state transitions and row hints" {
+    assert PermissionState.resolve_screen_recording(ScreenAccessCheck { in_effect: true, allowed_in_settings: false }) == .Granted
+    assert PermissionState.resolve_screen_recording(ScreenAccessCheck { in_effect: true, allowed_in_settings: true }) == .Granted
+    assert PermissionState.resolve_screen_recording(ScreenAccessCheck { in_effect: false, allowed_in_settings: true }) == .NeedsRelaunch
+    assert PermissionState.resolve_screen_recording(ScreenAccessCheck { in_effect: false, allowed_in_settings: false }) == .Denied
+
+    assert PermissionState.NeedsRelaunch.row_message(.ScreenRecording, false) == PERM_RELAUNCH_HINT
+    assert PermissionState.Denied.row_message(.ScreenRecording, true) == PERM_DRAG_HINT
+    assert PermissionState.Denied.row_message(.Microphone, true) == PERM_TOGGLE_HINT
+    assert PermissionState.Denied.row_message(.Camera, false) == PrivacyPermission.Camera.detail()
+
+    assert PermissionState.Granted.action_label(true).is_none()
+    assert PermissionState.Denied.action_label(true) == .Some(PERM_GRANT)
+    assert PermissionState.NeedsRelaunch.action_label(true) == .Some(PERM_RELAUNCH_SHORT)
+    assert PermissionState.NeedsRelaunch.action_label(false).is_none()
+}
+
+test "welcome gate returns until screen recording granted and defaults primary button" {
+    assert should_show_welcome(false, .Denied)
+    assert should_show_welcome(false, .Granted)
+    assert should_show_welcome(true, .Denied)
+    assert should_show_welcome(true, .NeedsRelaunch)
+    assert should_show_welcome(true, .Unknown)
+    assert !should_show_welcome(true, .Granted)
+
+    let granted_action = welcome_primary_action(.Granted)
+    assert granted_action.label == WELCOME_OPEN_PICKER
+    assert granted_action.is_default_button
+    assert granted_action.opens_picker
+
+    let denied_action = welcome_primary_action(.Denied)
+    assert denied_action.label == WELCOME_SKIP_FOR_NOW
+    assert !denied_action.is_default_button
+    assert !denied_action.opens_picker
+
+    let relaunch_action = welcome_primary_action(.NeedsRelaunch)
+    assert !relaunch_action.is_default_button
+}
+
+test "screen capture kit gate never enumerates before access is known" {
+    assert evaluate_screen_capture_gate(ScreenCaptureGateInput { has_permission: true, preflight_allowed: false, probe_result: .None }) == .AllowImmediate
+    assert evaluate_screen_capture_gate(ScreenCaptureGateInput { has_permission: false, preflight_allowed: true, probe_result: .None }) == .AllowImmediate
+    assert evaluate_screen_capture_gate(ScreenCaptureGateInput { has_permission: false, preflight_allowed: false, probe_result: .None }) == .ProbeFreshProcess
+    assert evaluate_screen_capture_gate(ScreenCaptureGateInput { has_permission: false, preflight_allowed: false, probe_result: .Some(true) }) == .AllowImmediate
+    assert evaluate_screen_capture_gate(ScreenCaptureGateInput { has_permission: false, preflight_allowed: false, probe_result: .Some(false) }) == .Deny
+}
+
+test "permission snapshot refresh handles grant relaunch revert and guide completion" {
+    let snap = PermissionSnapshot {
+        microphone: .NotDetermined,
+        camera: .Denied,
+        screen_recording: .Denied,
+        guiding: .Some(.ScreenRecording),
+        screen_allowed_in_settings: false,
+    }
+
+    // User enables Reel in System Settings; fresh process probe sees it -> NeedsRelaunch.
+    let r1 = snap.refresh(ScreenAccessCheck { in_effect: false, allowed_in_settings: true }, .Granted, .Denied)
+    assert r1.changed
+    assert r1.should_request_sck
+    assert r1.should_end_guide
+    assert snap.screen_recording == .NeedsRelaunch
+    assert snap.guiding.is_none()
+
+    // Steady state does not spam request_sck or changed notifications.
+    let r2 = snap.refresh(ScreenAccessCheck { in_effect: false, allowed_in_settings: true }, .Granted, .Denied)
+    assert !r2.changed
+    assert !r2.should_request_sck
+
+    // Unchecking Reel in System Settings reverts NeedsRelaunch back to Denied.
+    let r3 = snap.refresh(ScreenAccessCheck { in_effect: false, allowed_in_settings: false }, .Granted, .Denied)
+    assert r3.changed
+    assert snap.screen_recording == .Denied
+}
+
+test "system settings side-by-side guide placement and abandon rules" {
+    let visible = ScreenRect { x: 0.0, y: 0.0, width: 1800.0, height: 1100.0 }
+    let size = ScreenSize { width: 480.0, height: 600.0 }
+
+    // Fits to the right of System Settings.
+    let on_right = guide_window_frame(
+        size,
+        ScreenRect { x: 200.0, y: 300.0, width: 700.0, height: 650.0 },
+        visible,
+    )
+    assert on_right == ScreenRect { x: 916.0, y: 350.0, width: 480.0, height: 600.0 }
+
+    // Not enough room on the right: places to the left.
+    let on_left = guide_window_frame(
+        size,
+        ScreenRect { x: 1000.0, y: 300.0, width: 700.0, height: 650.0 },
+        visible,
+    )
+    assert on_left.max_x() == 1000.0 - GUIDE_GAP
+
+    // Neither side fits: clamps to right edge of visible frame.
+    let overlap = guide_window_frame(
+        size,
+        ScreenRect { x: 400.0, y: 0.0, width: 1000.0, height: 400.0 },
+        visible,
+    )
+    assert overlap == ScreenRect { x: 1320.0, y: 0.0, width: 480.0, height: 600.0 }
+
+    let drop = guide_drop_target(ScreenRect { x: 100.0, y: 100.0, width: 1000.0, height: 1000.0 })
+    assert drop == ScreenPoint { x: 720.0, y: 650.0 }
+
+    assert !guide_should_end_on_activate(SYSTEM_SETTINGS_BUNDLE_ID, "com.rselbach.reel")
+    assert !guide_should_end_on_activate("com.rselbach.reel", "com.rselbach.reel")
+    assert guide_should_end_on_activate("com.greendale.studyroom", "com.rselbach.reel")
+    assert guide_should_end_on_terminate(SYSTEM_SETTINGS_BUNDLE_ID)
+    assert !guide_should_end_on_terminate("com.greendale.studyroom")
+}

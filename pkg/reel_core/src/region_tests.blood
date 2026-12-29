@@ -1,0 +1,177 @@
+namespace reel_core
+
+priv fn region_test_approx_eq(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+test "multi-display coordinate transforms handle displays above and left of primary" {
+    let primary = ScreenRect { x: 0.0, y: 0.0, width: 1512.0, height: 982.0 }
+
+    // Display positioned ABOVE primary: in Quartz Y is negative (-1080..0); in Cocoa Y is 982..2062.
+    let quartz_above = ScreenRect { x: 200.0, y: -900.0, width: 640.0, height: 360.0 }
+    let cocoa_above = quartz_rect_to_cocoa(quartz_above, primary)
+    assert region_test_approx_eq(cocoa_above.x, 200.0, 0.001)
+    assert region_test_approx_eq(cocoa_above.y, 982.0 - (-540.0), 0.001)
+    assert cocoa_rect_to_quartz(cocoa_above, primary) == quartz_above
+
+    // Display positioned LEFT of primary: negative X in both systems.
+    let quartz_left = ScreenRect { x: -1200.0, y: 100.0, width: 800.0, height: 450.0 }
+    let cocoa_left = quartz_rect_to_cocoa(quartz_left, primary)
+    assert region_test_approx_eq(cocoa_left.x, -1200.0, 0.001)
+    assert region_test_approx_eq(cocoa_left.y, 982.0 - 550.0, 0.001)
+    assert cocoa_rect_to_quartz(cocoa_left, primary) == quartz_left
+
+    // Screen-local Cocoa <-> local Quartz round trip and global Quartz placement.
+    let local_cocoa = ScreenRect { x: 100.0, y: 200.0, width: 400.0, height: 300.0 }
+    let local_quartz = local_cocoa_to_local_quartz(local_cocoa, 1080.0)
+    assert region_test_approx_eq(local_quartz.y, 580.0, 0.001)
+    assert local_quartz_to_local_cocoa(local_quartz, 1080.0) == local_cocoa
+
+    let secondary_display = ScreenRect { x: -1920.0, y: -100.0, width: 1920.0, height: 1080.0 }
+    let global_q = local_quartz_to_global_quartz(local_quartz, secondary_display)
+    assert global_q == ScreenRect { x: -1820.0, y: 480.0, width: 400.0, height: 300.0 }
+    assert global_quartz_to_local_quartz(global_q, secondary_display) == local_quartz
+
+    // Retina 2x pixel conversion.
+    let px = rect_pixel_dimensions(ScreenRect { x: 0.0, y: 0.0, width: 640.0, height: 360.0 }, 2.0)
+    assert px == VideoDimensions { width: 1280, height: 720 }
+}
+
+test "8-handle hit testing resize move and aspect ratio constraints" {
+    let bounds = ScreenRect { x: 0.0, y: 0.0, width: 1920.0, height: 1080.0 }
+    let rect = ScreenRect { x: 200.0, y: 200.0, width: 400.0, height: 300.0 }
+
+    assert region_hit_handle(ScreenPoint { x: 200.0, y: 200.0 }, rect, REGION_HANDLE_HIT_SIZE) == .Some(.BottomLeft)
+    assert region_hit_handle(ScreenPoint { x: 600.0, y: 200.0 }, rect, REGION_HANDLE_HIT_SIZE) == .Some(.BottomRight)
+    assert region_hit_handle(ScreenPoint { x: 200.0, y: 500.0 }, rect, REGION_HANDLE_HIT_SIZE) == .Some(.TopLeft)
+    assert region_hit_handle(ScreenPoint { x: 600.0, y: 500.0 }, rect, REGION_HANDLE_HIT_SIZE) == .Some(.TopRight)
+    assert region_hit_handle(ScreenPoint { x: 200.0, y: 350.0 }, rect, REGION_HANDLE_HIT_SIZE) == .Some(.Left)
+    assert region_hit_handle(ScreenPoint { x: 600.0, y: 350.0 }, rect, REGION_HANDLE_HIT_SIZE) == .Some(.Right)
+    assert region_hit_handle(ScreenPoint { x: 400.0, y: 200.0 }, rect, REGION_HANDLE_HIT_SIZE) == .Some(.Bottom)
+    assert region_hit_handle(ScreenPoint { x: 400.0, y: 500.0 }, rect, REGION_HANDLE_HIT_SIZE) == .Some(.Top)
+    assert region_hit_handle(ScreenPoint { x: 400.0, y: 350.0 }, rect, REGION_HANDLE_HIT_SIZE) == .Some(.Move)
+    assert region_hit_handle(ScreenPoint { x: 900.0, y: 350.0 }, rect, REGION_HANDLE_HIT_SIZE).is_none()
+
+    // Collapse past opposite corner clamps at 64x64 minimum size.
+    let collapsed = region_adjust(rect, .TopRight, -900.0, -900.0, bounds, REGION_MIN_SIZE, .None)
+    assert collapsed == ScreenRect { x: 200.0, y: 200.0, width: 64.0, height: 64.0 }
+
+    // Move past screen edge clamps without shrinking.
+    let moved = region_adjust(rect, .Move, -500.0, -500.0, bounds, REGION_MIN_SIZE, .None)
+    assert moved == ScreenRect { x: 0.0, y: 0.0, width: 400.0, height: 300.0 }
+
+    // Ratio-locked 16:9 edge and corner resizes preserve aspect ratio and stay in bounds.
+    let r16_9 = ScreenRect { x: 300.0, y: 200.0, width: 320.0, height: 180.0 }
+    let handles: Vec<RegionHandle> = [.TopRight, .TopLeft, .BottomRight, .BottomLeft, .Left, .Right, .Top, .Bottom]
+    for h in handles {
+        let resized = region_adjust(r16_9, h, 80.0, 40.0, bounds, REGION_MIN_SIZE, .Some(REGION_SHIFT_RATIO))
+        assert bounds.contains_rect(resized)
+        assert resized.width >= REGION_MIN_SIZE
+        assert resized.height >= REGION_MIN_SIZE
+        assert region_test_approx_eq(resized.width / resized.height, REGION_SHIFT_RATIO, 0.01)
+    }
+}
+
+test "region state machine draw redraw threshold space pan nudge presets and readout" {
+    let bounds = ScreenRect { x: 0.0, y: 0.0, width: 1440.0, height: 900.0 }
+    let s = RegionSelectionState.new(bounds, 2.0)
+
+    // Tiny drag (< 64x64) is discarded back to Idle.
+    s.pointer_down(ScreenPoint { x: 100.0, y: 100.0 }, 1, false)
+    s.pointer_drag(ScreenPoint { x: 130.0, y: 120.0 }, false)
+    s.pointer_up()
+    assert s.phase == .Idle
+    assert s.selection.is_none()
+
+    // Draw valid selection with Shift temporary 16:9 lock.
+    s.pointer_down(ScreenPoint { x: 100.0, y: 100.0 }, 1, true)
+    s.pointer_drag(ScreenPoint { x: 740.0, y: 250.0 }, true)
+    assert s.phase == .Drawing
+    assert s.is_ratio_locked
+    s.pointer_up()
+    assert s.phase == .Adjusting
+    let .Some(drawn) = s.selection else { assert false; return }
+    assert region_test_approx_eq(drawn.width, 640.0, 0.1)
+    assert region_test_approx_eq(drawn.height, 360.0, 0.1)
+
+    // Live Retina 2x pixel readout.
+    assert s.pixel_readout(.Native, .H264) == .Some("1280 × 720 px")
+    assert s.pixel_readout(.P720, .H264) == .Some("1280 × 720 px")
+
+    // Stray 2px click outside existing selection (< redraw threshold 8pt) must NOT wipe it.
+    s.pointer_down(ScreenPoint { x: 900.0, y: 600.0 }, 1, false)
+    s.pointer_drag(ScreenPoint { x: 902.0, y: 601.0 }, false)
+    s.pointer_up()
+    assert s.phase == .Adjusting
+    assert s.selection == .Some(drawn)
+
+    // Arrow nudge (1pt) and Shift-arrow coarse nudge (10pt).
+    assert s.nudge(.Right, false)
+    assert s.nudge(.Up, true)
+    let .Some(nudged) = s.selection else { assert false; return }
+    assert region_test_approx_eq(nudged.x, drawn.x + 1.0, 0.001)
+    assert region_test_approx_eq(nudged.y, drawn.y + 10.0, 0.001)
+
+    // Pan with Space held from anywhere.
+    s.set_space_pressed(true)
+    s.pointer_down(ScreenPoint { x: 1200.0, y: 800.0 }, 1, false)
+    s.pointer_drag(ScreenPoint { x: 1250.0, y: 780.0 }, false)
+    s.pointer_up()
+    s.set_space_pressed(false)
+    let .Some(panned) = s.selection else { assert false; return }
+    assert region_test_approx_eq(panned.x, nudged.x + 50.0, 0.001)
+    assert region_test_approx_eq(panned.y, nudged.y - 20.0, 0.001)
+
+    // Aspect preset switch reshapes around center.
+    s.select_preset(.Square)
+    let .Some(sq) = s.selection else { assert false; return }
+    assert region_test_approx_eq(sq.width, sq.height, 0.01)
+    assert s.pixel_readout(.Native, .H264).map { move txt => txt.contains("1:1") } == .Some(true)
+
+    s.select_preset(.Ratio4x3)
+    let .Some(r43) = s.selection else { assert false; return }
+    assert region_test_approx_eq(r43.width / r43.height, 4.0 / 3.0, 0.01)
+
+    // Redraw drag > 8pt outside selection wipes and draws fresh.
+    s.select_preset(.Free)
+    s.pointer_down(ScreenPoint { x: 900.0, y: 500.0 }, 1, false)
+    s.pointer_drag(ScreenPoint { x: 1100.0, y: 700.0 }, false)
+    s.pointer_up()
+    assert s.selection == .Some(ScreenRect { x: 900.0, y: 500.0, width: 200.0, height: 200.0 })
+
+    // Double-click inside commits immediately.
+    s.pointer_down(ScreenPoint { x: 1000.0, y: 600.0 }, 2, false)
+    assert s.phase == .Committed
+
+    // Reset & Space-pan while drawing + live Shift toggle mid-drag + cancel.
+    s.reset()
+    assert s.phase == .Idle
+    s.pointer_down(ScreenPoint { x: 100.0, y: 100.0 }, 1, false)
+    s.pointer_drag(ScreenPoint { x: 400.0, y: 300.0 }, false)
+    s.set_space_pressed(true)
+    s.pointer_drag(ScreenPoint { x: 450.0, y: 340.0 }, false)
+    s.set_space_pressed(false)
+    let .Some(mid_pan) = s.selection else { assert false; return }
+    assert region_test_approx_eq(mid_pan.x, 150.0, 0.001)
+    assert region_test_approx_eq(mid_pan.y, 140.0, 0.001)
+    s.set_shift_pressed(true)
+    assert s.is_ratio_locked
+    s.cancel()
+    assert s.phase == .Cancelled
+    assert s.selection.is_none()
+}
+
+test "region readout and action bar stay within screen bounds" {
+    let bounds = ScreenRect { x: 0.0, y: 0.0, width: 1440.0, height: 900.0 }
+    let label_size = ScreenSize { width: 90.0, height: 24.0 }
+
+    let top_edge = ScreenRect { x: 800.0, y: 720.0, width: 300.0, height: 180.0 }
+    let origin = region_readout_origin(top_edge, label_size, bounds)
+    assert origin.y + label_size.height <= bounds.max_y()
+
+    let bar_size = ScreenSize { width: 320.0, height: 40.0 }
+    let bottom_edge = ScreenRect { x: 500.0, y: 5.0, width: 400.0, height: 200.0 }
+    let bar = region_action_bar_frame(bottom_edge, bar_size, bounds)
+    assert bounds.contains_rect(bar)
+    assert bar.min_y() > bottom_edge.max_y()
+}

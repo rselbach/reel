@@ -1,0 +1,661 @@
+namespace reel_core
+
+// ============================================================================
+// Internal Path, Number & Formatting Helpers (prefixed to avoid collisions)
+// ============================================================================
+
+priv fn fs_pad2(n: u64) -> str {
+    if n < 10 {
+        "0$n"
+    } else {
+        "$n"
+    }
+}
+
+priv fn fs_pad4_year(y: i32) -> str {
+    let abs_y = if y < 0 { (-y).to_u64() } else { y.to_u64() }
+    let raw = "$abs_y"
+    let out = ""
+    if y < 0 {
+        out.push("-")
+    }
+    let pad = if raw.len() < 4 { 4 - raw.len() } else { 0 }
+    for _ in 0..pad {
+        out.push("0")
+    }
+    out.push(raw)
+    out
+}
+
+priv fn fs_hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48 && b <= 57 {
+        return .Some(b - 48)
+    }
+    if b >= 65 && b <= 70 {
+        return .Some(b - 55)
+    }
+    if b >= 97 && b <= 102 {
+        return .Some(b - 87)
+    }
+    .None
+}
+
+priv fn fs_trim_trailing_slash(path: str) -> str {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == 47 {
+        end = end - 1
+    }
+    path[0..end].clone()
+}
+
+priv fn fs_join_unix(dir: str, name: str) -> str {
+    let clean = fs_trim_trailing_slash(dir)
+    if clean == "/" {
+        "/$name"
+    } else if clean.is_empty() {
+        name.clone()
+    } else {
+        "$clean/$name"
+    }
+}
+
+priv fn fs_last_component(path: str) -> str {
+    let clean = fs_trim_trailing_slash(path)
+    if clean == "/" || clean.is_empty() {
+        return clean
+    }
+    let idx: Option<u64> = .None
+    for i in 0..clean.len() {
+        if clean.byte(i) == 47 {
+            idx = .Some(i)
+        }
+    }
+    match idx {
+        .Some(pos) => clean[(pos + 1)..clean.len()].clone(),
+        .None => clean,
+    }
+}
+
+priv fn fs_parent_dir(path: str) -> str {
+    let clean = fs_trim_trailing_slash(path)
+    if clean == "/" || clean.is_empty() {
+        return clean
+    }
+    let idx: Option<u64> = .None
+    for i in 0..clean.len() {
+        if clean.byte(i) == 47 {
+            idx = .Some(i)
+        }
+    }
+    match idx {
+        .Some(0) => "/",
+        .Some(pos) => clean[0..pos].clone(),
+        .None => "",
+    }
+}
+
+priv fn fs_floor_u64(x: f64) -> u64 {
+    if !std.f64.is_finite(x) || x <= 0.0 {
+        return 0
+    }
+    x.to_u64()
+}
+
+// ============================================================================
+// Localized Collision-Safe Recording Filenames
+// ============================================================================
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct LocalTimestamp {
+    pub year: i32,
+    pub month: u8,
+    pub day: u8,
+    pub hour: u8,
+    pub minute: u8,
+    pub second: u8,
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum ClockFormat {
+    Hour12,
+    Hour24,
+}
+
+/// Formats a recording filename matching macOS screen recording conventions:
+/// - 12h: "Reel YYYY-MM-DD at H.MM.SS AM/PM.mp4"
+/// - 24h: "Reel YYYY-MM-DD at HH.MM.SS.mp4"
+/// Collision copies >= 2 append " (2)", " (3)", etc. before ".mp4".
+pub fn format_recording_filename(ts: LocalTimestamp, clock: ClockFormat, copy: u64) -> str {
+    let y = fs_pad4_year(ts.year)
+    let mo = fs_pad2(ts.month.to_u64())
+    let d = fs_pad2(ts.day.to_u64())
+    let mi = fs_pad2(ts.minute.to_u64())
+    let se = fs_pad2(ts.second.to_u64())
+
+    let time_part = match clock {
+        .Hour12 => {
+            let h24 = ts.hour.to_u64() % 24
+            let suffix = if h24 < 12 { "AM" } else { "PM" }
+            let h12 = if h24 == 0 {
+                12
+            } else if h24 > 12 {
+                h24 - 12
+            } else {
+                h24
+            }
+            "$h12.$mi.$se $suffix"
+        },
+        .Hour24 => {
+            let h24 = fs_pad2(ts.hour.to_u64() % 24)
+            "$h24.$mi.$se"
+        },
+    }
+
+    let dup = if copy > 1 { " ($copy)" } else { "" }
+    "Reel $y-$mo-$d at $time_part$dup.mp4"
+}
+
+pub const MAX_FILENAME_COLLISION_ATTEMPTS: u64 = 64
+
+/// Picks the first non-colliding recording path in `dir`, preserving spaces
+/// cleanly without percent-encoding.
+pub fn next_available_recording_path(
+    dir: str,
+    ts: LocalTimestamp,
+    clock: ClockFormat,
+    file_exists: str -> bool,
+) -> Option<str> {
+    for copy in 1..=MAX_FILENAME_COLLISION_ATTEMPTS {
+        let name = format_recording_filename(ts, clock, copy)
+        let candidate = fs_join_unix(dir, name)
+        if !file_exists(candidate) {
+            return .Some(move candidate)
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// Default Output Directory Resolution & Fallback
+// ============================================================================
+
+pub fn default_recordings_dir(home_dir: str) -> str {
+    fs_join_unix(fs_join_unix(home_dir, "Movies"), "Reel")
+}
+
+pub fn output_directory_fallback_warning(unavailable_path: str, fallback_path: str) -> str {
+    let missing = fs_last_component(unavailable_path)
+    let missing_label = if missing.is_empty() { unavailable_path.clone() } else { move missing }
+    let fb = fs_last_component(fallback_path)
+    let fb_label = if fb.is_empty() { fallback_path.clone() } else { move fb }
+    "Configured folder \"$missing_label\" is unavailable. Saving to \"$fb_label\" instead."
+}
+
+@derive(Eq, Show)
+pub struct OutputDirResolution {
+    pub effective_dir: str,
+    pub preserved_stored_dir: Option<str>,
+    pub fallback_warning: Option<str>,
+}
+
+/// Resolves the output folder for the current take. If the user's configured
+/// directory is unavailable (e.g. an unmounted external drive), falls back to
+/// `<home>/Movies/Reel` while preserving the stored choice verbatim.
+pub fn resolve_output_dir(
+    stored_dir: Option<str>,
+    home_dir: str,
+    is_writable: str -> bool,
+) -> OutputDirResolution {
+    let default_dir = default_recordings_dir(home_dir)
+    match stored_dir {
+        .None => OutputDirResolution {
+            effective_dir: move default_dir,
+            preserved_stored_dir: .None,
+            fallback_warning: .None,
+        },
+        .Some(dir) => {
+            if dir.trim().is_empty() {
+                return OutputDirResolution {
+                    effective_dir: move default_dir,
+                    preserved_stored_dir: .None,
+                    fallback_warning: .None,
+                }
+            }
+            if is_writable(dir) {
+                OutputDirResolution {
+                    effective_dir: dir.clone(),
+                    preserved_stored_dir: .Some(dir.clone()),
+                    fallback_warning: .None,
+                }
+            } else {
+                let warn = output_directory_fallback_warning(dir, default_dir)
+                OutputDirResolution {
+                    effective_dir: move default_dir,
+                    preserved_stored_dir: .Some(dir.clone()),
+                    fallback_warning: .Some(move warn),
+                }
+            }
+        },
+    }
+}
+
+// ============================================================================
+// Recent Recordings (5 Deduplicated, Prune Missing, Clear, Unencoded Paths)
+// ============================================================================
+
+pub const MAX_RECENT_RECORDINGS: u64 = 5
+
+/// Decodes percent-encoded UTF-8 sequences (e.g. `%20` -> ` `) from legacy
+/// stored file paths while leaving literal `%` sequences intact.
+pub fn decode_percent_encoded_path(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 37 && i + 2 < raw.len() {
+            match (fs_hex_nibble(raw.byte(i + 1)), fs_hex_nibble(raw.byte(i + 2))) {
+                (.Some(hi), .Some(lo)) => {
+                    out.push_byte((hi * 16) + lo)
+                    i = i + 3
+                },
+                _ => {
+                    out.push_byte(b)
+                    i = i + 1
+                },
+            }
+        } else {
+            out.push_byte(b)
+            i = i + 1
+        }
+    }
+    out.to_str() ?? raw.clone()
+}
+
+pub fn normalize_stored_path(raw: str, file_exists: str -> bool) -> str {
+    if file_exists(raw) {
+        return raw.clone()
+    }
+    decode_percent_encoded_path(raw)
+}
+
+/// Inserts `path` at the front (most-recent-first), deduplicating and capping at `limit`.
+pub fn add_recent_recording(current: [str], path: str, limit: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if limit == 0 {
+        return out
+    }
+    out.push(path.clone())
+    for item in current {
+        if out.len() >= limit {
+            break
+        }
+        if item != path {
+            out.push(item.clone())
+        }
+    }
+    out
+}
+
+pub fn remove_recent_recording(current: [str], path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in current {
+        if item != path {
+            out.push(item.clone())
+        }
+    }
+    out
+}
+
+/// Decodes legacy percent-encoded paths, preserves most-recent-first order,
+/// deduplicates, and caps to `limit`.
+pub fn normalize_recent_recordings(
+    stored: [str],
+    limit: u64,
+    file_exists: str -> bool,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    if limit == 0 {
+        return out
+    }
+    for raw in stored {
+        if out.len() >= limit {
+            break
+        }
+        let path = normalize_stored_path(raw, file_exists)
+        if !out.contains(path) {
+            out.push(move path)
+        }
+    }
+    out
+}
+
+pub fn prune_missing_recordings(current: [str], file_exists: str -> bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in current {
+        if file_exists(item) {
+            out.push(item.clone())
+        }
+    }
+    out
+}
+
+pub fn clear_recent_recordings() -> Vec<str> {
+    let empty: Vec<str> = []
+    empty
+}
+
+// ============================================================================
+// Disk Space Preflight (>= 2 min) & 10s Polling (< 30s Clean Stop)
+// ============================================================================
+
+pub const DISK_PREFLIGHT_MIN_MINUTES: f64 = 2.0
+pub const DISK_POLL_INTERVAL_S: f64 = 10.0
+pub const DISK_CRITICAL_STOP_SECONDS: f64 = 30.0
+
+/// Video bitrate converted to bytes/sec plus 10% headroom for AAC audio and
+/// MP4 container overhead.
+pub fn recording_bytes_per_second(bitrate: u64) -> u64 {
+    fs_floor_u64((bitrate.to_f64() / 8.0) * 1.1)
+}
+
+pub fn preflight_required_bytes(bitrate: u64) -> u64 {
+    recording_bytes_per_second(bitrate) * fs_floor_u64(DISK_PREFLIGHT_MIN_MINUTES * 60.0)
+}
+
+pub fn recordable_seconds(available_bytes: u64, bitrate: u64) -> f64 {
+    let bps = recording_bytes_per_second(bitrate)
+    if bps == 0 {
+        return std.f64.INFINITY
+    }
+    available_bytes.to_f64() / bps.to_f64()
+}
+
+/// Formats decimal SI file sizes ("5 MB", "1.4 GB") matching Finder/macOS style.
+pub fn format_byte_count(bytes: u64) -> str {
+    if bytes < 1000 {
+        return "$bytes bytes"
+    }
+    if bytes < 1000000 {
+        let kb = bytes / 1000
+        return "$kb KB"
+    }
+    if bytes < 1000000000 {
+        let mb = bytes / 1000000
+        return "$mb MB"
+    }
+    let tenths_gb = (bytes + 50000000) / 100000000
+    let whole = tenths_gb / 10
+    let frac = tenths_gb % 10
+    if frac == 0 {
+        "$whole GB"
+    } else {
+        "$whole.$frac GB"
+    }
+}
+
+@derive(Eq, Show)
+pub enum DiskPreflightDecision {
+    Allow,
+    Block { message: str },
+}
+
+/// Preflight disk space check before starting capture.
+/// Unknown capacity (`.None`) is non-blocking.
+pub fn check_disk_preflight(
+    available_bytes: Option<u64>,
+    bitrate: u64,
+    directory: str,
+) -> DiskPreflightDecision {
+    let .Some(avail) = available_bytes else { return .Allow }
+    let required = preflight_required_bytes(bitrate)
+    if avail >= required {
+        return .Allow
+    }
+    let free = format_byte_count(avail)
+    let secs = fs_floor_u64(recordable_seconds(avail, bitrate))
+    .Block {
+        message: "Not enough free space in $directory to record. $free available, about ${secs}s at the current video quality. Free up space or lower the video quality in Settings.",
+    }
+}
+
+@derive(Eq, Show)
+pub enum DiskPollDecision {
+    Continue,
+    StopCleanly { reason: str },
+}
+
+/// Periodic 10-second check during capture. Drops below 30s of remaining space
+/// trigger a clean stop so the MP4 writer can finalize a playable file.
+pub fn check_disk_poll(available_bytes: Option<u64>, bitrate: u64) -> DiskPollDecision {
+    let .Some(avail) = available_bytes else { return .Continue }
+    if recordable_seconds(avail, bitrate) < DISK_CRITICAL_STOP_SECONDS {
+        let free = format_byte_count(avail)
+        .StopCleanly { reason: "the disk is almost full ($free left)" }
+    } else {
+        .Continue
+    }
+}
+
+// ============================================================================
+// Discard Trash Confirmation Threshold & Finalization Policy
+// ============================================================================
+
+pub const DISCARD_CONFIRM_THRESHOLD_S: f64 = 10.0
+
+/// Menu discards always confirm; global shortcut discards confirm once elapsed
+/// active duration exceeds 10 seconds.
+pub fn requires_discard_confirmation(from_shortcut: bool, elapsed_seconds: f64) -> bool {
+    if !from_shortcut {
+        return true
+    }
+    elapsed_seconds > DISCARD_CONFIRM_THRESHOLD_S
+}
+
+pub fn should_record_in_recents(was_discarded: bool) -> bool {
+    !was_discarded
+}
+
+pub fn finalization_destination(temp_path: str, requested_path: Option<str>) -> str {
+    match requested_path {
+        .Some(p) => p.clone(),
+        .None => temp_path.clone(),
+    }
+}
+
+pub fn finder_reveal_failure_message(path: str) -> str {
+    "Recording saved, but Finder could not reveal it: $path"
+}
+
+pub fn retained_recording_message(kept_path: str, save_error: str) -> str {
+    "Could not save to the chosen location. The recording was kept at $kept_path: $save_error"
+}
+
+/// Hidden sibling temporary path used during export before atomic replacement:
+/// `/dir/demo.mp4` + `"Troy"` -> `/dir/.demo-Troy.mp4`.
+pub fn export_temp_sibling_path(output_path: str, token: str) -> str {
+    let dir = fs_parent_dir(output_path)
+    let name = fs_last_component(output_path)
+    let dot_idx: Option<u64> = .None
+    for i in 0..name.len() {
+        if name.byte(i) == 46 {
+            dot_idx = .Some(i)
+        }
+    }
+    let temp_name = match dot_idx {
+        .Some(pos) if pos > 0 => {
+            let stem = name[0..pos]
+            let ext = name[pos..name.len()]
+            ".$stem-$token$ext"
+        },
+        _ => ".$name-$token",
+    }
+    fs_join_unix(dir, temp_name)
+}
+
+pub fn backup_sibling_path(output_path: str, token: str) -> str {
+    let dir = fs_parent_dir(output_path)
+    let name = fs_last_component(output_path)
+    fs_join_unix(dir, ".$name.reel-backup-$token")
+}
+
+// ============================================================================
+// Rollback-Safe File Replacement Planner & Executor
+// ============================================================================
+
+@derive(Eq, Show)
+pub enum ReplacementStep {
+    Move { from: str, to: str },
+    Remove { path: str },
+}
+
+@derive(Eq, Show)
+pub enum ReplacementPlan {
+    NoOp,
+    DirectMove {
+        temp_path: str,
+        output_path: str,
+    },
+    AtomicSwap {
+        temp_path: str,
+        output_path: str,
+        backup_path: str,
+        commit_steps: Vec<ReplacementStep>,
+        cleanup_step: ReplacementStep,
+    },
+}
+
+pub fn plan_file_replacement(
+    temp_path: str,
+    output_path: str,
+    destination_exists: bool,
+    backup_token: str,
+) -> ReplacementPlan {
+    let norm_temp = std.path.normalize(temp_path)
+    let norm_out = std.path.normalize(output_path)
+    if norm_temp == norm_out {
+        return .NoOp
+    }
+    if !destination_exists {
+        return .DirectMove {
+            temp_path: temp_path.clone(),
+            output_path: output_path.clone(),
+        }
+    }
+    let backup = backup_sibling_path(output_path, backup_token)
+    let steps: Vec<ReplacementStep> = []
+    steps.push(.Move { from: output_path.clone(), to: backup.clone() })
+    steps.push(.Move { from: temp_path.clone(), to: output_path.clone() })
+    .AtomicSwap {
+        temp_path: temp_path.clone(),
+        output_path: output_path.clone(),
+        backup_path: backup.clone(),
+        commit_steps: move steps,
+        cleanup_step: .Remove { path: move backup },
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct RollbackProbe {
+    pub destination_exists: bool,
+    pub backup_exists: bool,
+}
+
+/// Plans rollback steps when moving `temp_path` into `output_path` fails after
+/// the original file was moved to `backup_path`. Removes any partial output
+/// left behind before restoring the backup.
+pub fn plan_replacement_rollback(
+    output_path: str,
+    backup_path: str,
+    probe: RollbackProbe,
+) -> Vec<ReplacementStep> {
+    let steps: Vec<ReplacementStep> = []
+    if !probe.backup_exists {
+        return steps
+    }
+    if probe.destination_exists {
+        steps.push(.Remove { path: output_path.clone() })
+    }
+    steps.push(.Move { from: backup_path.clone(), to: output_path.clone() })
+    steps
+}
+
+@derive(Eq, Show)
+pub enum ReplacementOutcome {
+    Committed,
+    CommittedWithBackupWarning {
+        backup_path: str,
+        message: str,
+    },
+    Failed {
+        error: str,
+    },
+    RolledBack {
+        commit_error: str,
+    },
+    RollbackFailed {
+        commit_error: str,
+        restore_error: str,
+        backup_path: str,
+        message: str,
+    },
+}
+
+/// Executes a planned replacement against injectable filesystem operations,
+/// guaranteeing rollback on failed swap and reporting backup cleanup warnings
+/// without discarding a committed output.
+pub fn execute_replacement_plan(
+    plan: ReplacementPlan,
+    exists_fn: str -> bool,
+    move_fn: (str, str) -> Option<str>,
+    remove_fn: str -> Option<str>,
+) -> ReplacementOutcome {
+    match plan {
+        .NoOp => .Committed,
+        .DirectMove { temp_path, output_path } => {
+            match move_fn(temp_path, output_path) {
+                .None => .Committed,
+                .Some(err) => .Failed { error: move err },
+            }
+        },
+        .AtomicSwap { temp_path, output_path, backup_path, .. } => {
+            // Step 1: move existing destination aside to backup.
+            if move_fn(output_path, backup_path) is .Some(err) {
+                return .Failed { error: move err }
+            }
+            // Step 2: move temp into destination; rollback on error.
+            if move_fn(temp_path, output_path) is .Some(commit_err) {
+                let rollback_steps = plan_replacement_rollback(
+                    output_path,
+                    backup_path,
+                    RollbackProbe {
+                        destination_exists: exists_fn(output_path),
+                        backup_exists: exists_fn(backup_path),
+                    },
+                )
+                for step in rollback_steps {
+                    let step_err: Option<str> = match step {
+                        .Remove { path } => remove_fn(path),
+                        .Move { from, to } => move_fn(from, to),
+                    }
+                    if step_err is .Some(restore_err) {
+                        return .RollbackFailed {
+                            commit_error: commit_err.clone(),
+                            restore_error: restore_err.clone(),
+                            backup_path: backup_path.clone(),
+                            message: "Replacement failed ($commit_err), and the original file could not be restored. It remains at $backup_path: $restore_err",
+                        }
+                    }
+                }
+                return .RolledBack { commit_error: move commit_err }
+            }
+            // Step 3: remove backup; failure is a non-fatal warning.
+            if remove_fn(backup_path) is .Some(cleanup_err) {
+                return .CommittedWithBackupWarning {
+                    backup_path: backup_path.clone(),
+                    message: "The new file was saved, but its backup could not be removed at $backup_path: $cleanup_err",
+                }
+            }
+            .Committed
+        },
+    }
+}

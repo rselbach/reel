@@ -1,0 +1,918 @@
+namespace reel_core
+
+// ============================================================================
+// Screen Geometry Types (shared by region, targets, and permissions)
+// ============================================================================
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ScreenPoint {
+    pub x: f64,
+    pub y: f64,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ScreenSize {
+    pub width: f64,
+    pub height: f64,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ScreenRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+pub fn ScreenRect.min_x(r: ScreenRect) -> f64 { r.x }
+pub fn ScreenRect.max_x(r: ScreenRect) -> f64 { r.x + r.width }
+pub fn ScreenRect.min_y(r: ScreenRect) -> f64 { r.y }
+pub fn ScreenRect.max_y(r: ScreenRect) -> f64 { r.y + r.height }
+pub fn ScreenRect.mid_x(r: ScreenRect) -> f64 { r.x + r.width * 0.5 }
+pub fn ScreenRect.mid_y(r: ScreenRect) -> f64 { r.y + r.height * 0.5 }
+
+pub fn ScreenRect.is_empty(r: ScreenRect) -> bool {
+    r.width <= 0.0 || r.height <= 0.0
+}
+
+pub fn ScreenRect.standardized(r: ScreenRect) -> ScreenRect {
+    let nx = if r.width < 0.0 { r.x + r.width } else { r.x }
+    let ny = if r.height < 0.0 { r.y + r.height } else { r.y }
+    ScreenRect {
+        x: nx,
+        y: ny,
+        width: std.f64.abs(r.width),
+        height: std.f64.abs(r.height),
+    }
+}
+
+pub fn ScreenRect.offset_by(r: ScreenRect, dx: f64, dy: f64) -> ScreenRect {
+    ScreenRect {
+        x: r.x + dx,
+        y: r.y + dy,
+        width: r.width,
+        height: r.height,
+    }
+}
+
+pub fn ScreenRect.inset_by(r: ScreenRect, dx: f64, dy: f64) -> ScreenRect {
+    ScreenRect {
+        x: r.x + dx,
+        y: r.y + dy,
+        width: std.f64.max(0.0, r.width - dx * 2.0),
+        height: std.f64.max(0.0, r.height - dy * 2.0),
+    }
+}
+
+pub fn ScreenRect.contains_point(r: ScreenRect, pt: ScreenPoint) -> bool {
+    pt.x >= r.min_x() && pt.x <= r.max_x() && pt.y >= r.min_y() && pt.y <= r.max_y()
+}
+
+pub fn ScreenRect.contains_rect(outer: ScreenRect, inner: ScreenRect) -> bool {
+    let eps = 0.0001
+    inner.min_x() >= outer.min_x() - eps
+        && inner.min_y() >= outer.min_y() - eps
+        && inner.max_x() <= outer.max_x() + eps
+        && inner.max_y() <= outer.max_y() + eps
+}
+
+pub fn ScreenRect.intersection(a: ScreenRect, b: ScreenRect) -> Option<ScreenRect> {
+    let x1 = std.f64.max(a.min_x(), b.min_x())
+    let y1 = std.f64.max(a.min_y(), b.min_y())
+    let x2 = std.f64.min(a.max_x(), b.max_x())
+    let y2 = std.f64.min(a.max_y(), b.max_y())
+    if x2 <= x1 || y2 <= y1 {
+        .None
+    } else {
+        .Some(ScreenRect { x: x1, y: y1, width: x2 - x1, height: y2 - y1 })
+    }
+}
+
+pub fn ScreenRect.intersects(a: ScreenRect, b: ScreenRect) -> bool {
+    a.intersection(b).is_some()
+}
+
+// ============================================================================
+// Multi-Display Coordinate Transforms (AppKit Bottom-Left <-> Quartz Top-Left)
+// ============================================================================
+
+/// Converts a global Quartz rect (origin top-left, Y down) to a global AppKit
+/// Cocoa rect (origin bottom-left, Y up) anchored on the primary display.
+/// Works accurately for displays positioned above or left of the primary display.
+pub fn quartz_rect_to_cocoa(quartz: ScreenRect, primary_screen_frame: ScreenRect) -> ScreenRect {
+    ScreenRect {
+        x: quartz.x,
+        y: primary_screen_frame.max_y() - quartz.max_y(),
+        width: quartz.width,
+        height: quartz.height,
+    }
+}
+
+/// Converts a global AppKit Cocoa rect (origin bottom-left, Y up) to a global
+/// Quartz rect (origin top-left, Y down) anchored on the primary display.
+pub fn cocoa_rect_to_quartz(cocoa: ScreenRect, primary_screen_frame: ScreenRect) -> ScreenRect {
+    ScreenRect {
+        x: cocoa.x,
+        y: primary_screen_frame.max_y() - cocoa.max_y(),
+        width: cocoa.width,
+        height: cocoa.height,
+    }
+}
+
+/// Converts a screen-local Cocoa rect (origin bottom-left) to a display-local
+/// Quartz rect (origin top-left, the space ScreenCaptureKit sourceRect expects).
+pub fn local_cocoa_to_local_quartz(local_cocoa: ScreenRect, screen_height: f64) -> ScreenRect {
+    ScreenRect {
+        x: local_cocoa.x,
+        y: screen_height - local_cocoa.max_y(),
+        width: local_cocoa.width,
+        height: local_cocoa.height,
+    }
+}
+
+/// Converts a display-local Quartz rect (origin top-left) back to screen-local
+/// Cocoa coordinates (origin bottom-left).
+pub fn local_quartz_to_local_cocoa(local_quartz: ScreenRect, screen_height: f64) -> ScreenRect {
+    ScreenRect {
+        x: local_quartz.x,
+        y: screen_height - local_quartz.max_y(),
+        width: local_quartz.width,
+        height: local_quartz.height,
+    }
+}
+
+/// Places a display-local Quartz selection rect into global Quartz coordinates.
+pub fn local_quartz_to_global_quartz(local_rect: ScreenRect, display_frame: ScreenRect) -> ScreenRect {
+    ScreenRect {
+        x: display_frame.x + local_rect.x,
+        y: display_frame.y + local_rect.y,
+        width: local_rect.width,
+        height: local_rect.height,
+    }
+}
+
+/// Converts a global Quartz rect to display-local Quartz coordinates.
+pub fn global_quartz_to_local_quartz(global_rect: ScreenRect, display_frame: ScreenRect) -> ScreenRect {
+    ScreenRect {
+        x: global_rect.x - display_frame.x,
+        y: global_rect.y - display_frame.y,
+        width: global_rect.width,
+        height: global_rect.height,
+    }
+}
+
+/// Converts a point-space selection rect to pixel dimensions using Retina backing scale.
+pub fn rect_pixel_dimensions(rect: ScreenRect, backing_scale: f64) -> VideoDimensions {
+    let scale = if std.f64.is_finite(backing_scale) && backing_scale > 0.0 {
+        backing_scale
+    } else {
+        1.0
+    }
+    let w = if rect.width > 0.0 { (rect.width * scale).to_u64() } else { 0 }
+    let h = if rect.height > 0.0 { (rect.height * scale).to_u64() } else { 0 }
+    VideoDimensions { width: w, height: h }
+}
+
+// ============================================================================
+// Region Selection Constants, Presets & Geometry Math
+// ============================================================================
+
+pub const REGION_MIN_SIZE: f64 = 64.0
+pub const REGION_HANDLE_HIT_SIZE: f64 = 14.0
+pub const REGION_REDRAW_THRESHOLD: f64 = 8.0
+pub const REGION_NUDGE_FINE: f64 = 1.0
+pub const REGION_NUDGE_COARSE: f64 = 10.0
+pub const REGION_SHIFT_RATIO: f64 = 16.0 / 9.0
+pub const REGION_READOUT_MARGIN: f64 = 8.0
+pub const REGION_ACTION_BAR_MARGIN: f64 = 12.0
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum RegionAspectPreset {
+    Free,
+    Ratio16x9,
+    Ratio4x3,
+    Square,
+}
+
+pub fn RegionAspectPreset.title(p: RegionAspectPreset) -> str {
+    match p {
+        .Free => "Free",
+        .Ratio16x9 => "16:9",
+        .Ratio4x3 => "4:3",
+        .Square => "1:1",
+    }
+}
+
+pub fn RegionAspectPreset.ratio(p: RegionAspectPreset) -> Option<f64> {
+    match p {
+        .Free => .None,
+        .Ratio16x9 => .Some(16.0 / 9.0),
+        .Ratio4x3 => .Some(4.0 / 3.0),
+        .Square => .Some(1.0),
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum RegionHandle {
+    BottomLeft,
+    BottomRight,
+    TopLeft,
+    TopRight,
+    Left,
+    Right,
+    Top,
+    Bottom,
+    Move,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum NudgeDirection {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum RegionPhase {
+    Idle,
+    Drawing,
+    Adjusting,
+    Committed,
+    Cancelled,
+}
+
+priv fn region_clamp(v: f64, lo: f64, hi: f64) -> f64 {
+    if hi < lo {
+        lo
+    } else {
+        std.f64.clamp(v, lo, hi)
+    }
+}
+
+priv fn region_hypot(dx: f64, dy: f64) -> f64 {
+    std.f64.sqrt(dx * dx + dy * dy)
+}
+
+/// Reshapes an existing selection around its center to match `ratio`,
+/// clamped inside `bounds` and respecting `min_size`.
+pub fn region_apply_aspect_ratio(
+    rect: ScreenRect,
+    ratio: f64,
+    bounds: ScreenRect,
+    min_size: f64,
+) -> ScreenRect {
+    let min_h = std.f64.max(min_size, min_size / ratio)
+    let w = rect.width
+    let h = w / ratio
+    if h > bounds.height {
+        h = bounds.height
+        w = h * ratio
+    }
+    if w > bounds.width {
+        w = bounds.width
+        h = w / ratio
+    }
+    if h < min_h {
+        h = std.f64.min(min_h, bounds.height)
+        w = std.f64.min(h * ratio, bounds.width)
+        h = w / ratio
+    }
+    let ox = region_clamp(rect.mid_x() - w * 0.5, bounds.min_x(), bounds.max_x() - w)
+    let oy = region_clamp(rect.mid_y() - h * 0.5, bounds.min_y(), bounds.max_y() - h)
+    ScreenRect { x: ox, y: oy, width: w, height: h }
+}
+
+/// Builds a ratio-locked rect between `anchor` and `current` using the dominant drag axis.
+pub fn region_aspect_rect_unbounded(anchor: ScreenPoint, current: ScreenPoint, ratio: f64) -> ScreenRect {
+    let dx = current.x - anchor.x
+    let dy = current.y - anchor.y
+    let w = std.f64.abs(dx)
+    let h = std.f64.abs(dy)
+    if w / ratio >= h {
+        h = w / ratio
+    } else {
+        w = h * ratio
+    }
+    ScreenRect {
+        x: if dx < 0.0 { anchor.x - w } else { anchor.x },
+        y: if dy < 0.0 { anchor.y - h } else { anchor.y },
+        width: w,
+        height: h,
+    }
+}
+
+/// Builds a ratio-locked rect between `anchor` and `current` clamped cleanly inside `bounds`.
+pub fn region_aspect_rect_in_bounds(
+    anchor: ScreenPoint,
+    current: ScreenPoint,
+    bounds: ScreenRect,
+    ratio: f64,
+    min_size: f64,
+) -> ScreenRect {
+    let raw = region_aspect_rect_unbounded(anchor, current, ratio)
+    let min_h = std.f64.max(min_size, min_size / ratio)
+    let h = std.f64.max(raw.height, min_h)
+    let w = h * ratio
+
+    let avail_w = if current.x < anchor.x {
+        anchor.x - bounds.min_x()
+    } else {
+        bounds.max_x() - anchor.x
+    }
+    let avail_h = if current.y < anchor.y {
+        anchor.y - bounds.min_y()
+    } else {
+        bounds.max_y() - anchor.y
+    }
+    let sx = std.f64.max(0.0, avail_w) / std.f64.max(w, 1.0)
+    let sy = std.f64.max(0.0, avail_h) / std.f64.max(h, 1.0)
+    let scale = std.f64.min(1.0, std.f64.min(sx, sy))
+    let fw = w * scale
+    let fh = h * scale
+
+    ScreenRect {
+        x: if current.x < anchor.x { anchor.x - fw } else { anchor.x },
+        y: if current.y < anchor.y { anchor.y - fh } else { anchor.y },
+        width: fw,
+        height: fh,
+    }
+}
+
+/// Hit-tests the 8 resize handles (4 corners, 4 mid-edges) and the interior move body.
+pub fn region_hit_handle(point: ScreenPoint, rect: ScreenRect, hit_size: f64) -> Option<RegionHandle> {
+    let eff = std.f64.max(0.0, std.f64.min(hit_size, std.f64.min(rect.width / 3.0, rect.height / 3.0)))
+    let expanded = ScreenRect {
+        x: rect.x - eff,
+        y: rect.y - eff,
+        width: rect.width + eff * 2.0,
+        height: rect.height + eff * 2.0,
+    }
+    if !expanded.contains_point(point) {
+        return .None
+    }
+    let near_left = std.f64.abs(point.x - rect.min_x()) <= eff
+    let near_right = std.f64.abs(point.x - rect.max_x()) <= eff
+    let near_bottom = std.f64.abs(point.y - rect.min_y()) <= eff
+    let near_top = std.f64.abs(point.y - rect.max_y()) <= eff
+
+    if near_left && near_bottom { return .Some(.BottomLeft) }
+    if near_right && near_bottom { return .Some(.BottomRight) }
+    if near_left && near_top { return .Some(.TopLeft) }
+    if near_right && near_top { return .Some(.TopRight) }
+    if near_left && !near_right && !near_bottom && !near_top { return .Some(.Left) }
+    if near_right && !near_left && !near_bottom && !near_top { return .Some(.Right) }
+    if near_bottom && !near_left && !near_right && !near_top { return .Some(.Bottom) }
+    if near_top && !near_left && !near_right && !near_bottom { return .Some(.Top) }
+    if rect.contains_point(point) { .Some(.Move) } else { .None }
+}
+
+/// Nudges a selection by `(dx, dy)` while keeping it entirely within `bounds`.
+pub fn region_nudge(rect: ScreenRect, dx: f64, dy: f64, bounds: ScreenRect) -> ScreenRect {
+    let nx = region_clamp(rect.x + dx, bounds.min_x(), std.f64.max(bounds.min_x(), bounds.max_x() - rect.width))
+    let ny = region_clamp(rect.y + dy, bounds.min_y(), std.f64.max(bounds.min_y(), bounds.max_y() - rect.height))
+    ScreenRect { x: nx, y: ny, width: rect.width, height: rect.height }
+}
+
+priv fn region_constrained_coord(
+    desired: f64,
+    anchor: f64,
+    original: f64,
+    min_bound: f64,
+    max_bound: f64,
+    min_extent: f64,
+) -> f64 {
+    let low_space = std.f64.max(0.0, anchor - min_bound)
+    let high_space = std.f64.max(0.0, max_bound - anchor)
+    let original_low = original < anchor
+    let wants_low = if desired == anchor { original_low } else { desired < anchor }
+    let low_has_room = if min_extent > 0.0 { low_space >= min_extent } else { low_space > 0.0 }
+    let high_has_room = if min_extent > 0.0 { high_space >= min_extent } else { high_space > 0.0 }
+    let fallback_step = std.f64.max(min_extent, 1.0)
+
+    if wants_low {
+        if low_has_room {
+            if desired < anchor { desired } else { anchor - fallback_step }
+        } else if high_space > low_space {
+            anchor + fallback_step
+        } else {
+            if desired < anchor { desired } else { anchor - fallback_step }
+        }
+    } else {
+        if high_has_room {
+            if desired > anchor { desired } else { anchor + fallback_step }
+        } else if low_space > high_space {
+            anchor - fallback_step
+        } else {
+            if desired > anchor { desired } else { anchor + fallback_step }
+        }
+    }
+}
+
+priv fn region_ratio_locked_edge(
+    rect: ScreenRect,
+    handle: RegionHandle,
+    dx: f64,
+    dy: f64,
+    bounds: ScreenRect,
+    min_size: f64,
+    ratio: f64,
+) -> ScreenRect {
+    let min_h = std.f64.max(min_size, min_size / ratio)
+    let min_w = min_h * ratio
+    match handle {
+        .Left => {
+            let max_w = std.f64.min(rect.max_x() - bounds.min_x(), bounds.height * ratio)
+            let w = region_clamp(rect.width - dx, min_w, std.f64.max(min_w, max_w))
+            let h = w / ratio
+            let y = region_clamp(rect.mid_y() - h * 0.5, bounds.min_y(), bounds.max_y() - h)
+            ScreenRect { x: rect.max_x() - w, y, width: w, height: h }
+        },
+        .Right => {
+            let max_w = std.f64.min(bounds.max_x() - rect.min_x(), bounds.height * ratio)
+            let w = region_clamp(rect.width + dx, min_w, std.f64.max(min_w, max_w))
+            let h = w / ratio
+            let y = region_clamp(rect.mid_y() - h * 0.5, bounds.min_y(), bounds.max_y() - h)
+            ScreenRect { x: rect.min_x(), y, width: w, height: h }
+        },
+        .Bottom => {
+            let max_h = std.f64.min(rect.max_y() - bounds.min_y(), bounds.width / ratio)
+            let h = region_clamp(rect.height - dy, min_h, std.f64.max(min_h, max_h))
+            let w = h * ratio
+            let x = region_clamp(rect.mid_x() - w * 0.5, bounds.min_x(), bounds.max_x() - w)
+            ScreenRect { x, y: rect.max_y() - h, width: w, height: h }
+        },
+        .Top => {
+            let max_h = std.f64.min(bounds.max_y() - rect.min_y(), bounds.width / ratio)
+            let h = region_clamp(rect.height + dy, min_h, std.f64.max(min_h, max_h))
+            let w = h * ratio
+            let x = region_clamp(rect.mid_x() - w * 0.5, bounds.min_x(), bounds.max_x() - w)
+            ScreenRect { x, y: rect.min_y(), width: w, height: h }
+        },
+        _ => rect,
+    }
+}
+
+priv fn region_ratio_locked_adjust(
+    rect: ScreenRect,
+    handle: RegionHandle,
+    dx: f64,
+    dy: f64,
+    bounds: ScreenRect,
+    min_size: f64,
+    ratio: f64,
+) -> ScreenRect {
+    if handle is .Left | .Right | .Top | .Bottom {
+        return region_ratio_locked_edge(rect, handle, dx, dy, bounds, min_size, ratio)
+    }
+    let (anchor, orig) = match handle {
+        .BottomLeft => (
+            ScreenPoint { x: rect.max_x(), y: rect.max_y() },
+            ScreenPoint { x: rect.min_x(), y: rect.min_y() },
+        ),
+        .BottomRight => (
+            ScreenPoint { x: rect.min_x(), y: rect.max_y() },
+            ScreenPoint { x: rect.max_x(), y: rect.min_y() },
+        ),
+        .TopLeft => (
+            ScreenPoint { x: rect.max_x(), y: rect.min_y() },
+            ScreenPoint { x: rect.min_x(), y: rect.max_y() },
+        ),
+        .TopRight => (
+            ScreenPoint { x: rect.min_x(), y: rect.min_y() },
+            ScreenPoint { x: rect.max_x(), y: rect.max_y() },
+        ),
+        _ => { return rect },
+    }
+    let min_h = std.f64.max(min_size, min_size / ratio)
+    let min_w = min_h * ratio
+    let cur = ScreenPoint {
+        x: region_constrained_coord(orig.x + dx, anchor.x, orig.x, bounds.min_x(), bounds.max_x(), min_w),
+        y: region_constrained_coord(orig.y + dy, anchor.y, orig.y, bounds.min_y(), bounds.max_y(), min_h),
+    }
+    region_aspect_rect_in_bounds(anchor, cur, bounds, ratio, min_size)
+}
+
+/// Applies a move or 8-handle resize delta to `rect`, keeping it at least
+/// `min_size` on each axis and clamped within `bounds`.
+pub fn region_adjust(
+    rect: ScreenRect,
+    handle: RegionHandle,
+    dx: f64,
+    dy: f64,
+    bounds: ScreenRect,
+    min_size: f64,
+    locked_ratio: Option<f64>,
+) -> ScreenRect {
+    if handle == .Move {
+        let moved = rect.offset_by(dx, dy).standardized()
+        let w = std.f64.min(std.f64.max(min_size, moved.width), bounds.width)
+        let h = std.f64.min(std.f64.max(min_size, moved.height), bounds.height)
+        let x = region_clamp(moved.min_x(), bounds.min_x(), bounds.max_x() - w)
+        let y = region_clamp(moved.min_y(), bounds.min_y(), bounds.max_y() - h)
+        return ScreenRect { x, y, width: w, height: h }
+    }
+    if locked_ratio is .Some(ratio) {
+        return region_ratio_locked_adjust(rect, handle, dx, dy, bounds, min_size, ratio)
+    }
+
+    let x0 = rect.min_x()
+    let x1 = rect.max_x()
+    let y0 = rect.min_y()
+    let y1 = rect.max_y()
+
+    match handle {
+        .BottomLeft => {
+            x0 = std.f64.max(bounds.min_x(), std.f64.min(rect.min_x() + dx, std.f64.max(bounds.min_x(), x1 - min_size)))
+            y0 = std.f64.max(bounds.min_y(), std.f64.min(rect.min_y() + dy, std.f64.max(bounds.min_y(), y1 - min_size)))
+        },
+        .BottomRight => {
+            x1 = std.f64.min(bounds.max_x(), std.f64.max(rect.max_x() + dx, std.f64.min(bounds.max_x(), x0 + min_size)))
+            y0 = std.f64.max(bounds.min_y(), std.f64.min(rect.min_y() + dy, std.f64.max(bounds.min_y(), y1 - min_size)))
+        },
+        .TopLeft => {
+            x0 = std.f64.max(bounds.min_x(), std.f64.min(rect.min_x() + dx, std.f64.max(bounds.min_x(), x1 - min_size)))
+            y1 = std.f64.min(bounds.max_y(), std.f64.max(rect.max_y() + dy, std.f64.min(bounds.max_y(), y0 + min_size)))
+        },
+        .TopRight => {
+            x1 = std.f64.min(bounds.max_x(), std.f64.max(rect.max_x() + dx, std.f64.min(bounds.max_x(), x0 + min_size)))
+            y1 = std.f64.min(bounds.max_y(), std.f64.max(rect.max_y() + dy, std.f64.min(bounds.max_y(), y0 + min_size)))
+        },
+        .Left => {
+            x0 = std.f64.max(bounds.min_x(), std.f64.min(rect.min_x() + dx, std.f64.max(bounds.min_x(), x1 - min_size)))
+        },
+        .Right => {
+            x1 = std.f64.min(bounds.max_x(), std.f64.max(rect.max_x() + dx, std.f64.min(bounds.max_x(), x0 + min_size)))
+        },
+        .Bottom => {
+            y0 = std.f64.max(bounds.min_y(), std.f64.min(rect.min_y() + dy, std.f64.max(bounds.min_y(), y1 - min_size)))
+        },
+        .Top => {
+            y1 = std.f64.min(bounds.max_y(), std.f64.max(rect.max_y() + dy, std.f64.min(bounds.max_y(), y0 + min_size)))
+        },
+        .Move => {},
+    }
+    ScreenRect { x: x0, y: y0, width: x1 - x0, height: y1 - y0 }
+}
+
+// ============================================================================
+// Live Pixel Readout & Floating Chrome Layout
+// ============================================================================
+
+pub fn region_pixel_readout(
+    rect: ScreenRect,
+    backing_scale: f64,
+    resolution: VideoResolution,
+    codec: VideoCodec,
+    ratio_tag: Option<str>,
+) -> str {
+    let raw = rect_pixel_dimensions(rect, backing_scale)
+    let dims = compute_output_dimensions(raw.width, raw.height, resolution, codec)
+    let base = "${dims.width} × ${dims.height} px"
+    match ratio_tag {
+        .Some(tag) => "$base  $tag",
+        .None => base,
+    }
+}
+
+pub fn region_readout_origin(rect: ScreenRect, label_size: ScreenSize, bounds: ScreenRect) -> ScreenPoint {
+    let above = rect.max_y() + REGION_READOUT_MARGIN
+    let fits_above = above + label_size.height <= bounds.max_y()
+    let y = if fits_above {
+        above
+    } else {
+        std.f64.max(bounds.min_y(), rect.max_y() - label_size.height - REGION_READOUT_MARGIN)
+    }
+    let x = region_clamp(
+        rect.mid_x() - label_size.width * 0.5,
+        bounds.min_x(),
+        std.f64.max(bounds.min_x(), bounds.max_x() - label_size.width),
+    )
+    ScreenPoint { x, y }
+}
+
+pub fn region_action_bar_frame(selection: ScreenRect, bar_size: ScreenSize, bounds: ScreenRect) -> ScreenRect {
+    let min_x = bounds.min_x() + REGION_ACTION_BAR_MARGIN
+    let max_x = std.f64.max(min_x, bounds.max_x() - bar_size.width - REGION_ACTION_BAR_MARGIN)
+    let x = region_clamp(selection.mid_x() - bar_size.width * 0.5, min_x, max_x)
+
+    let below_y = selection.min_y() - REGION_ACTION_BAR_MARGIN - bar_size.height
+    let above_y = selection.max_y() + REGION_ACTION_BAR_MARGIN
+    let y = if below_y >= bounds.min_y() + REGION_ACTION_BAR_MARGIN {
+        below_y
+    } else if above_y + bar_size.height <= bounds.max_y() - REGION_ACTION_BAR_MARGIN {
+        above_y
+    } else {
+        region_clamp(
+            selection.min_y() + REGION_ACTION_BAR_MARGIN,
+            bounds.min_y() + REGION_ACTION_BAR_MARGIN,
+            std.f64.max(bounds.min_y() + REGION_ACTION_BAR_MARGIN, bounds.max_y() - bar_size.height - REGION_ACTION_BAR_MARGIN),
+        )
+    }
+    ScreenRect { x, y, width: bar_size.width, height: bar_size.height }
+}
+
+// ============================================================================
+// Interactive Region Selection State Machine
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct RegionSelectionState {
+    pub bounds: ScreenRect,
+    pub backing_scale: f64,
+    pub min_size: f64 = 64.0,
+    pub phase: RegionPhase = .Idle,
+    pub selection: Option<ScreenRect> = .None,
+    pub preset: RegionAspectPreset = .Free,
+    pub is_ratio_locked: bool = false,
+    pub is_space_pressed: bool = false,
+    pub is_shift_pressed: bool = false,
+    priv draw_anchor: Option<ScreenPoint> = .None,
+    priv active_handle: Option<RegionHandle> = .None,
+    priv handle_drag_origin: Option<ScreenPoint> = .None,
+    priv rect_at_drag_start: Option<ScreenRect> = .None,
+    priv pending_redraw_origin: Option<ScreenPoint> = .None,
+    priv last_drag_point: Option<ScreenPoint> = .None,
+}
+
+pub fn RegionSelectionState.new(bounds: ScreenRect, backing_scale: f64) -> RegionSelectionState {
+    RegionSelectionState {
+        bounds,
+        backing_scale: if std.f64.is_finite(backing_scale) && backing_scale > 0.0 { backing_scale } else { 1.0 },
+        min_size: REGION_MIN_SIZE,
+        phase: .Idle,
+        selection: .None,
+        preset: .Free,
+        is_ratio_locked: false,
+        is_space_pressed: false,
+        is_shift_pressed: false,
+        draw_anchor: .None,
+        active_handle: .None,
+        handle_drag_origin: .None,
+        rect_at_drag_start: .None,
+        pending_redraw_origin: .None,
+        last_drag_point: .None,
+    }
+}
+
+priv fn RegionSelectionState.effective_locked_ratio(s: RegionSelectionState, shift: bool) -> Option<f64> {
+    match s.preset.ratio() {
+        .Some(r) => .Some(r),
+        .None => if shift { .Some(REGION_SHIFT_RATIO) } else { .None },
+    }
+}
+
+priv fn RegionSelectionState.begin_fresh_draw(mut s: RegionSelectionState, pt: ScreenPoint) {
+    s.phase = .Drawing
+    s.draw_anchor = .Some(pt)
+    s.last_drag_point = .Some(pt)
+    s.selection = .None
+    s.active_handle = .None
+    s.handle_drag_origin = .None
+    s.rect_at_drag_start = .None
+}
+
+priv fn RegionSelectionState.apply_drag_to(mut s: RegionSelectionState, pt: ScreenPoint, shift: bool) {
+    let locked_ratio = s.effective_locked_ratio(shift)
+    let is_moving = match s.active_handle {
+        .Some(.Move) => true,
+        _ => false,
+    }
+    s.is_ratio_locked = locked_ratio.is_some() && !is_moving
+
+    match (s.active_handle, s.handle_drag_origin, s.rect_at_drag_start) {
+        (.Some(handle), .Some(origin), .Some(start_rect)) => {
+            s.selection = .Some(region_adjust(
+                start_rect,
+                handle,
+                pt.x - origin.x,
+                pt.y - origin.y,
+                s.bounds,
+                s.min_size,
+                locked_ratio,
+            ))
+            return
+        },
+        _ => {},
+    }
+
+    if s.draw_anchor is .Some(anchor) {
+        if locked_ratio is .Some(ratio) {
+            s.selection = .Some(region_aspect_rect_in_bounds(anchor, pt, s.bounds, ratio, 0.0))
+        } else {
+            let raw = ScreenRect {
+                x: std.f64.min(anchor.x, pt.x),
+                y: std.f64.min(anchor.y, pt.y),
+                width: std.f64.abs(pt.x - anchor.x),
+                height: std.f64.abs(pt.y - anchor.y),
+            }
+            s.selection = raw.intersection(s.bounds)
+        }
+    }
+}
+
+pub fn RegionSelectionState.pointer_down(
+    mut s: RegionSelectionState,
+    pt: ScreenPoint,
+    click_count: u32,
+    shift: bool,
+) {
+    s.is_shift_pressed = shift
+    s.is_ratio_locked = s.preset.ratio().is_some()
+    s.pending_redraw_origin = .None
+
+    if s.phase == .Adjusting {
+        if s.selection is .Some(rect) {
+            if click_count >= 2 && rect.contains_point(pt) {
+                let _ = s.commit()
+                return
+            }
+            if s.is_space_pressed {
+                s.active_handle = .Some(.Move)
+                s.handle_drag_origin = .Some(pt)
+                s.rect_at_drag_start = .Some(rect)
+                s.last_drag_point = .Some(pt)
+                return
+            }
+            if region_hit_handle(pt, rect, REGION_HANDLE_HIT_SIZE) is .Some(handle) {
+                s.active_handle = .Some(handle)
+                s.handle_drag_origin = .Some(pt)
+                s.rect_at_drag_start = .Some(rect)
+                s.last_drag_point = .Some(pt)
+                return
+            }
+            s.pending_redraw_origin = .Some(pt)
+            s.last_drag_point = .Some(pt)
+            return
+        }
+    }
+    s.begin_fresh_draw(pt)
+}
+
+pub fn RegionSelectionState.pointer_drag(mut s: RegionSelectionState, pt: ScreenPoint, shift: bool) {
+    s.is_shift_pressed = shift
+
+    if s.pending_redraw_origin is .Some(pending) {
+        let dist = region_hypot(pt.x - pending.x, pt.y - pending.y)
+        if dist < REGION_REDRAW_THRESHOLD {
+            s.last_drag_point = .Some(pt)
+            return
+        }
+        s.pending_redraw_origin = .None
+        s.begin_fresh_draw(pending)
+    }
+
+    if s.phase == .Drawing && s.is_space_pressed {
+        match (s.last_drag_point, s.draw_anchor) {
+            (.Some(prev), .Some(anchor)) => {
+                let dx = pt.x - prev.x
+                let dy = pt.y - prev.y
+                match s.selection {
+                    .Some(rect) => {
+                        let shifted = region_nudge(rect, dx, dy, s.bounds)
+                        let applied_dx = shifted.min_x() - rect.min_x()
+                        let applied_dy = shifted.min_y() - rect.min_y()
+                        s.draw_anchor = .Some(ScreenPoint { x: anchor.x + applied_dx, y: anchor.y + applied_dy })
+                        s.selection = .Some(shifted)
+                    },
+                    .None => {
+                        s.draw_anchor = .Some(ScreenPoint { x: anchor.x + dx, y: anchor.y + dy })
+                    },
+                }
+                s.last_drag_point = .Some(pt)
+                return
+            },
+            _ => {},
+        }
+    }
+
+    s.last_drag_point = .Some(pt)
+    s.apply_drag_to(pt, shift)
+}
+
+pub fn RegionSelectionState.pointer_up(mut s: RegionSelectionState) {
+    s.is_ratio_locked = s.preset.ratio().is_some()
+    s.last_drag_point = .None
+
+    if s.pending_redraw_origin.is_some() {
+        s.pending_redraw_origin = .None
+        return
+    }
+    if s.active_handle.is_some() {
+        s.active_handle = .None
+        s.handle_drag_origin = .None
+        s.rect_at_drag_start = .None
+        return
+    }
+
+    s.draw_anchor = .None
+    match s.selection {
+        .Some(rect) if rect.width >= s.min_size && rect.height >= s.min_size => {
+            s.phase = .Adjusting
+        },
+        _ => {
+            s.selection = .None
+            s.phase = .Idle
+        },
+    }
+}
+
+pub fn RegionSelectionState.set_space_pressed(mut s: RegionSelectionState, pressed: bool) {
+    s.is_space_pressed = pressed
+}
+
+pub fn RegionSelectionState.set_shift_pressed(mut s: RegionSelectionState, pressed: bool) {
+    s.is_shift_pressed = pressed
+    if s.last_drag_point is .Some(pt) {
+        if s.active_handle.is_some() || (s.draw_anchor.is_some() && s.selection.is_some()) {
+            s.apply_drag_to(pt, pressed)
+        }
+    }
+}
+
+pub fn RegionSelectionState.select_preset(mut s: RegionSelectionState, preset: RegionAspectPreset) {
+    s.preset = preset
+    match (preset.ratio(), s.selection) {
+        (.Some(ratio), .Some(rect)) => {
+            s.selection = .Some(region_apply_aspect_ratio(rect, ratio, s.bounds, s.min_size))
+            s.is_ratio_locked = true
+        },
+        (.Some(_), .None) => {
+            s.is_ratio_locked = true
+        },
+        (.None, _) => {
+            s.is_ratio_locked = false
+        },
+    }
+}
+
+pub fn RegionSelectionState.nudge(mut s: RegionSelectionState, dir: NudgeDirection, coarse: bool) -> bool {
+    if s.phase != .Adjusting {
+        return false
+    }
+    let .Some(rect) = s.selection else { return false }
+    let step = if coarse { REGION_NUDGE_COARSE } else { REGION_NUDGE_FINE }
+    let (dx, dy): (f64, f64) = match dir {
+        .Left => (-step, 0.0),
+        .Right => (step, 0.0),
+        .Up => (0.0, step),
+        .Down => (0.0, -step),
+    }
+    s.selection = .Some(region_nudge(rect, dx, dy, s.bounds))
+    true
+}
+
+pub fn RegionSelectionState.commit(mut s: RegionSelectionState) -> Option<ScreenRect> {
+    if s.phase != .Adjusting {
+        return .None
+    }
+    match s.selection {
+        .Some(rect) if rect.width >= s.min_size && rect.height >= s.min_size => {
+            s.phase = .Committed
+            .Some(rect)
+        },
+        _ => .None,
+    }
+}
+
+pub fn RegionSelectionState.cancel(mut s: RegionSelectionState) {
+    s.phase = .Cancelled
+    s.selection = .None
+    s.active_handle = .None
+    s.draw_anchor = .None
+    s.pending_redraw_origin = .None
+    s.last_drag_point = .None
+}
+
+pub fn RegionSelectionState.reset(mut s: RegionSelectionState) {
+    s.phase = .Idle
+    s.selection = .None
+    s.preset = .Free
+    s.is_ratio_locked = false
+    s.is_space_pressed = false
+    s.is_shift_pressed = false
+    s.draw_anchor = .None
+    s.active_handle = .None
+    s.handle_drag_origin = .None
+    s.rect_at_drag_start = .None
+    s.pending_redraw_origin = .None
+    s.last_drag_point = .None
+}
+
+pub fn RegionSelectionState.pixel_readout(
+    s: RegionSelectionState,
+    resolution: VideoResolution,
+    codec: VideoCodec,
+) -> Option<str> {
+    let .Some(rect) = s.selection else { return .None }
+    let ratio_tag: Option<str> = if s.is_ratio_locked {
+        if s.preset.ratio().is_some() {
+            .Some(s.preset.title())
+        } else {
+            .Some("16:9")
+        }
+    } else {
+        .None
+    }
+    .Some(region_pixel_readout(rect, s.backing_scale, resolution, codec, ratio_tag))
+}

@@ -1,0 +1,201 @@
+namespace reel_core
+
+test "localized collision-safe recording filenames for 12h and 24h clocks" {
+    let evening = LocalTimestamp { year: 2026, month: 10, day: 11, hour: 19, minute: 58, second: 7 }
+    assert format_recording_filename(evening, .Hour12, 1) == "Reel 2026-10-11 at 7.58.07 PM.mp4"
+    assert format_recording_filename(evening, .Hour24, 1) == "Reel 2026-10-11 at 19.58.07.mp4"
+    assert format_recording_filename(evening, .Hour24, 2) == "Reel 2026-10-11 at 19.58.07 (2).mp4"
+    assert format_recording_filename(evening, .Hour12, 3) == "Reel 2026-10-11 at 7.58.07 PM (3).mp4"
+
+    let midnight = LocalTimestamp { year: 2026, month: 1, day: 5, hour: 0, minute: 4, second: 9 }
+    assert format_recording_filename(midnight, .Hour12, 1) == "Reel 2026-01-05 at 12.04.09 AM.mp4"
+    assert format_recording_filename(midnight, .Hour24, 1) == "Reel 2026-01-05 at 00.04.09.mp4"
+
+    let noon = LocalTimestamp { year: 2026, month: 1, day: 5, hour: 12, minute: 0, second: 0 }
+    assert format_recording_filename(noon, .Hour12, 1) == "Reel 2026-01-05 at 12.00.00 PM.mp4"
+
+    let dir = "/Users/troy/Movies/Greendale Takes"
+    let taken1 = "/Users/troy/Movies/Greendale Takes/Reel 2026-10-11 at 7.58.07 PM.mp4"
+    let taken2 = "/Users/troy/Movies/Greendale Takes/Reel 2026-10-11 at 7.58.07 PM (2).mp4"
+    let picked = next_available_recording_path(dir, evening, .Hour12, { p => p == taken1 || p == taken2 })
+    assert picked == .Some("/Users/troy/Movies/Greendale Takes/Reel 2026-10-11 at 7.58.07 PM (3).mp4")
+}
+
+test "default movies reel folder resolution preserves stored choice on fallback" {
+    assert default_recordings_dir("/Users/troy") == "/Users/troy/Movies/Reel"
+    assert default_recordings_dir("/Users/troy/") == "/Users/troy/Movies/Reel"
+
+    let default_res = resolve_output_dir(.None, "/Users/troy", { _p => true })
+    assert default_res.effective_dir == "/Users/troy/Movies/Reel"
+    assert default_res.fallback_warning.is_none()
+
+    let unplugged = "/Volumes/GreendaleExternal/Takes"
+    let fallback_res = resolve_output_dir(.Some(unplugged.clone()), "/Users/troy", { _p => false })
+    assert fallback_res.effective_dir == "/Users/troy/Movies/Reel"
+    assert fallback_res.preserved_stored_dir == .Some(unplugged.clone())
+    assert fallback_res.fallback_warning == .Some("Configured folder \"Takes\" is unavailable. Saving to \"Reel\" instead.")
+
+    // Reconnecting the volume resolves directly back to the preserved folder.
+    let reconnected = resolve_output_dir(.Some(unplugged.clone()), "/Users/troy", { p => p == unplugged })
+    assert reconnected.effective_dir == unplugged
+    assert reconnected.fallback_warning.is_none()
+}
+
+test "recent recordings dedup cap unencoded paths prune missing and clear" {
+    assert decode_percent_encoded_path("/Users/troy/Movies/Reel/Reel%202026%20Study.mp4")
+        == "/Users/troy/Movies/Reel/Reel 2026 Study.mp4"
+
+    let raw: Vec<str> = [
+        "/Users/troy/Movies/Reel/Reel 1.mp4",
+        "/Users/troy/Movies/Reel/Reel%201.mp4",
+        "/Users/troy/Movies/Reel/Reel 2.mp4",
+        "/Users/troy/Movies/Reel/Reel 3.mp4",
+        "/Users/troy/Movies/Reel/Reel 2.mp4",
+        "/Users/troy/Movies/Reel/Reel 4.mp4",
+        "/Users/troy/Movies/Reel/Reel 5.mp4",
+        "/Users/troy/Movies/Reel/Reel 6.mp4",
+    ]
+    let norm = normalize_recent_recordings(raw, MAX_RECENT_RECORDINGS, { _p => false })
+    assert norm.len() == 5
+    assert norm[0] == "/Users/troy/Movies/Reel/Reel 1.mp4"
+    assert norm[1] == "/Users/troy/Movies/Reel/Reel 2.mp4"
+    assert norm[4] == "/Users/troy/Movies/Reel/Reel 5.mp4"
+
+    // Adding an existing item moves it to the front without duplicating.
+    let bumped = add_recent_recording(norm, "/Users/troy/Movies/Reel/Reel 3.mp4", MAX_RECENT_RECORDINGS)
+    assert bumped.len() == 5
+    assert bumped[0] == "/Users/troy/Movies/Reel/Reel 3.mp4"
+    assert bumped[1] == "/Users/troy/Movies/Reel/Reel 1.mp4"
+
+    // Prune missing files, remove single entry, and clear list.
+    let without_one = remove_recent_recording(bumped, "/Users/troy/Movies/Reel/Reel 3.mp4")
+    assert without_one.len() == 4
+    let pruned = prune_missing_recordings(bumped, { p => p.contains("Reel 1") || p.contains("Reel 3") })
+    assert pruned.len() == 2
+    assert clear_recent_recordings().is_empty()
+    assert format_byte_count(500) == "500 bytes"
+    assert format_byte_count(25000) == "25 KB"
+    assert format_byte_count(5000000) == "5 MB"
+    assert format_byte_count(1500000000) == "1.5 GB"
+}
+
+test "disk space preflight unknown capacity non-blocking and 10s low-space stop" {
+    let bitrate: u64 = 10000000
+    assert recording_bytes_per_second(bitrate) == 1375000
+    let required = preflight_required_bytes(bitrate)
+    assert required == 1375000 * 120
+
+    // Unknown capacity does not block preflight or polling.
+    assert check_disk_preflight(.None, bitrate, "/Users/troy/Movies/Reel") == .Allow
+    assert check_disk_poll(.None, bitrate) == .Continue
+
+    // Exact floor passes; 1 byte below blocks with actionable message.
+    assert check_disk_preflight(.Some(required), bitrate, "/Users/troy/Movies/Reel") == .Allow
+    match check_disk_preflight(.Some(required - 1), bitrate, "/Users/troy/Movies/Reel") {
+        .Block { message } => {
+            assert message.contains("/Users/troy/Movies/Reel")
+            assert message.contains("video quality")
+        },
+        .Allow => { assert false },
+    }
+
+    // Polling stops cleanly below 30s remaining, continues above.
+    assert check_disk_poll(.Some(1375000 * 60), bitrate) == .Continue
+    match check_disk_poll(.Some(1375000 * 10), bitrate) {
+        .StopCleanly { reason } => {
+            assert reason.contains("the disk is almost full")
+            assert reason.contains("MB")
+        },
+        .Continue => { assert false },
+    }
+    assert DISK_CRITICAL_STOP_SECONDS < DISK_PREFLIGHT_MIN_MINUTES * 60.0
+    assert DISK_POLL_INTERVAL_S == 10.0
+}
+
+test "discard trash confirmation threshold and finalization helpers" {
+    assert requires_discard_confirmation(false, 0.5)
+    assert requires_discard_confirmation(false, 25.0)
+    assert !requires_discard_confirmation(true, 0.0)
+    assert !requires_discard_confirmation(true, 10.0)
+    assert requires_discard_confirmation(true, 10.1)
+    assert !should_record_in_recents(true)
+    assert should_record_in_recents(false)
+
+    assert finalization_destination("/tmp/Greendale/take.mp4", .None) == "/tmp/Greendale/take.mp4"
+    assert finalization_destination("/tmp/Greendale/take.mp4", .Some("/Users/troy/Desktop/demo.mp4"))
+        == "/Users/troy/Desktop/demo.mp4"
+    assert export_temp_sibling_path("/tmp/Greendale/demo.mp4", "Troy") == "/tmp/Greendale/.demo-Troy.mp4"
+}
+
+test "rollback-safe file replacement planner handles direct swap rollback warning and failure" {
+    let temp = "/tmp/Greendale/.demo-Abed.mp4"
+    let out = "/tmp/Greendale/demo.mp4"
+
+    // No-op when already at final path.
+    assert plan_file_replacement(out, out, true, "t1") == .NoOp
+
+    // Direct move when destination does not exist.
+    let direct = plan_file_replacement(temp, out, false, "t1")
+    assert direct is .DirectMove { .. }
+    let direct_res = execute_replacement_plan(
+        direct,
+        { _p => false },
+        { (_f: str, _t: str) -> Option<str> => .None },
+        { _p => .None },
+    )
+    assert direct_res == .Committed
+
+    // Atomic swap succeeds cleanly.
+    let swap = plan_file_replacement(temp, out, true, "t1")
+    let swap_ok = execute_replacement_plan(
+        swap.clone(),
+        { _p => true },
+        { (_f: str, _t: str) -> Option<str> => .None },
+        { _p => .None },
+    )
+    assert swap_ok == .Committed
+
+    // Backup cleanup failure still reports committed with a warning.
+    let warn_res = execute_replacement_plan(
+        swap.clone(),
+        { _p => true },
+        { (_f: str, _t: str) -> Option<str> => .None },
+        { _p => .Some("permission denied") },
+    )
+    assert warn_res is .CommittedWithBackupWarning { .. }
+
+    // Failed move of temp into output triggers removal of partial output + backup restore.
+    let rollback_plan = plan_replacement_rollback(
+        out,
+        "/tmp/Greendale/.demo.mp4.reel-backup-t1",
+        RollbackProbe { destination_exists: true, backup_exists: true },
+    )
+    assert rollback_plan.len() == 2
+    assert rollback_plan[0] == .Remove { path: out.clone() }
+    assert rollback_plan[1] == .Move { from: "/tmp/Greendale/.demo.mp4.reel-backup-t1", to: out.clone() }
+
+    let rolled_back = execute_replacement_plan(
+        swap.clone(),
+        { _p => true },
+        { (from: str, _to: str) -> Option<str> => if from == temp { .Some("disk full") } else { .None } },
+        { _p => .None },
+    )
+    assert rolled_back == .RolledBack { commit_error: "disk full" }
+
+    // If restore also fails, RollbackFailed reports the preserved backup path.
+    let failed_restore = execute_replacement_plan(
+        swap,
+        { _p => true },
+        { (from: str, _to: str) -> Option<str> =>
+            if from == out {
+                .None
+            } else if from == temp {
+                .Some("disk full")
+            } else {
+                .Some("io error")
+            }
+        },
+        { _p => .None },
+    )
+    assert failed_restore is .RollbackFailed { .. }
+}
