@@ -23,6 +23,7 @@ Package {
                 "CoreAudio",
                 "AudioToolbox",
                 "CoreGraphics",
+                "CoreText",
                 "ImageIO",
                 "UniformTypeIdentifiers",
                 "ServiceManagement",

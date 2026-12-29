@@ -1,0 +1,307 @@
+namespace reel_mac
+
+test "decode_platform_event handles all event variants and errors" {
+    let e1 = decode_platform_event(std.bytes.of_str("{\"kind\":\"menu_action\",\"id\":\"record_greendale\"}"))?
+    assert e1 is .MenuAction { id } && id == "record_greendale"
+
+    let e2 = decode_platform_event(std.bytes.of_str("{\"kind\":\"status_left_click\"}"))?
+    assert e2 is .StatusLeftClick
+
+    let e3 = decode_platform_event(std.bytes.of_str("{\"kind\":\"perm_changed\",\"perm\":\"mic\",\"granted\":true}"))?
+    assert e3 is .PermChanged { perm, granted } && perm == "mic" && granted
+
+    let e4 = decode_platform_event(std.bytes.of_str("{\"kind\":\"stream_stopped\",\"handle\":7,\"error\":\"Study Room F closed\"}"))?
+    assert e4 is .StreamStopped { handle, error } && handle == 7u64 && error == "Study Room F closed"
+
+    let e5 = decode_platform_event(std.bytes.of_str("{\"kind\":\"audio_level\",\"handle\":3,\"rms\":0.42,\"peak\":0.85}"))?
+    assert e5 is .AudioLevel { handle, rms, peak } && handle == 3u64 && rms > 0.4f32 && peak > 0.8f32
+
+    let e6 = decode_platform_event(std.bytes.of_str("{\"kind\":\"camera_frame\",\"handle\":9,\"width\":1280,\"height\":720}"))?
+    assert e6 is .CameraFrameReady { handle, width, height } && handle == 9u64 && width == 1280u32 && height == 720u32
+
+    let e7 = decode_platform_event(std.bytes.of_str("{\"kind\":\"export_progress\",\"handle\":11,\"fraction\":0.5}"))?
+    assert e7 is .ExportProgress { handle, fraction } && handle == 11u64 && fraction == 0.5
+
+    let e8 = decode_platform_event(std.bytes.of_str("{\"kind\":\"export_done\",\"handle\":11,\"path\":\"/Users/troy/Movies/Reel/Greendale.mp4\"}"))?
+    assert e8 is .ExportDone { handle, path } && handle == 11u64 && path == "/Users/troy/Movies/Reel/Greendale.mp4"
+
+    let e9 = decode_platform_event(std.bytes.of_str("{\"kind\":\"export_failed\",\"handle\":11,\"message\":\"disk full\"}"))?
+    assert e9 is .ExportFailed { handle, message } && handle == 11u64 && message == "disk full"
+
+    let e10 = decode_platform_event(std.bytes.of_str("{\"kind\":\"export_cancelled\",\"handle\":11}"))?
+    assert e10 is .ExportCancelled { handle } && handle == 11u64
+
+    let e11 = decode_platform_event(std.bytes.of_str("{\"kind\":\"future_event\"}"))?
+    assert e11 is .Unknown { kind } && kind == "future_event"
+
+    let bad = try decode_platform_event(std.bytes.of_str("{not json"))
+    assert bad is .Err(.DecodeError { .. })
+}
+
+test "wire codecs round-trip menus, sources, bundle, recorder, player, and export plans" {
+    let menu: Vec<MenuItemSpec> = [
+        menu_item_shortcut("rec.start", "Record Greendale Tour", "r", 1179648u64),
+        menu_separator(),
+        menu_submenu("Recent Takes", [
+            MenuItemSpec { id: "recent.0", title: "Troy and Abed in the Morning.mp4", checked: true },
+        ]),
+    ]
+    let wire = encode_menu_wire(menu)
+    let decoded_menu = std.json.decode_bytes<Vec<MenuItemSpec>>(wire)?
+    assert decoded_menu.len() == 3u64
+    assert decoded_menu[0].id == "rec.start"
+    assert decoded_menu[1].separator
+    assert decoded_menu[2].submenu.len() == 1u64
+    assert decoded_menu[2].submenu[0].checked
+
+    let info_json = "{\"version\":\"0.8.0\",\"git_commit\":\"abc1234\",\"bundle_path\":\"/Applications/Reel.app\",\"bundle_id\":\"com.rselbach.reel\",\"uses_24h_clock\":true,\"reduce_motion\":false}"
+    let info = decode_bundle_info(std.bytes.of_str(info_json))?
+    assert info.version == "0.8.0"
+    assert info.git_commit == "abc1234"
+    assert info.uses_24h_clock
+    assert !info.reduce_motion
+
+    let src_json = "{\"displays\":[{\"id\":1,\"name\":\"Built-in Retina Display\",\"width\":3024,\"height\":1964,\"x\":0,\"y\":0,\"frame_w\":1512,\"frame_h\":982,\"scale\":2.0}],\"windows\":[{\"id\":42,\"title\":\"Greendale Course Catalog\",\"app_name\":\"Safari\",\"bundle_id\":\"com.apple.Safari\",\"pid\":512,\"layer\":0,\"x\":100,\"y\":120,\"w\":1200,\"h\":800,\"on_screen\":true}],\"audio_devices\":[{\"uid\":\"mic-troy\",\"name\":\"Troy's Studio Mic\",\"is_default\":true}],\"cameras\":[{\"uid\":\"cam-abed\",\"name\":\"Abed's FaceTime HD\",\"is_front\":true,\"is_default\":true}]}"
+    let catalog = decode_source_catalog(std.bytes.of_str(src_json))?
+    assert catalog.displays.len() == 1u64
+    assert catalog.displays[0].name == "Built-in Retina Display"
+    assert catalog.windows.len() == 1u64
+    assert catalog.windows[0].title == "Greendale Course Catalog"
+    assert catalog.audio_devices[0].is_default
+    assert catalog.cameras[0].is_front
+
+    let meta_json = "{\"duration_s\":36.5,\"width\":1920,\"height\":1080,\"fps\":60.0,\"has_audio\":true,\"cursor_samples\":[{\"t_s\":1.25,\"x\":0.4,\"y\":0.6,\"in_bounds\":true,\"buttons\":1}]}"
+    let meta = decode_player_meta(std.bytes.of_str(meta_json))?
+    assert meta.width == 1920u32
+    assert meta.height == 1080u32
+    assert meta.has_audio
+    assert meta.cursor_samples.len() == 1u64
+    assert meta.cursor_samples[0].in_bounds
+    assert meta.cursor_samples[0].buttons == 1u64
+
+    let rec = RecorderConfig {
+        mode: "window",
+        target_id: 42u32,
+        width: 1920u32,
+        height: 1080u32,
+        fps: 60u32,
+        codec: "hevc",
+        output_path: "/Users/annie/Movies/Reel/StudyGroup.mp4",
+        capture_system_audio: true,
+        capture_mic: true,
+        mic_uid: "mic-troy",
+        watermark_text: "Greendale Community College",
+    }
+    let rec_rt = std.json.decode<RecorderConfig>(std.json.encode(rec))?
+    assert rec_rt.codec == "hevc"
+    assert rec_rt.watermark_text == "Greendale Community College"
+
+    let plan = ExportPlanRequest {
+        source_path: "/Users/annie/Movies/Reel/StudyGroup.mp4",
+        output_path: "/Users/annie/Movies/Reel/StudyGroup-cut.mp4",
+        mode: "1080p",
+        kept_ranges: [[0.0, 5.0], [8.0, 14.0]],
+        zoom_spans: [ExportZoomSpan { out_start: 1.0, out_end: 4.0, src_start: 1.0, src_end: 4.0, src_at_start: 1.0, focus_x: 0.3, focus_y: 0.7, scale: 2.0, ramp_s: 0.45 }],
+    }
+    let plan_rt = std.json.decode<ExportPlanRequest>(std.json.encode(plan))?
+    assert plan_rt.mode == "1080p"
+    assert plan_rt.kept_ranges.len() == 2u64
+    assert plan_rt.zoom_spans.len() == 1u64
+}
+
+test "Platform.Fake covers status bar, permissions, xattrs, system ops, and events" {
+    provide { Platform.Fake } {
+        assert Platform.wake_fd() == 42i32
+        assert Platform.poll_event()?.is_none()
+
+        FakePlatformCtrl.push_event(PlatformEvent.StatusLeftClick)
+        FakePlatformCtrl.push_event(PlatformEvent.MenuAction { id: "open.picker" })
+        assert Platform.poll_event()? is .Some(.StatusLeftClick)
+        assert Platform.poll_event()? is .Some(.MenuAction { id }) && id == "open.picker"
+        assert Platform.poll_event()?.is_none()
+
+        Platform.status_init()?
+        Platform.status_set_state(.Recording, "00:42")?
+        Platform.status_set_menu([menu_item("stop", "Stop Recording")])?
+        Platform.app_set_menu([menu_submenu("Reel", [menu_item("about", "About Reel")])])?
+        Platform.play_sound(.Start)?
+        Platform.play_sound(.Stop)?
+
+        FakePlatformCtrl.set_permissions(false, true, .NotDetermined, .Denied)
+        assert !Platform.perm_screen_preflight()
+        assert Platform.probe_screen_sck()
+        assert Platform.perm_mic_status() == .NotDetermined
+        assert Platform.perm_cam_status() == .Denied
+        Platform.perm_request_mic()?
+        Platform.perm_request_cam()?
+        assert Platform.relaunch_self()
+
+        let edit_path = "/Users/jeff/Movies/Reel/GreendaleTour.mp4"
+        let attr = "com.rselbach.reel.edits"
+        assert Platform.xattr_get(edit_path, attr)?.is_none()
+        Platform.xattr_set(edit_path, attr, std.bytes.of_str("{\"version\":1}"))?
+        let .Some(got) = Platform.xattr_get(edit_path, attr)? else { assert false; return }
+        assert std.text.from_utf8(got)? == "{\"version\":1}"
+        Platform.xattr_remove(edit_path, attr)?
+        assert Platform.xattr_get(edit_path, attr)?.is_none()
+
+        FakePlatformCtrl.set_disk_free(.Some(5368709120u64))
+        assert Platform.disk_free_bytes("/Users/jeff/Movies/Reel") == .Some(5368709120u64)
+        assert Platform.launch_at_login_status() == .NotRegistered
+        Platform.launch_at_login_set(true)?
+        assert Platform.launch_at_login_status() == .Enabled
+
+        Platform.trash_file(edit_path)?
+        Platform.share_file(0u64, edit_path)?
+        assert Platform.check_updates()
+
+        FakePlatformCtrl.set_bundle_info(BundleInfo { version: "0.8.0", git_commit: "dean001", uses_24h_clock: true })
+        let b = Platform.bundle_info()?
+        assert b.git_commit == "dean001"
+
+        let snap = FakePlatformCtrl.snapshot()
+        assert snap.status_inited
+        assert snap.status_state == .Recording
+        assert snap.status_title == "00:42"
+        assert snap.played_sounds.len() == 2u64
+        assert snap.mic_requests == 1u64
+        assert snap.cam_requests == 1u64
+        assert snap.relaunch_calls == 1u64
+        assert snap.trashed_files.len() == 1u64
+        assert snap.shared_files.len() == 1u64
+        assert snap.update_checks == 1u64
+    }
+}
+
+test "Platform.Fake covers sources, meter, camera, recorder, player, export, and desktop" {
+    provide { Platform.Fake } {
+        FakePlatformCtrl.set_sources(SourceCatalog {
+            displays: [DisplayDesc { id: 1u32, name: "Greendale Lab Display", width: 2560u32, height: 1440u32, scale: 2.0 }],
+            windows: [WindowDesc { id: 77u32, title: "Paintball Rules", app_name: "Notes", pid: 900i32 }],
+            audio_devices: [AudioDeviceDesc { uid: "mic-britta", name: "Britta's Mic", is_default: true }],
+            cameras: [CameraDeviceDesc { uid: "cam-shirley", name: "Shirley's Webcam", is_front: true, is_default: true }],
+        })
+        let cat = Platform.enum_sources()?
+        assert cat.displays.len() == 1u64
+        let thumb = Platform.capture_thumbnail(true, 1u32, 320u32, 180u32)?
+        assert thumb.bytes.len() == thumb.width.to_u64() * thumb.height.to_u64() * 4u64
+
+        let mh = Platform.meter_start("mic-britta")?
+        Platform.meter_stop(mh)?
+        assert (try Platform.meter_stop(mh)) is .Err(.InvalidHandle)
+
+        let ch = Platform.camera_start("cam-shirley")?
+        assert Platform.camera_copy_frame(ch)?.is_none()
+        FakePlatformCtrl.set_camera_frame(.Some(ImageFrame { width: 2u32, height: 2u32, bytes: Vec.filled<u8>(16u64, 0xCCu8) }))
+        let .Some(cf) = Platform.camera_copy_frame(ch)? else { assert false; return }
+        assert cf.width == 2u32 && cf.bytes.len() == 16u64
+        Platform.camera_stop(ch)?
+
+        let rh = Platform.recorder_start(RecorderConfig { output_path: "/Users/troy/Movies/Reel/Take1.mp4" })?
+        Platform.recorder_set_paused(rh, true)?
+        Platform.recorder_set_paused(rh, false)?
+        Platform.recorder_update_camera(rh, CameraOverlayUpdate { norm_x: 0.9, norm_y: 0.1, size_px: 200.0, shape: 1u32, visible: true })?
+        Platform.recorder_push_cursor(rh, CursorSampleRecord { t_s: 2.5, x: 0.5, y: 0.5, in_bounds: true, buttons: 1u64 })?
+        let saved = Platform.recorder_stop(rh, false)?
+        assert saved == .Some("/Users/troy/Movies/Reel/Take1.mp4")
+
+        let rh2 = Platform.recorder_start(RecorderConfig { output_path: "/Users/troy/Movies/Reel/DiscardMe.mp4" })?
+        assert Platform.recorder_stop(rh2, true)?.is_none()
+        Platform.mix_audio("/tmp/in.mp4", "/tmp/out.mp4", 1.0f32, 0.8f32)?
+
+        FakePlatformCtrl.set_player_meta(PlayerMeta { duration_s: 24.0, width: 1920u32, height: 1080u32, fps: 60.0, has_audio: true })
+        let opened = Platform.player_open("/Users/troy/Movies/Reel/Take1.mp4")?
+        assert opened.meta.duration_s == 24.0
+        let frame = Platform.player_seek_and_frame(opened.handle, 3.0, full_frame_crop())?
+        assert frame.bytes.len() == frame.width.to_u64() * frame.height.to_u64() * 4u64
+        Platform.player_set_audio(opened.handle, PlayerAudioState { playing: true, rate: 2.0f32, volume: 0.75f32, muted: false, seek_t_s: 3.0 })?
+        Platform.player_close(opened.handle)?
+        assert (try Platform.player_close(opened.handle)) is .Err(.InvalidHandle)
+
+        let eh = Platform.export_start(ExportPlanRequest { source_path: "/tmp/in.mp4", output_path: "/tmp/out.gif", mode: "gif" })?
+        Platform.export_cancel(eh)?
+        Platform.export_close(eh)?
+        assert (try Platform.export_cancel(eh)) is .Err(.InvalidHandle)
+
+        FakePlatformCtrl.set_next_open_reply(.Some(["/Users/troy/Movies/Reel"]))
+        assert Platform.open_files(ui.desktop.OpenFileOptions {})? == .Some(["/Users/troy/Movies/Reel"])
+        FakePlatformCtrl.set_next_save_reply(.Some("/Users/troy/Movies/Reel/Export.mp4"))
+        assert Platform.save_file(ui.desktop.SaveFileOptions {})? == .Some("/Users/troy/Movies/Reel/Export.mp4")
+        Platform.open_url("https://greendale.example/reel")?
+        Platform.reveal_file("/Users/troy/Movies/Reel/Take1.mp4")?
+        Platform.clipboard_write_files(["/Users/troy/Movies/Reel/Take1.mp4"])?
+        Platform.clipboard_write_png([0x89u8, 0x50u8, 0x4Eu8, 0x47u8])?
+        Platform.notify(ui.desktop.Notification { title: "Reel", body: "Saved Troy's recording" })?
+        Platform.set_dock_badge(.Some("REC"))?
+
+        FakePlatformCtrl.set_next_error(.Some(PlatformError.Failed { message: "Pierce unplugged the mic" }))
+        assert (try Platform.trash_file("/tmp/none.mp4")) is .Err(.Failed { message }) && message == "Pierce unplugged the mic"
+
+        let snap = FakePlatformCtrl.snapshot()
+        assert snap.pushed_cursors.len() == 1u64
+        assert snap.mixed_pairs.len() == 1u64
+        assert snap.cancelled_exports.len() == 1u64
+        assert snap.opened_urls.len() == 1u64
+        assert snap.revealed_files.len() == 1u64
+        assert snap.clipboard_files.len() == 1u64
+        assert snap.clipboard_pngs.len() == 1u64
+        assert snap.notifications.len() == 1u64
+        assert snap.dock_badge == .Some("REC")
+    }
+}
+
+test "Platform.Live wake fd, version, and read-only permission/login queries" {
+    provide { std.sys.Host, MacBridge, ui.desktop.Host.Memory, Platform.Live } {
+        assert bridge_version() == 1u32
+        assert Platform.wake_fd() >= 0i32
+        assert Platform.poll_event()?.is_none()
+
+        let _screen = Platform.perm_screen_preflight()
+        let _mic = Platform.perm_mic_status()
+        let _cam = Platform.perm_cam_status()
+        let _login = Platform.launch_at_login_status()
+    }
+}
+
+test "Platform.Live bundle_info returns valid metadata" {
+    provide { std.sys.Host, MacBridge, ui.desktop.Host.Memory, Platform.Live } {
+        let info = Platform.bundle_info()?
+        assert !info.version.is_empty()
+    }
+}
+
+test "Platform.Live disk_free_bytes and TempDir xattr round-trip" {
+    provide { std.sys.Host, MacBridge, ui.desktop.Host.Memory, Platform.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("reel_mac_greendale_")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let free = Platform.disk_free_bytes(tmp.path())
+        assert free is .Some(bytes) && bytes > 0u64
+
+        let sample = std.path.join(tmp.path(), "greendale_take.mp4")
+        std.sys.Fs.write(sample, std.bytes.of_str("fake-mp4-for-troy-and-abed"))?
+
+        let attr = "com.rselbach.reel.edits"
+        assert Platform.xattr_get(sample, attr)?.is_none()
+
+        let payload = "{\"version\":1,\"clips\":[{\"start\":0.0,\"end\":10.0,\"deleted\":false}]}"
+        Platform.xattr_set(sample, attr, std.bytes.of_str(payload))?
+        let .Some(read_back) = Platform.xattr_get(sample, attr)? else { assert false; return }
+        assert std.text.from_utf8(read_back)? == payload
+
+        Platform.xattr_remove(sample, attr)?
+        assert Platform.xattr_get(sample, attr)?.is_none()
+        // Removing a non-existent xattr succeeds cleanly (ENOATTR treated as ok)
+        Platform.xattr_remove(sample, attr)?
+    }
+}
+
+test "Platform.Live invalid handles fail cleanly with InvalidHandle" {
+    provide { std.sys.Host, MacBridge, ui.desktop.Host.Memory, Platform.Live } {
+        assert (try Platform.meter_stop(MeterHandle { raw: 999999u64 })) is .Err(.InvalidHandle)
+        assert (try Platform.camera_stop(CameraHandle { raw: 999999u64 })) is .Err(.InvalidHandle)
+        assert (try Platform.recorder_set_paused(RecorderHandle { raw: 999999u64 }, true)) is .Err(.InvalidHandle)
+        assert (try Platform.player_close(PlayerHandle { raw: 999999u64 })) is .Err(.InvalidHandle)
+        assert (try Platform.export_cancel(ExportHandle { raw: 999999u64 })) is .Err(.InvalidHandle)
+    }
+}
