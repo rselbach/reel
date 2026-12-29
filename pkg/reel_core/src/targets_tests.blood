@@ -1,0 +1,194 @@
+namespace reel_core
+
+priv fn targets_test_make_display(id: u32, name: Option<str>, w: f64, h: f64) -> DisplayTarget {
+    DisplayTarget {
+        display_id: id,
+        localized_name: name.clone(),
+        point_width: w,
+        point_height: h,
+        pixel_width: (w * 2.0).to_u64(),
+        pixel_height: (h * 2.0).to_u64(),
+        backing_scale: 2.0,
+        frame: ScreenRect { x: 0.0, y: 0.0, width: w, height: h },
+    }
+}
+
+priv fn targets_test_make_window(id: u32, app: str, bundle: str, title: Option<str>) -> WindowTarget {
+    WindowTarget {
+        window_id: id,
+        app_name: app.clone(),
+        bundle_id: bundle.clone(),
+        title: title.clone(),
+        layer: 0,
+        is_on_screen: true,
+        frame: ScreenRect { x: 100.0, y: 100.0, width: 800.0, height: 600.0 },
+    }
+}
+
+test "display naming deduplicates with parenthesized ordinals and quick record labels" {
+    let single_names: Vec<Option<str>> = [.Some("Built-in Retina Display")]
+    let single_titles = format_display_titles(single_names)
+    assert single_titles.len() == 1
+    assert single_titles[0] == "Built-in Retina Display"
+    assert quick_record_display_label(single_titles, 0) == .Some("Record Entire Screen")
+    assert quick_record_display_label(single_titles, 1) == .None
+
+    let multi_names: Vec<Option<str>> = [
+        .Some("Built-in Retina Display"),
+        .Some("Greendale Studio Display"),
+        .Some("Greendale Studio Display"),
+        .None,
+    ]
+    let multi_titles = format_display_titles(multi_names)
+    assert multi_titles[0] == "Built-in Retina Display"
+    assert multi_titles[1] == "Greendale Studio Display (1)"
+    assert multi_titles[2] == "Greendale Studio Display (2)"
+    assert multi_titles[3] == "Display 4"
+    assert quick_record_display_label(multi_titles, 1) == .Some("Record Greendale Studio Display (1)")
+
+    assert display_resolution_badge(2560, 1440) == .Some("2560 × 1440")
+    assert display_resolution_badge(0, 1440).is_none()
+    assert last_area_label(1280.4, 720.6) == "Last Area (1280 × 721 px)"
+    assert last_area_subtitle(.Some("Study Room F Monitor")) == .Some("On Study Room F Monitor")
+    assert last_area_subtitle(.Some("   ")).is_none()
+}
+
+test "window filtering excludes reel system surfaces tiny and offscreen windows" {
+    let normal = targets_test_make_window(10, "Study Notes", "com.greendale.notes", .Some("Spanish 101"))
+    assert is_recordable_window(normal, "com.rselbach.reel")
+
+    let own_reel = targets_test_make_window(11, "Reel", "com.rselbach.reel", .Some("New Recording"))
+    assert !is_recordable_window(own_reel, "com.rselbach.reel")
+
+    let desktop = WindowTarget { layer: -2147483603, ..normal.clone() }
+    assert !is_recordable_window(desktop, "com.rselbach.reel")
+
+    let widget = WindowTarget { layer: -2147483601, ..normal.clone() }
+    assert !is_recordable_window(widget, "com.rselbach.reel")
+
+    let status_bar = WindowTarget { layer: 25, ..normal.clone() }
+    assert !is_recordable_window(status_bar, "com.rselbach.reel")
+
+    let tiny = WindowTarget { frame: ScreenRect { x: 0.0, y: 0.0, width: 100.0, height: 500.0 }, ..normal.clone() }
+    assert !is_recordable_window(tiny, "com.rselbach.reel")
+
+    let offscreen = WindowTarget { is_on_screen: false, ..normal.clone() }
+    assert !is_recordable_window(offscreen, "com.rselbach.reel")
+
+    let notif = targets_test_make_window(12, "Notification Center", "com.apple.notificationcenterui", .Some("Widget"))
+    assert !is_recordable_window(notif, "com.rselbach.reel")
+
+    let blank_system = targets_test_make_window(13, "", "", .None)
+    assert !is_recordable_window(blank_system, "com.rselbach.reel")
+}
+
+test "window app grouping case-insensitive search and auto-select" {
+    let windows: Vec<WindowTarget> = [
+        targets_test_make_window(201, "Greendale Browser", "com.greendale.browser", .Some("Troy Barnes Blog")),
+        targets_test_make_window(101, "Abed Films", "com.greendale.films", .Some("Inspector Spacetime")),
+        targets_test_make_window(202, "Greendale Browser", "com.greendale.browser", .Some("Annie's Checklist")),
+        targets_test_make_window(999, "Reel", "com.rselbach.reel", .Some("Settings")),
+    ]
+
+    let groups = group_windows_by_app(windows, "com.rselbach.reel")
+    assert groups.len() == 2
+    assert groups[0].app_name == "Abed Films"
+    assert groups[0].windows.len() == 1
+    assert groups[1].app_name == "Greendale Browser"
+    assert groups[1].windows.len() == 2
+    assert groups[1].windows[0].title == .Some("Annie's Checklist")
+    assert groups[1].windows[1].title == .Some("Troy Barnes Blog")
+
+    let filtered = filter_windows_by_search(windows, "SPACETIME")
+    assert filtered.len() == 1
+    assert filtered[0].window_id == 101
+
+    let ids: Vec<u32> = [201, 202]
+    assert selection_after_search(.None, ids, "browser") == .Some(201)
+    assert selection_after_search(.Some(999), ids, "browser") == .Some(201)
+    assert selection_after_search(.Some(202), ids, "browser") == .Some(202)
+    let empty_ids: Vec<u32> = []
+    assert selection_after_search(.Some(202), empty_ids, "chang").is_none()
+
+    assert should_clear_search_on_escape(true, "Troy")
+    assert !should_clear_search_on_escape(true, "")
+    assert !should_clear_search_on_escape(false, "Troy")
+}
+
+test "target revalidation order display window exact window app alone area and fallback" {
+    let displays: Vec<DisplayTarget> = [
+        targets_test_make_display(1, .Some("Built-in Retina Display"), 1512.0, 982.0),
+        targets_test_make_display(2, .Some("Study Room F Display"), 2560.0, 1440.0),
+    ]
+    let windows: Vec<WindowTarget> = [
+        targets_test_make_window(10, "Study Notes", "com.greendale.study", .Some("Spanish 101")),
+        targets_test_make_window(11, "Study Notes", "com.greendale.study", .Some("Biology 101")),
+        targets_test_make_window(20, "Dean Mail", "com.greendale.dean", .Some("Dalmatian Memo")),
+    ]
+
+    // 1. Display ID match & miss.
+    assert revalidate_remembered_target(.Display { display_id: 2 }, displays, windows) is .Resolved(.Display(_))
+    assert revalidate_remembered_target(.Display { display_id: 99 }, displays, windows) == .FallbackToPicker
+
+    // 2. Window app + title exact match.
+    let exact = revalidate_remembered_target(
+        .Window { bundle_id: "com.greendale.study", title: .Some("Biology 101") },
+        displays,
+        windows,
+    )
+    match exact {
+        .Resolved(.Window(w)) => { assert w.window_id == 11 },
+        _ => { assert false },
+    }
+
+    // 3. Window app alone when title changed and single window exists for that app.
+    let app_alone = revalidate_remembered_target(
+        .Window { bundle_id: "com.greendale.dean", title: .Some("Old Outdated Subject") },
+        displays,
+        windows,
+    )
+    match app_alone {
+        .Resolved(.Window(w)) => { assert w.window_id == 20 },
+        _ => { assert false },
+    }
+
+    // Ambiguous app-alone fallback (two windows of same app, neither matches title) -> picker.
+    assert revalidate_remembered_target(
+        .Window { bundle_id: "com.greendale.study", title: .Some("Anthropology 101") },
+        displays,
+        windows,
+    ) == .FallbackToPicker
+
+    // 4. Local area rect contained in display vs outside display.
+    let valid_area = RememberedTarget.Area {
+        display_id: 2,
+        rect: ScreenRect { x: 100.0, y: 200.0, width: 1280.0, height: 720.0 },
+    }
+    assert revalidate_remembered_target(valid_area, displays, windows) is .Resolved(.Area(_))
+
+    let out_of_bounds_area = RememberedTarget.Area {
+        display_id: 1,
+        rect: ScreenRect { x: 1000.0, y: 200.0, width: 1280.0, height: 720.0 },
+    }
+    assert revalidate_remembered_target(out_of_bounds_area, displays, windows) == .FallbackToPicker
+}
+
+test "thumbnail aspect-fit sizing batches and picker navigation" {
+    assert default_thumbnail_size(1920.0, 1080.0) == .Some(ThumbnailSize { width: 320, height: 180 })
+    assert default_thumbnail_size(1080.0, 1920.0) == .Some(ThumbnailSize { width: 101, height: 180 })
+    assert default_thumbnail_size(0.0, 1080.0).is_none()
+    assert default_thumbnail_size(1920.0, -5.0).is_none()
+    assert default_thumbnail_size(std.f64.NAN, 100.0).is_none()
+
+    let batches = thumbnail_load_batches(14, THUMBNAIL_MAX_CONCURRENT)
+    assert batches.len() == 3
+    assert batches[0] == ThumbnailBatch { start: 0, end: 6 }
+    assert batches[1] == ThumbnailBatch { start: 6, end: 12 }
+    assert batches[2] == ThumbnailBatch { start: 12, end: 14 }
+
+    assert picker_column_count(508.0, 160.0, 12.0) == 3
+    assert picker_next_index(.Some(0), .Right, 5, 3) == 1
+    assert picker_next_index(.Some(0), .Down, 5, 3) == 3
+    assert picker_next_index(.Some(4), .Down, 5, 3) == 4
+    assert picker_next_index(.Some(0), .Left, 5, 3) == 0
+}

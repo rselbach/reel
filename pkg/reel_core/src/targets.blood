@@ -1,0 +1,562 @@
+namespace reel_core
+
+// ============================================================================
+// Internal Helpers (prefixed to avoid namespace collisions)
+// ============================================================================
+
+priv fn target_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn target_cmp_ignore_case(a: str, b: str) -> Ordering {
+    let la = target_ascii_lower(a)
+    let lb = target_ascii_lower(b)
+    std.text.cmp(la, lb)
+}
+
+priv fn target_round_u64(x: f64) -> u64 {
+    if !std.f64.is_finite(x) || x <= 0.0 {
+        return 0
+    }
+    (x + 0.5).to_u64()
+}
+
+priv fn target_floor_u64(x: f64) -> u64 {
+    if !std.f64.is_finite(x) || x <= 0.0 {
+        return 0
+    }
+    x.to_u64()
+}
+
+// ============================================================================
+// Target Types & Remembered Target
+// ============================================================================
+
+pub const WINDOW_MIN_DIMENSION: f64 = 100.0
+pub const THUMBNAIL_MAX_WIDTH: u64 = 320
+pub const THUMBNAIL_MAX_HEIGHT: u64 = 180
+pub const THUMBNAIL_MAX_CONCURRENT: u64 = 6
+
+@derive(Eq, Show, std.Json)
+pub struct DisplayTarget {
+    pub display_id: u32,
+    pub localized_name: Option<str> = .None,
+    pub point_width: f64,
+    pub point_height: f64,
+    pub pixel_width: u64,
+    pub pixel_height: u64,
+    pub backing_scale: f64 = 2.0,
+    pub frame: ScreenRect,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WindowTarget {
+    pub window_id: u32,
+    pub app_name: str,
+    pub bundle_id: str,
+    pub title: Option<str> = .None,
+    pub layer: i64 = 0,
+    pub is_on_screen: bool = true,
+    pub frame: ScreenRect,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct AreaTarget {
+    pub display_id: u32,
+    pub rect: ScreenRect,
+}
+
+@derive(Eq, Show, std.Json)
+pub enum RecordingTarget {
+    Display(DisplayTarget),
+    Window(WindowTarget),
+    Area(AreaTarget),
+}
+
+/// Serializable target remembered across launches. Windows are stored by app
+/// bundle ID + title rather than ephemeral CGWindowID.
+@derive(Eq, Show, std.Json)
+pub enum RememberedTarget {
+    Display { display_id: u32 },
+    Window { bundle_id: str, title: Option<str> },
+    Area { display_id: u32, rect: ScreenRect },
+}
+
+pub fn RememberedTarget.from_recording_target(t: RecordingTarget) -> RememberedTarget {
+    match t {
+        .Display(d) => .Display { display_id: d.display_id },
+        .Window(w) => .Window { bundle_id: w.bundle_id.clone(), title: w.title.clone() },
+        .Area(a) => .Area { display_id: a.display_id, rect: a.rect },
+    }
+}
+
+// ============================================================================
+// Display Naming & Quick-Record Labels
+// ============================================================================
+
+/// Formats display names matching System Settings (e.g. "Built-in Retina Display"),
+/// appending "(1)" / "(2)" when two or more displays share the same name.
+/// Unnamed displays fall back to "Display" (single) or "Display 1", "Display 2".
+pub fn format_display_titles(names: [Option<str>]) -> Vec<str> {
+    let base: Vec<str> = []
+    let total = names.len()
+    for i in 0..total {
+        let label = match names[i] {
+            .Some(n) => {
+                let trimmed = n.trim()
+                if trimmed.is_empty() {
+                    if total == 1 { "Display" } else { "Display ${i + 1}" }
+                } else {
+                    move trimmed
+                }
+            },
+            .None => if total == 1 { "Display" } else { "Display ${i + 1}" },
+        }
+        base.push(move label)
+    }
+
+    let result: Vec<str> = []
+    for i in 0..base.len() {
+        let count: u64 = 0
+        let ordinal: u64 = 0
+        for j in 0..base.len() {
+            if base[j] == base[i] {
+                count = count + 1
+                if j <= i {
+                    ordinal = ordinal + 1
+                }
+            }
+        }
+        if count > 1 {
+            result.push("${base[i]} ($ordinal)")
+        } else {
+            result.push(base[i].clone())
+        }
+    }
+    result
+}
+
+/// Quick-record menu wording: "Record Entire Screen" when there is 1 display,
+/// or "Record <display name>" when multiple displays are connected.
+pub fn quick_record_display_label(titles: [str], index: u64) -> Option<str> {
+    if index >= titles.len() {
+        return .None
+    }
+    if titles.len() == 1 {
+        .Some("Record Entire Screen")
+    } else {
+        let name = titles[index]
+        .Some("Record $name")
+    }
+}
+
+pub fn display_resolution_badge(width: u64, height: u64) -> Option<str> {
+    if width == 0 || height == 0 {
+        return .None
+    }
+    .Some("$width × $height")
+}
+
+pub fn window_display_title(app_name: str, window_title: Option<str>) -> str {
+    let fallback = if app_name.trim().is_empty() { "Unknown" } else { app_name.trim() }
+    match window_title {
+        .Some(t) => {
+            let trimmed = t.trim()
+            if trimmed.is_empty() || trimmed == fallback {
+                fallback
+            } else {
+                "$trimmed — $fallback"
+            }
+        },
+        .None => fallback,
+    }
+}
+
+pub fn last_area_label(pixel_width: f64, pixel_height: f64) -> str {
+    let w = target_round_u64(pixel_width)
+    let h = target_round_u64(pixel_height)
+    "Last Area ($w × $h px)"
+}
+
+pub fn last_area_subtitle(display_name: Option<str>) -> Option<str> {
+    match display_name {
+        .Some(name) => {
+            let trimmed = name.trim()
+            if trimmed.is_empty() { .None } else { .Some("On $trimmed") }
+        },
+        .None => .None,
+    }
+}
+
+// ============================================================================
+// Window Filtering, Grouping & Case-Insensitive Search
+// ============================================================================
+
+priv fn target_is_excluded_system_surface(bundle_id: str, app_name: str) -> bool {
+    let b = target_ascii_lower(bundle_id.trim())
+    let a = target_ascii_lower(app_name.trim())
+    if b.is_empty() && a.is_empty() {
+        return true
+    }
+    if b == "com.apple.notificationcenterui"
+        || b == "com.apple.dock"
+        || b == "com.apple.windowserver"
+        || b == "com.apple.controlcenter"
+        || b == "com.apple.wallpaper.agent"
+    {
+        return true
+    }
+    if a == "window server" || a == "notification center" || a == "wallpaper" {
+        return true
+    }
+    false
+}
+
+/// Only ordinary visible app windows on the normal layer (>100x100) are offered.
+/// Excludes Reel itself, Finder desktop, wallpaper, Notification Centre widgets,
+/// and unknown/system surfaces.
+pub fn is_recordable_window(w: WindowTarget, current_bundle_id: str) -> bool {
+    if !w.is_on_screen {
+        return false
+    }
+    if w.layer != 0 {
+        return false
+    }
+    if w.frame.width <= WINDOW_MIN_DIMENSION || w.frame.height <= WINDOW_MIN_DIMENSION {
+        return false
+    }
+    if !current_bundle_id.is_empty() && w.bundle_id == current_bundle_id {
+        return false
+    }
+    if target_is_excluded_system_surface(w.bundle_id, w.app_name) {
+        return false
+    }
+    true
+}
+
+pub fn window_precedes(a: WindowTarget, b: WindowTarget) -> bool {
+    let app_ord = target_cmp_ignore_case(a.app_name, b.app_name)
+    if app_ord != .Equal {
+        return app_ord == .Less
+    }
+    let title_a = a.title ?? ""
+    let title_b = b.title ?? ""
+    let title_ord = target_cmp_ignore_case(title_a, title_b)
+    if title_ord != .Equal {
+        return title_ord == .Less
+    }
+    a.window_id < b.window_id
+}
+
+pub fn filter_and_sort_windows(windows: [WindowTarget], current_bundle_id: str) -> Vec<WindowTarget> {
+    let kept: Vec<WindowTarget> = []
+    for w in windows {
+        if is_recordable_window(w, current_bundle_id) {
+            kept.push(w.clone())
+        }
+    }
+    kept.sort_by { (a: WindowTarget, b: WindowTarget) -> Ordering =>
+        if window_precedes(a, b) {
+            .Less
+        } else if window_precedes(b, a) {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    kept
+}
+
+@derive(Eq, Show)
+pub struct WindowAppGroup {
+    pub app_name: str,
+    pub bundle_id: str,
+    pub windows: Vec<WindowTarget>,
+}
+
+/// Groups already-filtered windows by owning app, sorted case-insensitively by
+/// app name, then title, then window ID.
+pub fn group_windows_by_app(windows: [WindowTarget], current_bundle_id: str) -> Vec<WindowAppGroup> {
+    let sorted = filter_and_sort_windows(windows, current_bundle_id)
+    let groups: Vec<WindowAppGroup> = []
+    for w in move sorted {
+        let placed = for i in 0..groups.len() {
+            let same_bundle = !w.bundle_id.is_empty() && groups[i].bundle_id == w.bundle_id
+            let same_app = w.bundle_id.is_empty()
+                && target_cmp_ignore_case(groups[i].app_name, w.app_name) == .Equal
+            if same_bundle || same_app {
+                groups[i].windows.push(w.clone())
+                break true
+            }
+        } else {
+            false
+        }
+        if !placed {
+            let group_windows: Vec<WindowTarget> = []
+            let app_name = w.app_name.clone()
+            let bundle_id = w.bundle_id.clone()
+            group_windows.push(move w)
+            groups.push(WindowAppGroup {
+                app_name: move app_name,
+                bundle_id: move bundle_id,
+                windows: move group_windows,
+            })
+        }
+    }
+    groups
+}
+
+pub fn window_matches_search(w: WindowTarget, query: str) -> bool {
+    let trimmed = query.trim()
+    if trimmed.is_empty() {
+        return true
+    }
+    let q = target_ascii_lower(trimmed)
+    if target_ascii_lower(w.app_name).contains(q) {
+        return true
+    }
+    match w.title {
+        .Some(t) => target_ascii_lower(t).contains(q),
+        .None => false,
+    }
+}
+
+pub fn filter_windows_by_search(windows: [WindowTarget], query: str) -> Vec<WindowTarget> {
+    let out: Vec<WindowTarget> = []
+    for w in windows {
+        if window_matches_search(w, query) {
+            out.push(w.clone())
+        }
+    }
+    out
+}
+
+/// Keeps the selected window only when it appears in the currently visible list.
+pub fn visible_window_selection(selected_id: Option<u32>, visible_ids: [u32]) -> Option<u32> {
+    let .Some(id) = selected_id else { return .None }
+    for vid in visible_ids {
+        if vid == id {
+            return .Some(id)
+        }
+    }
+    .None
+}
+
+/// Auto-selects the first matching window when a search query is active and the
+/// previous selection is absent or filtered out.
+pub fn selection_after_search(
+    current_window_id: Option<u32>,
+    filtered_window_ids: [u32],
+    query: str,
+) -> Option<u32> {
+    if visible_window_selection(current_window_id, filtered_window_ids) is .Some(id) {
+        return .Some(id)
+    }
+    if query.trim().is_empty() {
+        return current_window_id
+    }
+    if filtered_window_ids.is_empty() {
+        .None
+    } else {
+        .Some(filtered_window_ids[0])
+    }
+}
+
+/// Pressing Escape while on the Window tab with an active search query clears
+/// the search first before closing the picker.
+pub fn should_clear_search_on_escape(is_window_tab: bool, search_query: str) -> bool {
+    is_window_tab && !search_query.is_empty()
+}
+
+// ============================================================================
+// Target Revalidation
+// ============================================================================
+
+@derive(Eq, Show)
+pub enum TargetRevalidation {
+    Resolved(RecordingTarget),
+    FallbackToPicker,
+}
+
+/// Revalidates a remembered target against current displays and windows in
+/// priority order:
+/// 1. Display by display ID
+/// 2. Window by bundle ID + exact title
+/// 3. Window by bundle ID alone (unambiguous single window for that app)
+/// 4. Local area rectangle inside its remembered display
+/// 5. Fallback to picker
+pub fn revalidate_remembered_target(
+    remembered: RememberedTarget,
+    displays: [DisplayTarget],
+    windows: [WindowTarget],
+) -> TargetRevalidation {
+    match remembered {
+        .Display { display_id } => {
+            for d in displays {
+                if d.display_id == display_id {
+                    return .Resolved(.Display(d.clone()))
+                }
+            }
+            .FallbackToPicker
+        },
+        .Window { bundle_id, title } => {
+            // Pass 1: exact app bundle ID + title match.
+            let exact_matches: Vec<u64> = []
+            for i in 0..windows.len() {
+                if windows[i].bundle_id == bundle_id && windows[i].title == title {
+                    exact_matches.push(i)
+                }
+            }
+            if exact_matches.len() == 1 {
+                return .Resolved(.Window(windows[exact_matches[0]].clone()))
+            }
+            if exact_matches.len() > 1 {
+                return .FallbackToPicker
+            }
+
+            // Pass 2: app bundle ID alone when unambiguous (single window for that app).
+            let app_matches: Vec<u64> = []
+            for i in 0..windows.len() {
+                if windows[i].bundle_id == bundle_id {
+                    app_matches.push(i)
+                }
+            }
+            if app_matches.len() == 1 {
+                return .Resolved(.Window(windows[app_matches[0]].clone()))
+            }
+            .FallbackToPicker
+        },
+        .Area { display_id, rect } => {
+            if rect.width <= 0.0 || rect.height <= 0.0 {
+                return .FallbackToPicker
+            }
+            for d in displays {
+                if d.display_id == display_id {
+                    let local_bounds = ScreenRect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: d.point_width,
+                        height: d.point_height,
+                    }
+                    if local_bounds.contains_rect(rect) {
+                        return .Resolved(.Area(AreaTarget { display_id, rect }))
+                    }
+                    return .FallbackToPicker
+                }
+            }
+            .FallbackToPicker
+        },
+    }
+}
+
+// ============================================================================
+// Thumbnail Aspect-Fit Sizing & Bounded Loading Batches
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct ThumbnailSize {
+    pub width: u64,
+    pub height: u64,
+}
+
+/// Computes an aspect-fit thumbnail size bounded by `(max_w, max_h)`.
+/// Rejects zero, negative, or non-finite source dimensions and zero bounds.
+pub fn thumbnail_target_size(
+    source_width: f64,
+    source_height: f64,
+    max_width: u64,
+    max_height: u64,
+) -> Option<ThumbnailSize> {
+    if !std.f64.is_finite(source_width)
+        || !std.f64.is_finite(source_height)
+        || source_width <= 0.0
+        || source_height <= 0.0
+        || max_width == 0
+        || max_height == 0
+    {
+        return .None
+    }
+    let scale = std.f64.min(max_width.to_f64() / source_width, max_height.to_f64() / source_height)
+    let w = target_floor_u64(source_width * scale)
+    let h = target_floor_u64(source_height * scale)
+    .Some(ThumbnailSize {
+        width: if w < 1 { 1 } else { w },
+        height: if h < 1 { 1 } else { h },
+    })
+}
+
+pub fn default_thumbnail_size(source_width: f64, source_height: f64) -> Option<ThumbnailSize> {
+    thumbnail_target_size(source_width, source_height, THUMBNAIL_MAX_WIDTH, THUMBNAIL_MAX_HEIGHT)
+}
+
+@derive(Copy, Eq, Show)
+pub struct ThumbnailBatch {
+    pub start: u64,
+    pub end: u64,
+}
+
+pub fn thumbnail_load_batches(count: u64, limit: u64) -> Vec<ThumbnailBatch> {
+    let out: Vec<ThumbnailBatch> = []
+    if count == 0 || limit == 0 {
+        return out
+    }
+    let start: u64 = 0
+    while start < count {
+        let end = if start + limit < count { start + limit } else { count }
+        out.push(ThumbnailBatch { start, end })
+        start = end
+    }
+    out
+}
+
+// ============================================================================
+// Picker Grid Navigation
+// ============================================================================
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PickerDirection {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+pub fn picker_column_count(available_width: f64, minimum_tile_width: f64, spacing: f64) -> u64 {
+    if available_width <= 0.0 || minimum_tile_width <= 0.0 {
+        return 1
+    }
+    let cols = target_floor_u64((available_width + spacing) / (minimum_tile_width + spacing))
+    if cols < 1 { 1 } else { cols }
+}
+
+pub fn picker_next_index(current: Option<u64>, dir: PickerDirection, count: u64, columns: u64) -> u64 {
+    if count == 0 {
+        return 0
+    }
+    let .Some(idx) = current else { return 0 }
+    let cols = if columns < 1 { 1 } else { columns }
+    let cur = idx.to_i64()
+    let step: i64 = match dir {
+        .Left => -1,
+        .Right => 1,
+        .Up => -(cols.to_i64()),
+        .Down => cols.to_i64(),
+    }
+    let next = cur + step
+    if next < 0 {
+        0
+    } else if next >= count.to_i64() {
+        count - 1
+    } else {
+        next.to_u64()
+    }
+}
