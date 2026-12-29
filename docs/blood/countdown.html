@@ -1,0 +1,297 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Reel · Countdown study</title>
+<style>
+* { box-sizing: border-box }
+body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif; color:var(--foreground,CanvasText); color-scheme:light dark }
+main { max-width:1040px; margin:auto; container-type:inline-size }
+button { font:inherit; color:inherit; cursor:pointer; border:0; background:none; display:inline-flex; align-items:center; justify-content:center; white-space:nowrap }
+button:focus-visible { outline:2px solid #57abff; outline-offset:2px }
+button:active { filter:brightness(.87) }
+svg { display:block; flex:none }
+[hidden] { display:none!important }
+.desktop {
+  --coral:#ff7058; --rim:inset 0 0 0 1px #ffffff40, 0 0 0 .6px #0008;
+  --glass:linear-gradient(150deg,rgba(37,38,46,.94),rgba(12,13,19,.92));
+  position:relative; isolation:isolate; overflow:hidden; height:clamp(400px,66cqw,580px);
+  border-radius:var(--radius,16px); background:#aba1ae; color:white; user-select:none;
+  padding:16px; display:grid; place-items:center;
+}
+#coast { position:absolute; inset:0; width:100%; height:100%; object-fit:cover; object-position:27% center; z-index:-3 }
+.bar { position:absolute; inset:0 0 auto; display:flex; align-items:center; font-size:11.5px; letter-spacing:-.12px; gap:16px; padding:0 15px; height:27px; background:#fff2; color:#1c1b29; font-weight:500 }
+.bar b { font-weight:680 }
+.status { display:flex; align-items:center; gap:13px; margin-left:auto }
+#indicator { display:flex; align-items:center; gap:5px; font-variant-numeric:tabular-nums; font-weight:650 }
+#indicator:before { content:""; width:11px; height:11px; border-radius:50%; border:1.4px solid currentColor; background:radial-gradient(currentColor 3.1px,transparent 3.6px) }
+#indicator.live { color:white; background:#cd362a; padding:2px 7px; border-radius:6px }
+#indicator.live:before { border:0; border-radius:2px; width:8px; height:8px; background:white }
+.terminal { position:absolute; z-index:-1; inset:11% 5% 6%; background:#faf9f7; color:#2a2c33; overflow:hidden; border-radius:13px; box-shadow:0 14px 40px #10122166,0 0 0 1px #0002 }
+.terminal header { display:flex; justify-content:center; align-items:center; height:34px; background:#ecebe9; border-bottom:1px solid #0001; font-size:12px; font-weight:600; color:#545559 }
+.terminal header:before { content:""; position:absolute; left:14px; width:11px; height:11px; border-radius:50%; background:#fe6158; box-shadow:18px 0 #febc32,36px 0 #28c840 }
+pre { font:12px/1.55 "SF Mono", Menlo, monospace; padding:0 16px; color:#333344 }
+pre b { color:#12675d } pre i { color:#395baf; font-style:normal }
+.overlay { display:grid; justify-items:center; gap:14px }
+.dial,.actions { background:var(--glass); backdrop-filter:blur(22px) saturate(1.2); -webkit-backdrop-filter:blur(22px) saturate(1.2); border-radius:999px }
+.dial { width:166px; height:166px; position:relative; display:grid; place-items:center; box-shadow:var(--rim),0 15px 36px -5px #06081166,0 4px 9px #06081133 }
+.dial svg { position:absolute; inset:0; width:100%; height:100%; overflow:visible }
+#arc { stroke:var(--coral); stroke-linecap:round }
+#count { position:absolute; display:block; inset:0; width:100%; height:100% }
+.actions { padding:5px; gap:3px; display:flex; align-items:center; box-shadow:var(--rim),0 8px 20px #0708184d,0 2px 5px #07081826 }
+.actions button { height:36px; padding:0 13px; gap:8px; border-radius:40px; letter-spacing:-.15px; font-size:13px; font-weight:550 }
+#cancel:hover { background:#ffffff19 }
+#start { color:#220b06; font-weight:660; background:var(--coral); box-shadow:inset 0 1px 0 #ffffff47,0 1px 4px #0002; padding-inline:16px 13px }
+#start:hover { background:#ff8873 }
+.actions kbd { font:500 11px/16px -apple-system,BlinkMacSystemFont,sans-serif; padding:0 4px; border-radius:5px; box-shadow:inset 0 0 0 1px #fff4; color:#ffffffc9 }
+#start svg { opacity:.7 }
+.overlay.gone { opacity:0; pointer-events:none; transform:scale(.96); transition:opacity .13s, transform .13s }
+.controls { padding-top:12px; display:flex; align-items:center; gap:10px; flex-wrap:wrap; font:500 13px/1.2 var(--font-sans, -apple-system, sans-serif) }
+.controls button { height:30px; gap:7px; padding:0 9px; border-radius:7px }
+.controls button:hover { background:color-mix(in srgb,currentColor 7%,transparent) }
+.controls button[aria-pressed=true] { background:color-mix(in srgb,currentColor 12%,transparent) }
+.segment { display:flex; align-items:center; padding:2px; border:1px solid var(--border,#8885); border-radius:10px }
+#play { font-weight:600; margin-left:auto; border:1px solid var(--border,#8885); height:36px; border-radius:10px; min-width:99px }
+#result { font-size:12px; opacity:.76; margin-left:auto }
+#result:empty { display:none }
+#result:not(:empty) + #play { margin-left:0 }
+@container (max-width:620px) { .extra {display:none} .bar {gap:12px} #result:not(:empty) {order:4; width:100%; text-align:right} #result:not(:empty) + #play { margin-left:auto } }
+@container (max-width:470px) { .narrow {display:none} .status {gap:9px} .controls {gap:4px} .controls button {padding:0 7px} #play {min-width:86px} .terminal {inset:11% 3% 7%} }
+@container (max-width:370px) { .bar {padding-inline:10px} .controls button {padding:0 6px} .controls .switch-label,.date {display:none} }
+@container (max-width:260px) { .actions button {padding-inline:8px!important} }
+@media (prefers-reduced-motion:reduce) { .overlay.gone {transition:none;transform:none} }
+</style>
+<main>
+  <section class="desktop" aria-label="Simulated Mac desktop">
+    <canvas id="coast" aria-hidden="true"></canvas>
+    <div class="bar" aria-hidden="true">
+      <svg width="14" height="16" viewBox="0 0 16 18" fill="currentColor"><path d="M11.5 0c.1 2-1.5 4-3.6 4 .1-1.9 1.6-3.7 3.6-4M14.9 6c-2.4 1.5-2.3 5.5.5 6.6-.8 2.3-2.4 5-4.1 5-1.2 0-1.8-.8-3.2-.8-1.3 0-2 .8-3.1.8C2.7 17.6.4 12.8.4 9.4c0-3.1 2-5.1 4.5-5.1 1.2 0 2.4.9 3.2.9.9 0 2.1-1 3.6-1 1.3 0 2.5.7 3.2 1.8"/></svg>
+      <b id="app">Finder</b><span class="narrow">File</span><span class="narrow">Edit</span><span class="narrow">View</span><span class="extra">Go</span><span class="extra">Window</span><span class="extra">Help</span>
+      <div class="status">
+        <span id="indicator"></span>
+        <svg width="22" height="12" viewBox="0 0 22 12"><rect x=".6" y="1" width="18.5" height="10" rx="2.5" fill="none" stroke="currentColor" opacity=".65"/><path d="M20.5 4.5v3" stroke="currentColor" stroke-width="1.6"/><rect x="2" y="2.5" width="14" height="7" rx="1.4" fill="currentColor"/></svg>
+        <svg width="16" height="14" viewBox="0 0 16 14" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M.7 4q7.3-6 14.6 0M3 7q5-4.2 10 0M5.3 10q2.7-2.3 5.4 0"/><circle cx="8" cy="12" r=".6"/></svg>
+        <svg width="13" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.65"><circle cx="5.8" cy="5.8" r="4.55"/><path d="m9.3 9.3 4 4"/></svg>
+        <svg width="14" height="14" viewBox="0 0 14 14" fill="currentColor"><rect y="1" width="14" height="5" rx="2.5"/><rect y="8" width="14" height="5" rx="2.5"/><path d="M3.1 3.5h.1m7.5 7h.1" stroke="#dccdd0" stroke-width="3" stroke-linecap="round"/></svg>
+        <span><span class="date">Tue Dec 29 &nbsp;</span> 1:58 PM</span>
+      </div>
+    </div>
+    <div class="terminal" hidden aria-hidden="true">
+      <header>Greendale — zsh</header>
+      <pre><b>troy@greendale</b> <i>~/campus-tour</i> % ls -lh
+total 284
+drwxr-xr-x   6 troy  staff   192B Dec 29 12:05 <i>assets</i>
+drwxr-xr-x   4 troy  staff   128B Dec 29 12:15 <i>public</i>
+-rw-r--r--   1 troy  staff   2.3K Dec 29 12:20 README.md
+-rw-r--r--   1 troy  staff    14K Dec 29 12:21 index.html
+-rw-r--r--   1 troy  staff   1.4K Dec 29 12:33 package.json
+drwxr-xr-x  12 troy  staff   384B Dec 29 12:40 <i>src</i>
+<b>troy@greendale</b> <i>~/campus-tour</i> % npm run build
+
+&gt; campus-tour@1.0.0 build
+&gt; vite build
+
+<i>vite</i> building for production...
+<b>✓</b> 82 modules transformed.
+dist/index.html                   1.24 kB │ gzip:  0.64 kB
+dist/assets/campus-DPp9Q.css     15.48 kB │ gzip:  3.07 kB
+dist/assets/campus-QG4r1.js     184.03 kB │ gzip: 62.94 kB
+<b>✓ built in 429ms</b>
+<b>troy@greendale</b> <i>~/campus-tour</i> % ▋</pre>
+    </div>
+    <div class="overlay">
+      <div class="dial">
+        <svg viewBox="0 0 166 166" aria-hidden="true">
+          <g fill="none" stroke-width="5">
+            <circle cx="83" cy="83" r="71" stroke="#ffffff21"/>
+            <circle id="arc" cx="83" cy="83" r="71" transform="rotate(-90 83 83)" pathLength="1" stroke-dasharray=".61 1"/>
+          </g>
+          <g id="ticks" stroke="white" stroke-linecap="round"></g>
+        </svg>
+        <canvas id="count" width="498" height="498" role="timer" aria-live="polite"></canvas>
+      </div>
+      <div class="actions">
+        <button id="cancel" title="Cancel countdown (Esc or ⇧⌘R)" aria-keyshortcuts="Escape Meta+Shift+R">Cancel <kbd>esc</kbd></button>
+        <button id="start" title="Start recording now (Return)" aria-keyshortcuts="Enter">Start Now
+          <svg width="15" height="14" viewBox="0 0 16 14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2v5q0 2-2 2H2m3.5-3.5L2 9l3.5 3.5"/></svg>
+        </button>
+      </div>
+    </div>
+  </section>
+  <div class="controls" aria-label="Mockup controls">
+    <div class="segment" role="group" aria-label="Background">
+      <button aria-label="Desktop" title="Desktop" aria-pressed="true" id="finder"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3"><rect x="1" y="2" width="14" height="10" rx="2"/><path d="M8 12v2.5m-3 0h6"/></svg><span class="switch-label">Desktop</span></button>
+      <button aria-label="Terminal" title="Terminal" aria-pressed="false" id="term"><svg width="15" height="15" viewBox="0 0 16 16" stroke="currentColor" stroke-width="1.4" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="m2 4 4 4-4 4m6 0h6"/></svg><span class="switch-label">Terminal</span></button>
+    </div>
+    <div class="segment" role="group" aria-label="Countdown duration">
+      <button data-time="3" aria-pressed="true">3s</button><button data-time="5" aria-pressed="false">5s</button><button data-time="10" aria-pressed="false">10s</button>
+    </div>
+    <span id="result" role="status"></span>
+    <button id="play"><svg width="14" height="14" viewBox="0 0 16 16" stroke="currentColor" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2 2v4h4M2 6a6 6 0 1 1 .4 5"/></svg>Replay</button>
+  </div>
+</main>
+<script>
+const $ = selector => document.querySelector(selector);
+const motion = matchMedia('(prefers-reduced-motion: reduce)');
+const dial = $('#count').getContext('2d');
+for(let i=0;i<60;i++) {
+  const tick = document.createElementNS('http://www.w3.org/2000/svg','path');
+  tick.setAttribute('transform','rotate('+i*6+' 83 83)');
+  tick.setAttribute('d',i%5?'M83 21v3':'M83 21v7');
+  tick.setAttribute('stroke-width',i%5?1:1.6);
+  tick.setAttribute('opacity',i%5?.32:.8);
+  $('#ticks').append(tick);
+}
+let duration=3, frame, lastDigit, running=false;
+function paint(seconds) {
+  const n=Math.ceil(seconds);
+  $('#arc').setAttribute('stroke-dasharray', (motion.matches ? n : seconds)/duration + ' 1');
+  if (lastDigit===n) return;
+  lastDigit=n;
+  $('#count').setAttribute('aria-label','Recording in '+n+(n===1?' second':' seconds'));
+  dial.clearRect(0,0,498,498);
+  dial.font='650 '+(n===10?190:218)+'px -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif';
+  dial.fillStyle='#fff';
+  const m=dial.measureText(n);
+  dial.fillText(n,249+(m.actualBoundingBoxLeft-m.actualBoundingBoxRight)/2,249+(m.actualBoundingBoxAscent-m.actualBoundingBoxDescent)/2);
+}
+function finish(canceled) {
+  cancelAnimationFrame(frame);
+  running=false;
+  $('.overlay').classList.add('gone');
+  $('.overlay').inert=true;
+  $('#indicator').classList.toggle('live',!canceled);
+  $('#indicator').textContent=canceled?'':'0:00';
+  $('#result').textContent=canceled?'Canceled':'Recording started · demo';
+  if (document.activeElement.closest('.overlay')) $('#play').focus({preventScroll:true});
+}
+function show(seconds) {
+  cancelAnimationFrame(frame);
+  running=false;
+  $('.overlay').classList.remove('gone');
+  $('.overlay').inert=false;
+  $('#indicator').classList.remove('live');
+  $('#indicator').textContent=$('#result').textContent='';
+  paint(seconds);
+}
+function replay() {
+  show(duration);
+  running=true;
+  const end=performance.now()+duration*1000;
+  function update(now) {
+    if (now>=end) return finish(false);
+    paint(Math.min(duration,(end-now)/1000));
+    frame=requestAnimationFrame(update);
+  }
+  frame=requestAnimationFrame(update);
+}
+$('#play').onclick=replay;
+$('#cancel').onclick=()=>finish(true);
+$('#start').onclick=()=>finish(false);
+for(const button of document.querySelectorAll('[data-time]')) button.onclick=()=>{
+  duration=Number(button.dataset.time);
+  for(const b of document.querySelectorAll('[data-time]')) b.setAttribute('aria-pressed',b===button);
+  replay();
+};
+function background(terminal) {
+  $('.terminal').hidden=!terminal;
+  $('#app').textContent=terminal?'Terminal':'Finder';
+  $('#finder').setAttribute('aria-pressed',!terminal);
+  $('#term').setAttribute('aria-pressed',terminal);
+  if ($('.overlay').inert) show(duration*.61);
+}
+$('#term').onclick=()=>background(true);
+$('#finder').onclick=()=>background(false);
+document.addEventListener('keydown',e=>{
+  if ($('.overlay').inert || e.repeat) return;
+  if (e.key==='Escape'||(e.shiftKey&&e.metaKey&&e.key.toLowerCase()==='r')) {
+    e.preventDefault(); finish(true);
+  } else if (e.key==='Enter' && ((running && e.target.closest?.('.controls')) || !e.target.closest?.('button'))) {
+    e.preventDefault(); finish(false);
+  }
+});
+show(1.83);
+</script>
+<script>
+// Original layered landscape for the simulated desktop.
+function drawCoast() {
+  const canvas=$('#coast'), ctx=canvas.getContext('2d');
+  const w=canvas.width=1600, h=canvas.height=1050;
+  let seed=2408;
+  const rand=()=> (seed=Math.imul(seed,1664525)+1013904223>>>0)/4294967296;
+  function gradient(y1,y2,colors) {
+    const g=ctx.createLinearGradient(0,y1,0,y2);
+    colors.forEach((v,i)=>g.addColorStop(i/(colors.length-1),v));
+    return g;
+  }
+  ctx.fillStyle=gradient(0,620,['#889fca','#b8bade','#f5c6bc','#ffd7ad']);
+  ctx.fillRect(0,0,w,h);
+  const halo=ctx.createRadialGradient(355,390,0,355,390,590);
+  halo.addColorStop(0,'#ffecbf');halo.addColorStop(.35,'#ffd5ac90');halo.addColorStop(1,'#f6b3a300');
+  ctx.fillStyle=halo;ctx.fillRect(0,0,w,h);
+  ctx.fillStyle='#fff8d7';
+  ctx.beginPath();ctx.arc(355,391,51,0,Math.PI*2);ctx.fill();
+  function ridge(points,colors,noise=1,trees=0) {
+    const ys=[];
+    function span(x,y,X,Y) {
+      if(X-x<=1) {ys[x]=y; return}
+      const mid=Math.floor((x+X)/2);
+      const high=(y+Y)/2+(rand()-.51)*Math.pow(X-x,.76)*noise;
+      span(x,y,mid,high);span(mid,high,X,Y);
+    }
+    for(let i=1;i<points.length;i++) span(...points[i-1],...points[i]);
+    const base=Math.min(...ys);
+    ctx.fillStyle=gradient(base,Math.max(...ys)+60,colors);
+    ctx.beginPath();ctx.moveTo(0,h);
+    for(let x=0;x<w;x++) ctx.lineTo(x,ys[x]);
+    ctx.lineTo(w,h);ctx.fill();
+    if(trees) for(let x=0;x<w;x+=1+rand()*5) {
+      const y=ys[Math.floor(x)]+5;
+      const s=trees*(.22+rand()**3)*Math.min(1,(h-y)/130);
+      ctx.beginPath();ctx.moveTo(x,y-s);
+      for(let side of [1,-1]) {
+        for(let i=0;i<12;i++) {
+          let p=side===1?i/12:1-i/12;
+          ctx.lineTo(x+side*s*p*(.07+rand()*.13),y-s*(1-p));
+        }
+        if(side===1)ctx.lineTo(x-s*.15,y);
+      }
+      ctx.fill();
+    }
+  }
+  ridge([[0,360],[238,465],[511,513],[789,418],[982,425],[1230,320],[1400,360],[1600,265]],['#a687a4','#efb6a6'],.98);
+  ridge([[0,416],[160,493],[524,565],[719,561],[1060,431],[1192,447],[1460,346],[1600,350]],['#817598','#d69fa1'],.94);
+  ridge([[0,516],[324,599],[611,584],[976,512],[1202,519],[1472,415],[1600,372]],['#575d88','#b48ca1'],.8,9);
+  ctx.fillStyle=gradient(595,h,['#f7bfa3','#ad91ad','#4a648d','#253c64']);
+  ctx.fillRect(0,595,w,h-595);
+  for(let i=0;i<3700;i++) {
+    const y=rand()**1.6*455;
+    ctx.fillStyle=rand()<.5?'#fff4ce23':'#44366217';
+    ctx.fillRect(rand()*w,595+y,rand()*(22+y*.13),rand()*1.8);
+  }
+  for(let i=0;i<850;i++) {
+    const y=rand()**2*355, spread=55+y*.5;
+    ctx.fillStyle='rgba(255,232,180,'+(.5*(1-y/355)*rand())+')';
+    ctx.fillRect(355+(rand()-rand())*spread,595+y,rand()*42,rand()*3);
+  }
+  function headland(bottom,points,colors,trees) {
+    ctx.save();ctx.beginPath();ctx.rect(0,0,w,bottom);ctx.clip();
+    ridge(points,colors,.72,trees);ctx.restore();
+  }
+  headland(627,[[0,437],[230,525],[360,580],[600,640],[1600,710]],['#766687','#bc8e98'],15);
+  headland(674,[[0,952],[630,687],[895,605],[1042,624],[1200,546],[1450,504],[1600,404]],['#424b76','#847192'],18);
+  headland(742,[[0,563],[172,606],[344,685],[603,756],[1600,1000]],['#41466b','#7e6b8b'],24);
+  headland(812,[[0,1220],[698,833],[940,770],[1128,707],[1260,687],[1600,521]],['#2b395d','#4f5278'],30);
+  ridge([[0,641],[190,772],[524,917],[817,1060],[1600,1290]],['#26344e','#15243d'],.7,52);
+  ridge([[0,1338],[465,1100],[721,1024],[1060,898],[1272,851],[1457,766],[1600,719]],['#172943','#111c31'],.72,64);
+  ridge([[0,885],[436,1057],[900,1140],[1230,1030],[1600,940]],['#0d1c31','#0b1124'],.4,113);
+  const pixels=ctx.getImageData(0,0,w,h);
+  for(let i=0;i<pixels.data.length;i+=4) {
+    const n=(rand()+rand()-1)*9;
+    for(let c=0;c<3;c++) pixels.data[i+c]+=n;
+  }
+  ctx.putImageData(pixels,0,0);
+}
+drawCoast();
+</script>
+</html>
