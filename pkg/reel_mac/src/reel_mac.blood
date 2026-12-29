@@ -26,6 +26,7 @@ pub extern service MacBridge {
     fn launch_at_login_status() -> u32 = "reel_mac_launch_at_login_status"
     fn launch_at_login_set(enabled: u32, mut err: [u8]) -> i32 = "reel_mac_launch_at_login_set"
     fn share_file(nswindow_ptr: u64, path: [u8]) -> i32 = "reel_mac_share_file"
+    fn begin_file_drag(ui_host: u64, path: [u8]) -> i32 = "reel_mac_begin_file_drag"
     fn check_updates() -> i32 = "reel_mac_check_updates"
     fn bundle_info(mut out: [u8]) -> u64 = "reel_mac_bundle_info"
 

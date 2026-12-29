@@ -191,11 +191,18 @@ test "first launch gates SCK until screen granted then dismisses welcome to pick
         assert snap0.status_inited
         assert !snap0.status_menu.is_empty()
 
-        // Clicking Grant Screen Recording opens System Settings privacy pane.
+        // Clicking Grant Screen Recording opens System Settings privacy pane and floats Welcome.
         dispatch_msg(mut r, mut model, .Welcome(.Grant(.ScreenRecording)), 11.0)
         let snap1 = reel_mac.FakePlatformCtrl.snapshot()
         assert snap1.opened_urls.len() == 1u64
         assert snap1.opened_urls[0u64].contains("Privacy_ScreenCapture")
+        assert model.rt.welcome_floating
+
+        // Dragging the Reel icon starts a native app-bundle file drag session.
+        dispatch_msg(mut r, mut model, .Welcome(.BeginDragAppIcon), 11.5)
+        let snap_drag = reel_mac.FakePlatformCtrl.snapshot()
+        assert snap_drag.dragged_files.len() == 1u64
+        assert snap_drag.dragged_files[0u64] == ""
 
         // User grants Screen Recording -> permission poll refreshes and enumerates SCK.
         reel_mac.FakePlatformCtrl.set_permissions(true, true, .Authorized, .Authorized)

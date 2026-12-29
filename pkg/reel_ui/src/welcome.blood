@@ -41,6 +41,7 @@ pub enum WelcomeMsg {
     Grant(WelcomePermissionKind)
     Relaunch
     OpenShortcutsSettings
+    BeginDragAppIcon
     Dismiss
 }
 
@@ -127,7 +128,7 @@ priv fn draw_permission_icon<Msg>(
     })
     let stroke_ink = t.ink
     let accent = t.coral
-    v.stack(
+    v.row(
         key,
         ui.Box {
             w: .Fixed { pt: 32.0 }
@@ -200,10 +201,13 @@ pub fn draw_welcome(vm: WelcomeViewModel, mut v: ui.View<WelcomeMsg>) {
     let card_st = v.style(t.card_style())
     let icon_wrap_st = v.style(ui.Style {
         bg: .Some(t.card)
+        hover_bg: .Some(t.control_hover)
+        pressed_bg: .Some(t.control_pressed)
         border_w: t.border_w
         border: .Some(t.border_subtle)
         radius: 22.0
         pad: ui.Insets.all(SPACE_3)
+        transition: t.transition_ui()
         ..ui.Style.plain()
     })
 
@@ -221,13 +225,27 @@ pub fn draw_welcome(vm: WelcomeViewModel, mut v: ui.View<WelcomeMsg>) {
             style: bg_st
         },
     ) { mut v =>
-        // Brand icon + optional System Settings drag hint
+        // Brand icon + native OS file-drag source for System Settings Privacy list
         v.col("hero-icon", ui.Box { w: .Hug, h: .Hug, gap: SPACE_2, align: .Center }) { mut v =>
-            v.stack(
+            v.row(
                 "app-icon-tile",
                 ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: icon_wrap_st },
             ) { mut v =>
                 draw_brand_mark(mut v, "reel-mark", 64.0, t)
+            }
+            v.on_drag { ev =>
+                match ev.kind {
+                    .Move => {
+                        let dx = ev.x - ev.start_x
+                        let dy = ev.y - ev.start_y
+                        if dx * dx + dy * dy >= 9.0 {
+                            .Some(WelcomeMsg.BeginDragAppIcon)
+                        } else {
+                            .None
+                        }
+                    }
+                    _ => .None
+                }
             }
             v.describe_image("Reel application icon")
             if screen_missing {

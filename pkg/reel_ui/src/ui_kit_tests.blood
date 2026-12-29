@@ -282,6 +282,21 @@ test "welcome screen renders missing permissions, conflict repair, grant buttons
 
     let root = ui.key("welcome-root")
 
+    // Dragging the Reel app icon emits BeginDragAppIcon for System Settings drop
+    let icon_id = root.child("hero-icon").child("app-icon-tile")
+    let .Some(icon_r) = scene.rect_of(icon_id) else {
+        assert false
+        return
+    }
+    assert icon_r.w >= 64.0 && icon_r.h >= 64.0
+    let ix = icon_r.x + icon_r.w * 0.5
+    let iy = icon_r.y + icon_r.h * 0.5
+    scene.input_with(mut h, .Move { x: ix, y: iy }, draw_welcome_h, on_welcome_h)
+    scene.input_with(mut h, .Down { x: ix, y: iy }, draw_welcome_h, on_welcome_h)
+    scene.input_with(mut h, .Move { x: ix + 16.0, y: iy + 4.0 }, draw_welcome_h, on_welcome_h)
+    scene.input_with(mut h, .Up { x: ix + 16.0, y: iy + 4.0 }, draw_welcome_h, on_welcome_h)
+    assert h.msgs.len() == 1 && h.msgs[0] == .BeginDragAppIcon
+
     // Click Fix in Settings...
     let fix_id = root.child("shortcut-conflict").child("fix-shortcut")
     let .Some(fix_r) = scene.rect_of(fix_id) else {
@@ -290,7 +305,7 @@ test "welcome screen renders missing permissions, conflict repair, grant buttons
     }
     assert fix_r.w > 0.0 && fix_r.h > 0.0
     click_rect_center(mut scene, mut h, fix_r, draw_welcome_h, on_welcome_h)
-    assert h.msgs.len() == 1 && h.msgs[0] == .OpenShortcutsSettings
+    assert h.msgs.len() == 2 && h.msgs[1] == .OpenShortcutsSettings
 
     // Click Grant... on Screen Recording row
     step_headless(mut scene, h, mut win, draw_welcome_h)
@@ -301,7 +316,7 @@ test "welcome screen renders missing permissions, conflict repair, grant buttons
     }
     assert grant_r.h >= CONTROL_H
     click_rect_center(mut scene, mut h, grant_r, draw_welcome_h, on_welcome_h)
-    assert h.msgs.len() == 2 && h.msgs[1] == .Grant(.ScreenRecording)
+    assert h.msgs.len() == 3 && h.msgs[2] == .Grant(.ScreenRecording)
 
     // Click Skip for Now
     step_headless(mut scene, h, mut win, draw_welcome_h)
@@ -311,7 +326,7 @@ test "welcome screen renders missing permissions, conflict repair, grant buttons
         return
     }
     click_rect_center(mut scene, mut h, skip_r, draw_welcome_h, on_welcome_h)
-    assert h.msgs.len() == 3 && h.msgs[2] == .Dismiss
+    assert h.msgs.len() == 4 && h.msgs[3] == .Dismiss
 }
 
 test "welcome screen relaunch and granted states emit Relaunch and Dismiss on Enter" {

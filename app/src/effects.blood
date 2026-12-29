@@ -45,6 +45,8 @@ pub struct AppRuntime {
     pub pending_hotkeys_sync: bool = false
     pub pending_hotkeys_suspend: bool = false
     pub pending_focus_window: Option<reel_core.WinId> = .None
+    pub pending_file_drag: Option<(reel_core.WinId, str)> = .None
+    pub welcome_floating: bool = false
     pub pending_quit_runner: bool = false
     pub pending_camera_frame: Option<reel_mac.ImageFrame> = .None
     pub pending_preview_frames: Vec<(u64, reel_mac.ImageFrame)> = []

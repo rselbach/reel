@@ -6,6 +6,7 @@
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <ServiceManagement/ServiceManagement.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <dlfcn.h>
 #import <errno.h>
 #import <fcntl.h>
 #import <math.h>
@@ -253,10 +254,67 @@ int32_t reel_mac_launch_at_login_set(uint32_t en, uint8_t *err, size_t cap) {
     return (en ? [SMAppService.mainAppService registerAndReturnError:&e] : [SMAppService.mainAppService unregisterAndReturnError:&e])
         ? 0 : rm_err(e.localizedDescription ?: @"Launch at login failed", err, cap);
 }
+@interface RMDragSource : NSObject <NSDraggingSource>
+@property (weak) NSWindow *win;
+@end
+static BOOL g_drag_in_flight = NO;
+static RMDragSource *g_drag_source = nil;
+@implementation RMDragSource
+- (NSDragOperation)draggingSession:(NSDraggingSession *)s sourceOperationMaskForDraggingContext:(NSDraggingContext)c {
+    (void)s; (void)c; return NSDragOperationCopy;
+}
+- (void)draggingSession:(NSDraggingSession *)s endedAtPoint:(NSPoint)p operation:(NSDragOperation)op {
+    (void)s; (void)p; (void)op; g_drag_in_flight = NO;
+    NSWindow *w = self.win;
+    if (w) {
+        NSEvent *up = [NSEvent mouseEventWithType:NSEventTypeLeftMouseUp location:w.mouseLocationOutsideOfEventStream
+            modifierFlags:NSEvent.modifierFlags timestamp:NSProcessInfo.processInfo.systemUptime
+            windowNumber:w.windowNumber context:nil eventNumber:0 clickCount:1 pressure:0.0];
+        if (up) [NSApp postEvent:up atStart:YES];
+    }
+}
+@end
+static NSWindow *rm_resolve_window(uint64_t ui_host) {
+    if (ui_host) {
+        typedef void *(*NsWinFn)(uint64_t);
+        NsWinFn fn = (NsWinFn)dlsym(RTLD_DEFAULT, "blood_mac_nswindow");
+        if (fn) { void *ptr = fn(ui_host); if (ptr) return (__bridge NSWindow *)ptr; }
+    }
+    return NSApp.keyWindow ?: NSApp.mainWindow;
+}
+int32_t reel_mac_begin_file_drag(uint64_t ui_host, const uint8_t *p, size_t n) {
+    NSURL *u = (p && n) ? [NSURL fileURLWithPath:rm_str(p, n)] : (NSBundle.mainBundle.bundleURL ?: NSBundle.mainBundle.executableURL);
+    if (!u) return -1;
+    __block int32_t rc = -1;
+    rm_main(^{
+        if (g_drag_in_flight || ([NSEvent pressedMouseButtons] & 1u) == 0u) { rc = 0; return; }
+        NSWindow *w = rm_resolve_window(ui_host); NSView *v = w.contentView;
+        if (!w || !v) return;
+        NSEvent *ev = NSApp.currentEvent;
+        if (!ev || ev.window != w || (ev.type != NSEventTypeLeftMouseDown && ev.type != NSEventTypeLeftMouseDragged)) {
+            ev = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDragged location:w.mouseLocationOutsideOfEventStream
+                modifierFlags:NSEvent.modifierFlags timestamp:NSProcessInfo.processInfo.systemUptime
+                windowNumber:w.windowNumber context:nil eventNumber:0 clickCount:1 pressure:1.0];
+        }
+        if (!ev) return;
+        if (!g_drag_source) g_drag_source = [RMDragSource new];
+        g_drag_source.win = w;
+        NSDraggingItem *item = [[NSDraggingItem alloc] initWithPasteboardWriter:u];
+        NSImage *img = (n == 0 ? NSApp.applicationIconImage : nil) ?: [NSWorkspace.sharedWorkspace iconForFile:u.path];
+        NSPoint pt = [v convertPoint:ev.locationInWindow fromView:nil];
+        [item setDraggingFrame:NSMakeRect(pt.x - 32.0, pt.y - 32.0, 64.0, 64.0) contents:img];
+        g_drag_in_flight = YES;
+        NSDraggingSession *sess = [v beginDraggingSessionWithItems:@[item] event:ev source:g_drag_source];
+        if (!sess) { g_drag_in_flight = NO; return; }
+        sess.animatesToStartingPositionsOnCancelOrFail = YES;
+        rc = 0;
+    });
+    return rc;
+}
 int32_t reel_mac_share_file(uint64_t win_ptr, const uint8_t *p, size_t n) {
     NSURL *u = [NSURL fileURLWithPath:rm_str(p, n)]; __block int32_t rc = -1;
     rm_main(^{
-        NSWindow *w = win_ptr ? (__bridge NSWindow *)(void *)(uintptr_t)win_ptr : (NSApp.keyWindow ?: NSApp.mainWindow);
+        NSWindow *w = rm_resolve_window(win_ptr);
         if (!w.contentView) return;
         NSSharingServicePicker *pk = [[NSSharingServicePicker alloc] initWithItems:@[u]];
         [pk showRelativeToRect:NSMakeRect(NSMidX(w.contentView.bounds), NSMidY(w.contentView.bounds), 1, 1) ofView:w.contentView preferredEdge:NSRectEdgeMinY];

@@ -463,6 +463,7 @@ pub service Platform {
     fn launch_at_login_status() -> LaunchAtLoginStatus
     fn launch_at_login_set(enabled: bool) fails { PlatformError }
     fn share_file(nswindow_ptr: u64, path: str) fails { PlatformError }
+    fn begin_file_drag(ui_host: u64, path: str) fails { PlatformError }
     fn check_updates() -> bool
     fn bundle_info() -> BundleInfo fails { PlatformError }
 
@@ -636,6 +637,13 @@ pub layer Platform.Live: Platform needs { MacBridge, ui.desktop.Host } {
         let pb = std.bytes.of_str(path)
         if MacBridge.share_file(nswindow_ptr, pb) != 0i32 {
             fail PlatformError.Failed { message: "Could not show share sheet" }
+        }
+    }
+
+    fn begin_file_drag(ui_host: u64, path: str) fails { PlatformError } {
+        let pb = std.bytes.of_str(path)
+        if MacBridge.begin_file_drag(ui_host, pb) != 0i32 {
+            fail PlatformError.Failed { message: "Could not start file drag" }
         }
     }
 
@@ -874,6 +882,7 @@ pub struct FakeState {
     pub disk_free: Option<u64> = .Some(10737418240u64)
     pub login_status: LaunchAtLoginStatus = LaunchAtLoginStatus.NotRegistered
     pub shared_files: Vec<str> = []
+    pub dragged_files: Vec<str> = []
     pub updates_available: bool = true
     pub update_checks: u64 = 0u64
     pub bundle: BundleInfo = BundleInfo {}
@@ -1015,6 +1024,9 @@ pub layer Platform.Fake: Platform, FakePlatformCtrl {
     }
     fn share_file(_nswindow_ptr: u64, path: str) fails { PlatformError } {
         state.with { mut s => fake_take_error(mut s)?; s.shared_files.push(path.clone()) }
+    }
+    fn begin_file_drag(_ui_host: u64, path: str) fails { PlatformError } {
+        state.with { mut s => fake_take_error(mut s)?; s.dragged_files.push(path.clone()) }
     }
     fn check_updates() -> bool { state.with { mut s => s.update_checks += 1u64; s.updates_available } }
     fn bundle_info() -> BundleInfo fails { PlatformError } {

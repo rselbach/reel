@@ -390,6 +390,9 @@ priv fn handle_welcome_msg(
             let effs = m.core.apply_intent(.OpenSettingsPane(.Shortcuts))
             execute_effects(mut m, move effs, now_s)
         }
+        .BeginDragAppIcon => {
+            m.rt.pending_file_drag = .Some((.Welcome, ""))
+        }
         .Dismiss => {
             let effs = m.core.apply_intent(.DismissWelcome)
             execute_effects(mut m, move effs, now_s)
@@ -1750,6 +1753,28 @@ pub fn flush_runner_ops(
         let _ = r.with_window(.Anchor, |mut sh| {
             let _ = sh.set_dock_icon_visible(visible)
         })
+    }
+
+    // 1b. Keep Welcome floating while guiding System Settings so the user can drag the icon directly.
+    let should_float_welcome = m.core.open_welcome && m.core.permissions.guiding.is_some()
+    if should_float_welcome != m.rt.welcome_floating {
+        let level = if should_float_welcome { ui.WindowLevel.Floating } else { ui.WindowLevel.Normal }
+        if r.with_window(.Core(.Welcome), |mut sh| {
+            let _ = sh.set_window_level(level)
+        }) {
+            m.rt.welcome_floating = should_float_welcome
+        } else if !m.core.open_welcome {
+            m.rt.welcome_floating = false
+        }
+    }
+
+    // 1c. Start native macOS NSDraggingSession for app-icon or file drag-out.
+    if std.mem.take(mut m.rt.pending_file_drag) is .Some((win, path)) {
+        let host = r.window_handle(.Core(win))
+        let _ = match try reel_mac.Platform.begin_file_drag(host, path) {
+            Ok(_) => true
+            Err(_) => false
+        }
     }
 
     // 2. Global hotkey registration / suspension on the always-alive Anchor window.
