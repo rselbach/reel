@@ -1,3 +1,14 @@
 namespace reel_ui
 
 pub const THEME_NAME: str = "reel-graphite"
+pub const APP_NAME: str = "Reel"
+pub const APP_TAGLINE: str = "A simple screen recorder for macOS"
+pub const GITHUB_REPO_URL: str = "https://github.com/rselbach/reel"
+
+pub const WELCOME_WINDOW_W: f32 = 480.0
+pub const WELCOME_WINDOW_H: f32 = 590.0
+pub const ABOUT_WINDOW_W: f32 = 340.0
+pub const ABOUT_WINDOW_H: f32 = 410.0
+pub const COUNTDOWN_HUD_SIZE: f32 = 200.0
+pub const CAMERA_MIN_DIAMETER: f32 = 96.0
+pub const CAMERA_DEFAULT_DIAMETER: f32 = 180.0

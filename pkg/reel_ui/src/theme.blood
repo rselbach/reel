@@ -1,0 +1,643 @@
+namespace reel_ui
+
+/// 4pt spacing grid tokens.
+pub const SPACE_1: f32 = 4.0
+pub const SPACE_2: f32 = 8.0
+pub const SPACE_3: f32 = 12.0
+pub const SPACE_4: f32 = 16.0
+pub const SPACE_5: f32 = 20.0
+pub const SPACE_6: f32 = 24.0
+pub const SPACE_8: f32 = 32.0
+
+/// Corner radii tokens.
+pub const RADIUS_XS: f32 = 4.0
+pub const RADIUS_SM: f32 = 6.0
+pub const RADIUS_MD: f32 = 9.0
+pub const RADIUS_LG: f32 = 12.0
+pub const RADIUS_XL: f32 = 14.0
+pub const RADIUS_WINDOW: f32 = 16.0
+pub const RADIUS_HUD: f32 = 36.0
+pub const RADIUS_PILL: f32 = 999.0
+
+/// Touch/pointer target heights (34–40pt scale from design study).
+pub const CONTROL_H: f32 = 34.0
+pub const PRIMARY_H: f32 = 36.0
+pub const HERO_H: f32 = 40.0
+pub const ICON_BTN_SIZE: f32 = 34.0
+
+/// Semantic tone used by badges, pills, toasts, and inline notices.
+@derive(Copy, Eq)
+pub enum Tone {
+    Neutral
+    Coral
+    Lavender
+    Green
+    Amber
+    Danger
+}
+
+/// Accessibility and motion preferences passed into Reel views.
+@derive(Copy, Eq)
+pub struct ThemePrefs {
+    pub high_contrast: bool = false
+    pub reduced_motion: bool = false
+}
+
+/// Resolved Reel graphite color palette and styling metrics.
+@derive(Copy)
+pub struct Theme {
+    pub prefs: ThemePrefs
+
+    // Graphite surfaces
+    pub desk: ui.Color
+    pub deep: ui.Color
+    pub bar: ui.Color
+    pub card: ui.Color
+    pub elevated: ui.Color
+    pub control: ui.Color
+    pub control_hover: ui.Color
+    pub control_pressed: ui.Color
+    pub ghost_hover: ui.Color
+    pub ghost_pressed: ui.Color
+    pub segment_track: ui.Color
+    pub segment_active: ui.Color
+    pub input_bg: ui.Color
+    pub scrim: ui.Color
+    pub hud_bg: ui.Color
+
+    // Text inks
+    pub ink: ui.Color
+    pub ink_secondary: ui.Color
+    pub dim: ui.Color
+    pub muted: ui.Color
+    pub on_accent: ui.Color
+    pub on_amber: ui.Color
+
+    // Borders & focus
+    pub line: ui.Color
+    pub border_subtle: ui.Color
+    pub border_strong: ui.Color
+    pub focus_ring: ui.Color
+    pub border_w: f32
+
+    // Semantic accents
+    pub coral: ui.Color
+    pub coral_hover: ui.Color
+    pub coral_pressed: ui.Color
+    pub coral_soft: ui.Color
+    pub lavender: ui.Color
+    pub lavender_fill: ui.Color
+    pub lavender_border: ui.Color
+    pub green: ui.Color
+    pub green_soft: ui.Color
+    pub amber: ui.Color
+    pub amber_soft: ui.Color
+    pub danger: ui.Color
+    pub danger_hover: ui.Color
+    pub danger_soft: ui.Color
+}
+
+pub fn Theme.graphite() -> Theme {
+    Theme.from_prefs(ThemePrefs {})
+}
+
+pub fn Theme.from_prefs(prefs: ThemePrefs) -> Theme {
+    let white = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    let black = ui.Color.srgb(0u8, 0u8, 0u8, 1.0)
+
+    if prefs.high_contrast {
+        let desk = ui.Color.from_rgb(0x111217u32, 1.0)
+        let card = ui.Color.from_rgb(0x1b1c24u32, 1.0)
+        let control = ui.Color.from_rgb(0x282a34u32, 1.0)
+        let coral = ui.Color.from_rgb(0xff7a66u32, 1.0)
+        let lavender = ui.Color.from_rgb(0xd8ccffu32, 1.0)
+        let green = ui.Color.from_rgb(0x96f2cfu32, 1.0)
+        let amber = ui.Color.from_rgb(0xffd28au32, 1.0)
+        let danger = ui.Color.from_rgb(0xffa396u32, 1.0)
+
+        Theme {
+            prefs: prefs
+            desk: desk
+            deep: ui.Color.from_rgb(0x090a0eu32, 1.0)
+            bar: ui.Color.from_rgb(0x14151bu32, 1.0)
+            card: card
+            elevated: ui.Color.from_rgb(0x21232cu32, 1.0)
+            control: control
+            control_hover: ui.Color.over_srgb(control, white, 0.14)
+            control_pressed: ui.Color.over_srgb(control, white, 0.22)
+            ghost_hover: ui.Color.over_srgb(desk, white, 0.14)
+            ghost_pressed: ui.Color.over_srgb(desk, white, 0.22)
+            segment_track: ui.Color.from_rgb(0x0b0c10u32, 1.0)
+            segment_active: ui.Color.from_rgb(0x3f4150u32, 1.0)
+            input_bg: ui.Color.from_rgb(0x0d0e13u32, 1.0)
+            scrim: ui.Color.from_rgb(0x05060bu32, 0.78)
+            hud_bg: ui.Color.from_rgb(0x0d0e14u32, 0.96)
+            ink: white
+            ink_secondary: ui.Color.from_rgb(0xe3e4ecu32, 1.0)
+            dim: ui.Color.from_rgb(0xd0d2deu32, 1.0)
+            muted: ui.Color.from_rgb(0xb6b8c7u32, 1.0)
+            on_accent: ui.Color.from_rgb(0x160705u32, 1.0)
+            on_amber: ui.Color.from_rgb(0x1a1000u32, 1.0)
+            line: ui.Color.from_rgb(0x5b5d6eu32, 1.0)
+            border_subtle: ui.Color.from_rgb(0x6e7082u32, 1.0)
+            border_strong: ui.Color.from_rgb(0x9a9cb0u32, 1.0)
+            focus_ring: white
+            border_w: 1.5
+            coral: coral
+            coral_hover: ui.Color.over_srgb(coral, white, 0.18)
+            coral_pressed: ui.Color.over_srgb(coral, black, 0.10)
+            coral_soft: ui.Color.over_srgb(card, coral, 0.24)
+            lavender: lavender
+            lavender_fill: ui.Color.from_rgb(0x615394u32, 1.0)
+            lavender_border: ui.Color.from_rgb(0xb6a4f0u32, 1.0)
+            green: green
+            green_soft: ui.Color.over_srgb(card, green, 0.22)
+            amber: amber
+            amber_soft: ui.Color.over_srgb(card, amber, 0.24)
+            danger: danger
+            danger_hover: ui.Color.over_srgb(card, danger, 0.22)
+            danger_soft: ui.Color.over_srgb(card, danger, 0.18)
+        }
+    } else {
+        let desk = ui.Color.from_rgb(0x1b1c22u32, 1.0)
+        let card = ui.Color.from_rgb(0x24252du32, 1.0)
+        let control = ui.Color.from_rgb(0x2b2c34u32, 1.0)
+        let coral = ui.Color.from_rgb(0xff644fu32, 1.0)
+        let lavender = ui.Color.from_rgb(0xc6b5ffu32, 1.0)
+        let green = ui.Color.from_rgb(0x81e3beu32, 1.0)
+        let amber = ui.Color.from_rgb(0xffc26fu32, 1.0)
+        let danger = ui.Color.from_rgb(0xff9285u32, 1.0)
+
+        Theme {
+            prefs: prefs
+            desk: desk
+            deep: ui.Color.from_rgb(0x0e0f13u32, 1.0)
+            bar: ui.Color.from_rgb(0x18191fu32, 1.0)
+            card: card
+            elevated: ui.Color.from_rgb(0x25262eu32, 1.0)
+            control: control
+            control_hover: ui.Color.over_srgb(control, white, 0.08)
+            control_pressed: ui.Color.over_srgb(control, white, 0.14)
+            ghost_hover: ui.Color.srgb(255u8, 255u8, 255u8, 0.07)
+            ghost_pressed: ui.Color.srgb(255u8, 255u8, 255u8, 0.13)
+            segment_track: ui.Color.from_rgb(0x111217u32, 1.0)
+            segment_active: ui.Color.from_rgb(0x373842u32, 1.0)
+            input_bg: ui.Color.from_rgb(0x14151bu32, 1.0)
+            scrim: ui.Color.from_rgb(0x080911u32, 0.65)
+            hud_bg: ui.Color.from_rgb(0x14151cu32, 0.94)
+            ink: ui.Color.from_rgb(0xf6f5f8u32, 1.0)
+            ink_secondary: ui.Color.from_rgb(0xc4c4cdu32, 1.0)
+            dim: ui.Color.from_rgb(0xacaeb9u32, 1.0)
+            muted: ui.Color.from_rgb(0x9698a4u32, 1.0)
+            on_accent: ui.Color.from_rgb(0x200d0au32, 1.0)
+            on_amber: ui.Color.from_rgb(0x221604u32, 1.0)
+            line: ui.Color.from_rgb(0x34353eu32, 1.0)
+            border_subtle: ui.Color.srgb(255u8, 255u8, 255u8, 0.10)
+            border_strong: ui.Color.srgb(255u8, 255u8, 255u8, 0.18)
+            focus_ring: lavender
+            border_w: 1.0
+            coral: coral
+            coral_hover: ui.Color.from_rgb(0xff8876u32, 1.0)
+            coral_pressed: ui.Color.over_srgb(coral, black, 0.12)
+            coral_soft: ui.Color.over_srgb(card, coral, 0.16)
+            lavender: lavender
+            lavender_fill: ui.Color.from_rgb(0x54487du32, 1.0)
+            lavender_border: ui.Color.from_rgb(0x8e78d2u32, 1.0)
+            green: green
+            green_soft: ui.Color.over_srgb(card, green, 0.14)
+            amber: amber
+            amber_soft: ui.Color.over_srgb(card, amber, 0.18)
+            danger: danger
+            danger_hover: ui.Color.srgb(255u8, 146u8, 133u8, 0.14)
+            danger_soft: ui.Color.over_srgb(card, danger, 0.14)
+        }
+    }
+}
+
+pub fn Theme.with_high_contrast(t: Theme, hc: bool) -> Theme {
+    Theme.from_prefs(ThemePrefs { high_contrast: hc, ..t.prefs })
+}
+
+pub fn Theme.with_reduced_motion(t: Theme, rm: bool) -> Theme {
+    Theme.from_prefs(ThemePrefs { reduced_motion: rm, ..t.prefs })
+}
+
+/// Standard interactive transition that collapses to Snap under reduced motion.
+pub fn Theme.transition_ui(t: Theme) -> ui.Transition {
+    if t.prefs.reduced_motion {
+        ui.Transition.Snap
+    } else {
+        ui.Transition.Curve(motion.SWIFT.enter)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Typography
+// ---------------------------------------------------------------------------
+
+pub fn Theme.font_brand(_t: Theme) -> ui.Font {
+    ui.Font {
+        size_pt: 23.0
+        face: ui.FACE_BOLD
+        explicit_face: true
+        letter_spacing: -0.6
+    }
+}
+
+pub fn Theme.font_title(_t: Theme) -> ui.Font {
+    ui.Font {
+        size_pt: 22.0
+        face: ui.FACE_BOLD
+        explicit_face: true
+        letter_spacing: -0.4
+    }
+}
+
+pub fn Theme.font_heading(_t: Theme) -> ui.Font {
+    ui.Font {
+        size_pt: 15.0
+        face: ui.FACE_SEMIBOLD
+        explicit_face: true
+    }
+}
+
+pub fn Theme.font_body(_t: Theme) -> ui.Font {
+    ui.Font {
+        size_pt: 14.0
+        face: ui.FACE_REGULAR
+        explicit_face: true
+    }
+}
+
+pub fn Theme.font_body_medium(_t: Theme) -> ui.Font {
+    ui.Font {
+        size_pt: 14.0
+        face: ui.FACE_MEDIUM
+        explicit_face: true
+    }
+}
+
+pub fn Theme.font_body_semibold(_t: Theme) -> ui.Font {
+    ui.Font {
+        size_pt: 14.0
+        face: ui.FACE_SEMIBOLD
+        explicit_face: true
+    }
+}
+
+pub fn Theme.font_control(_t: Theme) -> ui.Font {
+    ui.Font {
+        size_pt: 13.0
+        face: ui.FACE_SEMIBOLD
+        explicit_face: true
+    }
+}
+
+pub fn Theme.font_small(_t: Theme) -> ui.Font {
+    ui.Font {
+        size_pt: 12.0
+        face: ui.FACE_REGULAR
+        explicit_face: true
+    }
+}
+
+pub fn Theme.font_caption(_t: Theme) -> ui.Font {
+    ui.Font {
+        size_pt: 11.0
+        face: ui.FACE_MEDIUM
+        explicit_face: true
+    }
+}
+
+pub fn Theme.font_mono(_t: Theme, size_pt: f32) -> ui.Font {
+    ui.Font {
+        size_pt: size_pt
+        face: ui.FACE_TABULAR_MONO
+        explicit_face: true
+        tabular_digits: true
+    }
+}
+
+pub fn Theme.font_clock(t: Theme) -> ui.Font {
+    t.font_mono(13.0)
+}
+
+pub fn Theme.font_countdown(_t: Theme) -> ui.Font {
+    ui.Font {
+        size_pt: 46.0
+        face: ui.FACE_BOLD
+        explicit_face: true
+        tabular_digits: true
+        align: ui.TextAlign.Center
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Semantic tone helpers
+// ---------------------------------------------------------------------------
+
+pub fn Theme.tone_fg(t: Theme, tone: Tone) -> ui.Color {
+    match tone {
+        .Neutral => t.ink_secondary
+        .Coral => t.coral
+        .Lavender => t.lavender
+        .Green => t.green
+        .Amber => t.amber
+        .Danger => t.danger
+    }
+}
+
+pub fn Theme.tone_bg(t: Theme, tone: Tone) -> ui.Color {
+    match tone {
+        .Neutral => t.control
+        .Coral => t.coral_soft
+        .Lavender => t.lavender_fill
+        .Green => t.green_soft
+        .Amber => t.amber_soft
+        .Danger => t.danger_soft
+    }
+}
+
+pub fn Theme.tone_border(t: Theme, tone: Tone) -> ui.Color {
+    match tone {
+        .Neutral => t.border_subtle
+        .Coral => t.coral.with_alpha(0.55)
+        .Lavender => t.lavender_border
+        .Green => t.green.with_alpha(0.45)
+        .Amber => t.amber.with_alpha(0.55)
+        .Danger => t.danger.with_alpha(0.50)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reusable ui.Style helpers
+// ---------------------------------------------------------------------------
+
+pub fn Theme.window_bg(t: Theme) -> ui.Style {
+    ui.Style.plain().with_bg(t.desk).with_color(t.ink).with_font(t.font_body())
+}
+
+pub fn Theme.bar_style(t: Theme) -> ui.Style {
+    ui.Style.plain()
+        .with_bg(t.bar)
+        .with_color(t.ink)
+        .with_border(t.border_w, t.line)
+}
+
+pub fn Theme.card_style(t: Theme) -> ui.Style {
+    ui.Style.plain()
+        .with_bg(t.card)
+        .with_color(t.ink)
+        .with_radius(RADIUS_LG)
+        .with_border(t.border_w, t.line)
+}
+
+pub fn Theme.elevated_style(t: Theme) -> ui.Style {
+    ui.Style {
+        bg: .Some(t.elevated)
+        color: .Some(t.ink)
+        radius: RADIUS_XL
+        border_w: t.border_w
+        border: .Some(t.border_strong)
+        shadow_blur: 24.0
+        shadow_dy: 8.0
+        shadow_alpha: 0.48
+        ..ui.Style.plain()
+    }
+}
+
+pub fn Theme.divider_style(t: Theme) -> ui.Style {
+    ui.Style.plain().with_bg(t.line)
+}
+
+pub fn Theme.text_title(t: Theme) -> ui.Style {
+    ui.Style.plain().with_color(t.ink).with_font(t.font_title())
+}
+
+pub fn Theme.text_heading(t: Theme) -> ui.Style {
+    ui.Style.plain().with_color(t.ink).with_font(t.font_heading())
+}
+
+pub fn Theme.text_body(t: Theme) -> ui.Style {
+    ui.Style.plain().with_color(t.ink).with_font(t.font_body())
+}
+
+pub fn Theme.text_body_semibold(t: Theme) -> ui.Style {
+    ui.Style.plain().with_color(t.ink).with_font(t.font_body_semibold())
+}
+
+pub fn Theme.text_secondary(t: Theme) -> ui.Style {
+    ui.Style.plain().with_color(t.ink_secondary).with_font(t.font_body())
+}
+
+pub fn Theme.text_dim(t: Theme) -> ui.Style {
+    ui.Style.plain().with_color(t.dim).with_font(t.font_small())
+}
+
+pub fn Theme.text_caption(t: Theme) -> ui.Style {
+    ui.Style.plain().with_color(t.muted).with_font(t.font_caption())
+}
+
+pub fn Theme.text_mono(t: Theme, size_pt: f32) -> ui.Style {
+    ui.Style.plain().with_color(t.ink).with_font(t.font_mono(size_pt))
+}
+
+pub fn Theme.text_accent(t: Theme) -> ui.Style {
+    ui.Style.plain().with_color(t.coral).with_font(t.font_small())
+}
+
+pub fn Theme.text_danger(t: Theme) -> ui.Style {
+    ui.Style.plain().with_color(t.danger).with_font(t.font_small())
+}
+
+pub fn Theme.text_amber(t: Theme) -> ui.Style {
+    ui.Style.plain().with_color(t.amber).with_font(t.font_small())
+}
+
+pub fn Theme.btn_primary(t: Theme, disabled: bool) -> ui.Style {
+    let base = ui.Style {
+        bg: .Some(t.coral)
+        hover_bg: .Some(t.coral_hover)
+        pressed_bg: .Some(t.coral_pressed)
+        color: .Some(t.on_accent)
+        hover_color: .Some(t.on_accent)
+        pressed_color: .Some(t.on_accent)
+        border_w: if t.prefs.high_contrast { 1.5 } else { 0.0 }
+        border: if t.prefs.high_contrast { .Some(t.focus_ring) } else { .None }
+        radius: RADIUS_MD
+        pad: ui.Insets.xy(SPACE_4, SPACE_2)
+        font: ui.Font { size_pt: 14.0, face: ui.FACE_BOLD, explicit_face: true, align: .Center }
+        text_align: .Some(ui.TextAlign.Center)
+        opacity: if disabled { 0.38 } else { 1.0 }
+        transition: t.transition_ui()
+        ..ui.Style.plain()
+    }
+    base
+}
+
+pub fn Theme.btn_soft(t: Theme, disabled: bool) -> ui.Style {
+    ui.Style {
+        bg: .Some(t.control)
+        hover_bg: .Some(t.control_hover)
+        pressed_bg: .Some(t.control_pressed)
+        color: .Some(t.ink)
+        border_w: t.border_w
+        border: .Some(t.border_subtle)
+        hover_border: .Some(t.border_strong)
+        pressed_border: .Some(t.focus_ring)
+        radius: RADIUS_MD
+        pad: ui.Insets.xy(SPACE_3, SPACE_2)
+        font: ui.Font { size_pt: 13.0, face: ui.FACE_SEMIBOLD, explicit_face: true, align: .Center }
+        text_align: .Some(ui.TextAlign.Center)
+        opacity: if disabled { 0.38 } else { 1.0 }
+        transition: t.transition_ui()
+        ..ui.Style.plain()
+    }
+}
+
+pub fn Theme.btn_ghost(t: Theme, disabled: bool) -> ui.Style {
+    ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(t.ghost_hover)
+        pressed_bg: .Some(t.ghost_pressed)
+        color: .Some(t.ink)
+        border_w: if t.prefs.high_contrast { 1.0 } else { 0.0 }
+        border: if t.prefs.high_contrast { .Some(t.border_subtle) } else { .None }
+        pressed_border: .Some(t.focus_ring)
+        radius: RADIUS_MD
+        pad: ui.Insets.xy(SPACE_3, SPACE_2)
+        font: ui.Font { size_pt: 13.0, face: ui.FACE_SEMIBOLD, explicit_face: true, align: .Center }
+        text_align: .Some(ui.TextAlign.Center)
+        opacity: if disabled { 0.38 } else { 1.0 }
+        transition: t.transition_ui()
+        ..ui.Style.plain()
+    }
+}
+
+pub fn Theme.btn_danger(t: Theme, disabled: bool) -> ui.Style {
+    ui.Style {
+        bg: .Some(t.danger_soft)
+        hover_bg: .Some(t.danger_hover)
+        pressed_bg: .Some(t.danger.with_alpha(0.28))
+        color: .Some(t.danger)
+        border_w: t.border_w
+        border: .Some(t.danger.with_alpha(0.45))
+        pressed_border: .Some(t.danger)
+        radius: RADIUS_MD
+        pad: ui.Insets.xy(SPACE_3, SPACE_2)
+        font: ui.Font { size_pt: 13.0, face: ui.FACE_SEMIBOLD, explicit_face: true, align: .Center }
+        text_align: .Some(ui.TextAlign.Center)
+        opacity: if disabled { 0.38 } else { 1.0 }
+        transition: t.transition_ui()
+        ..ui.Style.plain()
+    }
+}
+
+pub fn Theme.btn_link(t: Theme, disabled: bool) -> ui.Style {
+    ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(t.ghost_hover)
+        pressed_bg: .Some(t.ghost_pressed)
+        color: .Some(t.coral)
+        hover_color: .Some(t.coral_hover)
+        radius: RADIUS_SM
+        pad: ui.Insets.xy(SPACE_2, SPACE_1)
+        font: ui.Font { size_pt: 13.0, face: ui.FACE_SEMIBOLD, explicit_face: true }
+        opacity: if disabled { 0.38 } else { 1.0 }
+        transition: t.transition_ui()
+        ..ui.Style.plain()
+    }
+}
+
+pub fn Theme.btn_icon(t: Theme, active: bool) -> ui.Style {
+    let bg = if active { t.segment_active } else { t.control }
+    ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(t.control_hover)
+        pressed_bg: .Some(t.control_pressed)
+        color: .Some(t.ink)
+        border_w: t.border_w
+        border: .Some(if active { t.border_strong } else { t.border_subtle })
+        pressed_border: .Some(t.focus_ring)
+        radius: RADIUS_MD
+        font: ui.Font { size_pt: 13.0, face: ui.FACE_SEMIBOLD, explicit_face: true, align: .Center }
+        text_align: .Some(ui.TextAlign.Center)
+        transition: t.transition_ui()
+        ..ui.Style.plain()
+    }
+}
+
+pub fn Theme.kbd_style(t: Theme) -> ui.Style {
+    ui.Style {
+        bg: .Some(t.control)
+        color: .Some(t.ink)
+        border_w: t.border_w
+        border: .Some(t.border_strong)
+        radius: RADIUS_SM
+        pad: ui.Insets.xy(SPACE_2, 3.0)
+        font: t.font_mono(12.0)
+        ..ui.Style.plain()
+    }
+}
+
+pub fn Theme.badge_style(t: Theme, tone: Tone) -> ui.Style {
+    ui.Style {
+        bg: .Some(t.tone_bg(tone))
+        color: .Some(t.tone_fg(tone))
+        border_w: t.border_w
+        border: .Some(t.tone_border(tone))
+        radius: RADIUS_SM
+        pad: ui.Insets.xy(SPACE_2, 3.0)
+        font: t.font_caption()
+        ..ui.Style.plain()
+    }
+}
+
+pub fn Theme.pill_style(t: Theme, tone: Tone) -> ui.Style {
+    ui.Style {
+        bg: .Some(t.tone_bg(tone))
+        color: .Some(t.tone_fg(tone))
+        border_w: t.border_w
+        border: .Some(t.tone_border(tone))
+        radius: RADIUS_PILL
+        corners: ui.CornerShape.Capsule
+        pad: ui.Insets.xy(10.0, 4.0)
+        font: ui.Font { size_pt: 12.0, face: ui.FACE_SEMIBOLD, explicit_face: true }
+        ..ui.Style.plain()
+    }
+}
+
+pub fn Theme.toast_style(t: Theme, tone: Tone) -> ui.Style {
+    ui.Style {
+        bg: .Some(t.elevated)
+        color: .Some(t.ink)
+        border_w: t.border_w
+        border: .Some(t.tone_border(tone))
+        radius: RADIUS_XL
+        pad: ui.Insets.xy(SPACE_4, 10.0)
+        shadow_blur: 20.0
+        shadow_dy: 6.0
+        shadow_alpha: 0.45
+        overlay: true
+        blocks_input: false
+        ..ui.Style.plain()
+    }
+}
+
+pub fn Theme.modal_scrim_style(t: Theme) -> ui.Style {
+    ui.Style {
+        bg: .Some(t.scrim)
+        overlay: true
+        blocks_input: true
+        ..ui.Style.plain()
+    }
+}
+
+pub fn Theme.modal_sheet_style(t: Theme) -> ui.Style {
+    ui.Style {
+        pad: ui.Insets.all(22.0)
+        overlay: true
+        blocks_input: true
+        ..t.elevated_style()
+    }
+}

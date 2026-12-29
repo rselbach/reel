@@ -1,0 +1,333 @@
+namespace reel_ui
+
+/// Camera bubble mask shape matching CameraOverlayWindow.swift.
+@derive(Copy, Eq)
+pub enum CameraShape {
+    Circle
+    RoundedSquare
+}
+
+/// Quick-action size presets (Small 15%, Medium 20%, Large 25%).
+@derive(Copy, Eq)
+pub enum CameraSizePreset {
+    Small
+    Medium
+    Large
+}
+
+pub fn CameraSizePreset.label(p: CameraSizePreset) -> str {
+    match p {
+        .Small => "S"
+        .Medium => "M"
+        .Large => "L"
+    }
+}
+
+pub fn CameraSizePreset.accessible_name(p: CameraSizePreset) -> str {
+    match p {
+        .Small => "Small camera size"
+        .Medium => "Medium camera size"
+        .Large => "Large camera size"
+    }
+}
+
+pub fn CameraSizePreset.next(p: CameraSizePreset) -> CameraSizePreset {
+    match p {
+        .Small => .Medium
+        .Medium => .Large
+        .Large => .Small
+    }
+}
+
+/// Flat view model for the non-activating Camera Preview FloatingPanel.
+pub struct CameraOverlayViewModel {
+    /// Decoded frame image, when presenting via `ui.ImageId`.
+    pub image: ui.ImageId = ui.ImageId.none()
+    /// GPU external surface slot (e.g. IOSurface / CAMetalLayer bridge), when active.
+    pub external_slot: Option<u32> = .None
+    pub shape: CameraShape = .Circle
+    pub size_preset: CameraSizePreset = .Medium
+    pub is_paused: bool = false
+    /// Forces hover controls visible (combined with live pointer hover).
+    pub is_hovered: bool = false
+    pub is_disconnected: bool = false
+    pub diameter_pt: f32 = CAMERA_DEFAULT_DIAMETER
+    pub theme: ThemePrefs = ThemePrefs {}
+}
+
+/// User intents emitted by the Camera overlay hover controls.
+@derive(Copy, Eq)
+pub enum CameraOverlayMsg {
+    ToggleShape
+    SetSize(CameraSizePreset)
+    CycleSize
+    Hide
+}
+
+pub fn CameraOverlayViewModel.corner_radius(vm: CameraOverlayViewModel) -> f32 {
+    let side = std.num.max(vm.diameter_pt, CAMERA_MIN_DIAMETER)
+    match vm.shape {
+        .Circle => side * 0.5
+        .RoundedSquare => std.f32.round(side * 0.16)
+    }
+}
+
+/// Draws the non-activating Camera preview floating panel:
+/// circle or rounded-square masked video surface (`ui.ExternalSlot` / `ui.ImageId`),
+/// subtle shadow, amber PAUSED badge, and hover controls (shape toggle, S/M/L size, hide).
+pub fn draw_camera_overlay(vm: CameraOverlayViewModel, mut v: ui.View<CameraOverlayMsg>) {
+    let t = Theme.from_prefs(vm.theme)
+    let side = std.num.max(vm.diameter_pt, CAMERA_MIN_DIAMETER)
+    let radius = vm.corner_radius()
+    let corners = match vm.shape {
+        .Circle => ui.CornerShape.Circle
+        .RoundedSquare => ui.CornerShape.Rounded
+    }
+
+    let root_id = v.scope_id().child("camera-bubble")
+    let show_hover = vm.is_hovered || v.hover_within(root_id)
+
+    let bubble_st = v.style(ui.Style {
+        bg: .Some(t.deep)
+        radius: radius
+        corners: corners
+        border_w: if t.prefs.high_contrast { 2.5 } else { 2.0 }
+        border: .Some(if show_hover {
+            ui.Color.srgb(255u8, 255u8, 255u8, 0.85)
+        } else {
+            ui.Color.srgb(255u8, 255u8, 255u8, 0.28)
+        })
+        clip_children: true
+        shadow_blur: 16.0
+        shadow_dy: 4.0
+        shadow_alpha: 0.45
+        ..ui.Style.plain()
+    })
+
+    let paused_pill_st = v.style(ui.Style {
+        bg: .Some(t.amber)
+        color: .Some(t.on_amber)
+        radius: RADIUS_PILL
+        corners: ui.CornerShape.Capsule
+        pad: ui.Insets.xy(8.0, 3.0)
+        border_w: if t.prefs.high_contrast { 1.5 } else { 0.0 }
+        border: if t.prefs.high_contrast { .Some(t.on_amber) } else { .None }
+        shadow_blur: 6.0
+        shadow_dy: 1.0
+        shadow_alpha: 0.35
+        ..ui.Style.plain()
+    })
+    let paused_txt_st = v.style(ui.Style.plain().with_color(t.on_amber).with_font(ui.Font {
+        size_pt: 10.0
+        face: ui.FACE_BOLD
+        explicit_face: true
+    }))
+
+    let bar_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(12u8, 13u8, 18u8, 0.82))
+        border_w: 1.0
+        border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.20))
+        radius: RADIUS_PILL
+        corners: ui.CornerShape.Capsule
+        pad: ui.Insets.xy(6.0, 3.0)
+        ..ui.Style.plain()
+    })
+    let ctrl_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.18))
+        pressed_bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.28))
+        color: .Some(t.ink)
+        radius: RADIUS_PILL
+        corners: ui.CornerShape.Capsule
+        pad: ui.Insets.xy(5.0, 2.0)
+        font: ui.Font { size_pt: 10.0, face: ui.FACE_SEMIBOLD, explicit_face: true, align: .Center }
+        text_align: .Some(ui.TextAlign.Center)
+        ..ui.Style.plain()
+    })
+    let ctrl_active_st = v.style(ui.Style {
+        bg: .Some(t.coral)
+        hover_bg: .Some(t.coral_hover)
+        pressed_bg: .Some(t.coral_pressed)
+        color: .Some(t.on_accent)
+        radius: RADIUS_PILL
+        corners: ui.CornerShape.Capsule
+        pad: ui.Insets.xy(5.0, 2.0)
+        font: ui.Font { size_pt: 10.0, face: ui.FACE_BOLD, explicit_face: true, align: .Center }
+        text_align: .Some(ui.TextAlign.Center)
+        ..ui.Style.plain()
+    })
+
+    let is_circle = vm.shape == .Circle
+    let disconnected = vm.is_disconnected
+    let placeholder_bg = t.deep
+    let placeholder_ink = t.dim
+    let handle_fill = ui.Color.srgb(255u8, 255u8, 255u8, 0.95)
+    let handle_ring = ui.Color.srgb(0u8, 0u8, 0u8, 0.45)
+
+    v.stack(
+        "camera-root",
+        ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center },
+    ) { mut v =>
+        v.stack(
+            "camera-bubble",
+            ui.Box {
+                w: .Fixed { pt: side }
+                h: .Fixed { pt: side }
+                align: .Center
+                justify: .Center
+                style: bubble_st
+            },
+        ) { mut v =>
+            // 1. Video surface (external GPU slot, image frame, or placeholder)
+            if vm.external_slot is .Some(slot_id) {
+                v.surface("camera-surface", slot_id, .Fill, .Fill)
+                v.describe_image("Live camera preview")
+            } else if !vm.image.is_none() {
+                v.image("camera-image", ui.Size.new(side, side), vm.image)
+                v.describe_image("Live camera preview")
+            } else {
+                v.canvas_static("camera-placeholder", ui.Size.new(side, side)) { mut c =>
+                    canvas_fill_rect(mut c, 0.0, 0.0, side, side, placeholder_bg)
+                    let cx = side * 0.5
+                    let cy = side * 0.5
+                    // Minimal person silhouette or disconnected slash
+                    canvas_fill_circle(mut c, cx, cy - side * 0.10, side * 0.13, 20u32, placeholder_ink.with_alpha(0.35))
+                    canvas_fill_circle(mut c, cx, cy + side * 0.24, side * 0.24, 24u32, placeholder_ink.with_alpha(0.28))
+                    if disconnected {
+                        let slash_st = ui.canvas.StrokeStyle {
+                            width: 3.0
+                            ink: t.danger
+                            caps: ui.CAP_ROUND
+                            ..ui.canvas.StrokeStyle.plain(t.danger)
+                        }
+                        c.line(
+                            ui.canvas.Pt.new(cx - side * 0.22, cy - side * 0.22),
+                            ui.canvas.Pt.new(cx + side * 0.22, cy + side * 0.22),
+                            slash_st,
+                        )
+                    }
+                }
+                if disconnected {
+                    v.describe_image("Camera disconnected")
+                } else {
+                    v.describe_image("Camera preview waiting for frames")
+                }
+            }
+
+            // 2. Corner resize dots when hovered
+            if show_hover {
+                v.canvas_static("camera-resize-chrome", ui.Size.new(side, side)) { mut c =>
+                    let cx = side * 0.5
+                    let cy = side * 0.5
+                    let offset = if is_circle {
+                        (side * 0.5 - 6.0) * 0.70710677
+                    } else {
+                        side * 0.5 - 9.0
+                    }
+                    let pts: [ui.canvas.Pt; 4] = [
+                        ui.canvas.Pt.new(cx - offset, cy - offset),
+                        ui.canvas.Pt.new(cx + offset, cy - offset),
+                        ui.canvas.Pt.new(cx - offset, cy + offset),
+                        ui.canvas.Pt.new(cx + offset, cy + offset),
+                    ]
+                    for p in pts {
+                        canvas_fill_circle(mut c, p.x, p.y, 4.5, 12u32, handle_ring)
+                        canvas_fill_circle(mut c, p.x, p.y, 3.2, 12u32, handle_fill)
+                    }
+                }
+                v.decorative()
+            }
+
+            // 3. Top Paused badge + bottom hover quick-action pill
+            let vpad = std.num.max(8.0, side * 0.08)
+            v.col(
+                "camera-chrome-col",
+                ui.Box {
+                    w: .Fill
+                    h: .Fill
+                    align: .Center
+                    justify: .SpaceBetween
+                    pad: ui.Insets.xy(SPACE_2, vpad)
+                },
+            ) { mut v =>
+                if vm.is_paused {
+                    v.row(
+                        "paused-badge",
+                        ui.Box { w: .Hug, h: .Hug, gap: 3.0, align: .Center, style: paused_pill_st },
+                    ) { mut v =>
+                        v.text("paused-icon", "❚❚", paused_txt_st)
+                        v.decorative()
+                        v.text("paused-label", "PAUSED", paused_txt_st)
+                    }
+                    v.describe_label("Recording paused")
+                } else {
+                    v.spacer("paused-spacer", .Fixed { pt: 1.0 }, .Fixed { pt: 1.0 })
+                }
+
+                if show_hover && side >= 108.0 {
+                    v.row(
+                        "camera-controls",
+                        ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center, style: bar_st },
+                    ) { mut v =>
+                        let shape_glyph = if is_circle { "▢" } else { "○" }
+                        let shape_label = if is_circle {
+                            "Switch to rounded square"
+                        } else {
+                            "Switch to circle"
+                        }
+                        v.button_box(
+                            "btn-shape",
+                            shape_glyph,
+                            .Hug,
+                            .Fixed { pt: 22.0 },
+                            ctrl_st,
+                            .ToggleShape,
+                        )
+                        v.describe_label(shape_label)
+
+                        if side >= 156.0 {
+                            let sizes: [CameraSizePreset; 3] = [.Small, .Medium, .Large]
+                            for preset in sizes {
+                                let is_sel = vm.size_preset == preset
+                                let st = if is_sel { ctrl_active_st } else { ctrl_st }
+                                let lbl = preset.label()
+                                v.button_box(
+                                    "btn-size-${lbl}",
+                                    lbl,
+                                    .Hug,
+                                    .Fixed { pt: 22.0 },
+                                    st,
+                                    .SetSize(preset),
+                                )
+                                v.describe_radio(is_sel)
+                                v.describe_label(preset.accessible_name())
+                            }
+                        } else {
+                            v.button_box(
+                                "btn-cycle-size",
+                                vm.size_preset.label(),
+                                .Hug,
+                                .Fixed { pt: 22.0 },
+                                ctrl_st,
+                                .CycleSize,
+                            )
+                            v.describe_label("Cycle camera size")
+                        }
+
+                        v.button_box(
+                            "btn-hide",
+                            "✕",
+                            .Hug,
+                            .Fixed { pt: 22.0 },
+                            ctrl_st,
+                            .Hide,
+                        )
+                        v.describe_label("Hide camera overlay")
+                    }
+                } else {
+                    v.spacer("controls-spacer", .Fixed { pt: 1.0 }, .Fixed { pt: 1.0 })
+                }
+            }
+        }
+    }
+}

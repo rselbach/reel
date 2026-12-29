@@ -1,0 +1,365 @@
+namespace reel_ui
+
+/// Permission categories shown in the Welcome & Permission Gate window.
+@derive(Copy, Eq)
+pub enum WelcomePermissionKind {
+    Microphone
+    Camera
+    ScreenRecording
+}
+
+/// Actionable permission status for one row.
+@derive(Copy, Eq)
+pub enum WelcomePermissionStatus {
+    NotRequested
+    Missing
+    NeedsRelaunch
+    Granted
+}
+
+/// View data for a single permission row.
+pub struct WelcomePermissionRow {
+    pub kind: WelcomePermissionKind
+    pub status: WelcomePermissionStatus = .NotRequested
+    pub is_guiding: bool = false
+    pub can_relaunch: bool = true
+}
+
+/// Flat view model for the Welcome & Permission Gate window.
+pub struct WelcomeViewModel {
+    pub permissions: Vec<WelcomePermissionRow> = []
+    pub shortcut_label: Option<str> = .None
+    pub shortcut_conflict: bool = false
+    pub show_fix_shortcut: bool = true
+    pub theme: ThemePrefs = ThemePrefs {}
+}
+
+/// User intents emitted by the Welcome window.
+@derive(Copy, Eq)
+pub enum WelcomeMsg {
+    Grant(WelcomePermissionKind)
+    Relaunch
+    OpenShortcutsSettings
+    Dismiss
+}
+
+pub fn WelcomePermissionKind.title(kind: WelcomePermissionKind) -> str {
+    match kind {
+        .Microphone => "Microphone"
+        .Camera => "Camera"
+        .ScreenRecording => "Screen & System Audio Recording"
+    }
+}
+
+pub fn WelcomePermissionKind.detail(kind: WelcomePermissionKind) -> str {
+    match kind {
+        .Microphone => "Optional. Records your voice along with the screen."
+        .Camera => "Optional. Shows you in a bubble over the recording."
+        .ScreenRecording => "Required to record your displays, windows, and the sound your Mac plays."
+    }
+}
+
+pub fn WelcomePermissionKind.key_slug(kind: WelcomePermissionKind) -> str {
+    match kind {
+        .Microphone => "mic"
+        .Camera => "cam"
+        .ScreenRecording => "screen"
+    }
+}
+
+pub fn WelcomePermissionRow.message(row: WelcomePermissionRow) -> str {
+    if row.status == .NeedsRelaunch {
+        return "Allowed. Relaunch Reel to start recording."
+    }
+    if row.is_guiding {
+        return match row.kind {
+            .ScreenRecording => "Drag the Reel icon above into the list in System Settings, or turn on Reel if it's listed."
+            .Microphone | .Camera => "Turn on Reel in the list in System Settings."
+        }
+    }
+    row.kind.detail()
+}
+
+pub fn WelcomeViewModel.default_setup() -> WelcomeViewModel {
+    WelcomeViewModel {
+        permissions: [
+            WelcomePermissionRow { kind: .Microphone, status: .NotRequested }
+            WelcomePermissionRow { kind: .Camera, status: .NotRequested }
+            WelcomePermissionRow { kind: .ScreenRecording, status: .Missing }
+        ]
+        shortcut_label: .Some("⇧⌘R")
+        shortcut_conflict: false
+        show_fix_shortcut: true
+        theme: ThemePrefs {}
+    }
+}
+
+pub fn WelcomeViewModel.screen_status(vm: WelcomeViewModel) -> WelcomePermissionStatus {
+    for row in vm.permissions {
+        if row.kind == .ScreenRecording {
+            return row.status
+        }
+    }
+    .Missing
+}
+
+pub fn WelcomeViewModel.screen_granted(vm: WelcomeViewModel) -> bool {
+    vm.screen_status() == .Granted
+}
+
+pub fn WelcomeViewModel.screen_missing(vm: WelcomeViewModel) -> bool {
+    vm.screen_status() == .Missing
+}
+
+priv fn draw_permission_icon<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    kind: WelcomePermissionKind,
+    t: Theme,
+) {
+    let badge_st = v.style(ui.Style {
+        bg: .Some(t.control)
+        border_w: t.border_w
+        border: .Some(t.border_subtle)
+        radius: 8.0
+        ..ui.Style.plain()
+    })
+    let stroke_ink = t.ink
+    let accent = t.coral
+    v.stack(
+        key,
+        ui.Box {
+            w: .Fixed { pt: 32.0 }
+            h: .Fixed { pt: 32.0 }
+            align: .Center
+            justify: .Center
+            style: badge_st
+        },
+    ) { mut v =>
+        v.canvas_static("glyph", ui.Size.new(20.0, 20.0)) { mut c =>
+            let st = ui.canvas.StrokeStyle {
+                width: 1.6
+                ink: stroke_ink
+                caps: ui.CAP_ROUND
+                ..ui.canvas.StrokeStyle.plain(stroke_ink)
+            }
+            match kind {
+                .Microphone => {
+                    // Capsule head + stand arc + base
+                    canvas_fill_rect(mut c, 7.5, 3.0, 5.0, 8.0, stroke_ink)
+                    c.arc(ui.canvas.Pt.new(10.0, 9.5), 5.0, 0.2, std.f32.PI - 0.2, st)
+                    c.line(ui.canvas.Pt.new(10.0, 14.5), ui.canvas.Pt.new(10.0, 17.5), st)
+                    c.line(ui.canvas.Pt.new(6.5, 17.5), ui.canvas.Pt.new(13.5, 17.5), st)
+                }
+                .Camera => {
+                    // Camera body + lens wedge
+                    c.line(ui.canvas.Pt.new(3.0, 6.0), ui.canvas.Pt.new(12.5, 6.0), st)
+                    c.line(ui.canvas.Pt.new(12.5, 6.0), ui.canvas.Pt.new(12.5, 14.0), st)
+                    c.line(ui.canvas.Pt.new(12.5, 14.0), ui.canvas.Pt.new(3.0, 14.0), st)
+                    c.line(ui.canvas.Pt.new(3.0, 14.0), ui.canvas.Pt.new(3.0, 6.0), st)
+                    c.tri_solid(
+                        ui.canvas.Pt.new(13.0, 10.0),
+                        ui.canvas.Pt.new(17.5, 6.8),
+                        ui.canvas.Pt.new(17.5, 13.2),
+                        stroke_ink,
+                        0u32,
+                    )
+                }
+                .ScreenRecording => {
+                    // Display frame + stand + coral record dot
+                    c.line(ui.canvas.Pt.new(2.5, 4.0), ui.canvas.Pt.new(17.5, 4.0), st)
+                    c.line(ui.canvas.Pt.new(17.5, 4.0), ui.canvas.Pt.new(17.5, 13.5), st)
+                    c.line(ui.canvas.Pt.new(17.5, 13.5), ui.canvas.Pt.new(2.5, 13.5), st)
+                    c.line(ui.canvas.Pt.new(2.5, 13.5), ui.canvas.Pt.new(2.5, 4.0), st)
+                    c.line(ui.canvas.Pt.new(7.0, 16.5), ui.canvas.Pt.new(13.0, 16.5), st)
+                    canvas_fill_circle(mut c, 10.0, 8.75, 2.4, 14u32, accent)
+                }
+            }
+        }
+        v.decorative()
+    }
+    v.decorative()
+}
+
+/// Draws the Welcome & Permission Gate screen.
+pub fn draw_welcome(vm: WelcomeViewModel, mut v: ui.View<WelcomeMsg>) {
+    let t = Theme.from_prefs(vm.theme)
+    let bg_st = v.style(t.window_bg().with_pad_all(SPACE_6))
+    let title_st = v.style(ui.Style {
+        text_align: .Some(ui.TextAlign.Center)
+        ..t.text_title()
+    })
+    let explainer_st = v.style(ui.Style {
+        text_align: .Some(ui.TextAlign.Center)
+        ..t.text_secondary()
+    })
+    let dim_st = v.style(t.text_dim())
+    let row_title_st = v.style(t.text_body_semibold())
+    let guide_st = v.style(t.text_accent())
+    let card_st = v.style(t.card_style())
+    let icon_wrap_st = v.style(ui.Style {
+        bg: .Some(t.card)
+        border_w: t.border_w
+        border: .Some(t.border_subtle)
+        radius: 22.0
+        pad: ui.Insets.all(SPACE_3)
+        ..ui.Style.plain()
+    })
+
+    let screen_granted = vm.screen_granted()
+    let screen_missing = vm.screen_missing()
+
+    v.col(
+        "welcome-root",
+        ui.Box {
+            w: .Fill
+            h: .Fill
+            gap: SPACE_4
+            align: .Center
+            justify: .Center
+            style: bg_st
+        },
+    ) { mut v =>
+        // Brand icon + optional System Settings drag hint
+        v.col("hero-icon", ui.Box { w: .Hug, h: .Hug, gap: SPACE_2, align: .Center }) { mut v =>
+            v.stack(
+                "app-icon-tile",
+                ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: icon_wrap_st },
+            ) { mut v =>
+                draw_brand_mark(mut v, "reel-mark", 64.0, t)
+            }
+            v.describe_image("Reel application icon")
+            if screen_missing {
+                v.text("drag-hint", "Drag icon into System Settings", dim_st)
+            }
+        }
+
+        // Heading & menu-bar explanation
+        v.text("title", "Welcome to Reel", title_st)
+        v.describe_heading()
+
+        v.text_box(
+            "explainer",
+            "Reel lives in your menu bar — look for the record icon near your clock. Click it to choose what to record; while recording, click to stop or right-click to pause or discard.",
+            .Fill,
+            .Hug,
+            explainer_st,
+        )
+
+        // Active shortcut or conflict repair banner
+        if vm.shortcut_label is .Some(hotkey) {
+            if vm.shortcut_conflict {
+                v.row(
+                    "shortcut-conflict",
+                    ui.Box { w: .Hug, h: .Hug, gap: SPACE_2, align: .Center, justify: .Center },
+                ) { mut v =>
+                    draw_badge(mut v, "warn-badge", "!", .Amber, t)
+                    v.text("conflict-text", "${hotkey} conflicts with another app", dim_st)
+                    if vm.show_fix_shortcut {
+                        draw_button(
+                            mut v,
+                            "fix-shortcut",
+                            "Fix in Settings...",
+                            .Link,
+                            false,
+                            t,
+                            .OpenShortcutsSettings,
+                        )
+                    }
+                }
+            } else {
+                v.row(
+                    "shortcut-row",
+                    ui.Box { w: .Hug, h: .Hug, gap: SPACE_2, align: .Center, justify: .Center },
+                ) { mut v =>
+                    v.text("hotkey-prefix", "Or toggle recording from anywhere with", dim_st)
+                    draw_kbd(mut v, "hotkey-kbd", hotkey, t)
+                }
+            }
+        }
+
+        // Permission list card
+        v.col("permission-list", ui.Box { w: .Fill, h: .Hug, style: card_st }) { mut v =>
+            for i in 0..vm.permissions.len() {
+                if i > 0 {
+                    draw_divider_h(mut v, "div-${i}", t)
+                }
+                let row = vm.permissions[i]
+                let slug = row.kind.key_slug()
+                let msg_text = row.message()
+                let msg_st = if row.is_guiding { guide_st } else { dim_st }
+
+                v.row(
+                    "perm-${slug}",
+                    ui.Box {
+                        w: .Fill
+                        h: .Hug
+                        gap: SPACE_3
+                        align: .Center
+                        pad: ui.Insets.xy(SPACE_3, 10.0)
+                    },
+                ) { mut v =>
+                    draw_permission_icon(mut v, "ico-${slug}", row.kind, t)
+
+                    v.col("copy-${slug}", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                        v.text("name-${slug}", row.kind.title(), row_title_st)
+                        v.text_box("detail-${slug}", msg_text, .Fill, .Hug, msg_st)
+                    }
+
+                    match row.status {
+                        .Granted => {
+                            draw_status_pill(mut v, "granted-${slug}", "✓", "Granted", .Green, t)
+                        }
+                        .NotRequested | .Missing => {
+                            draw_soft_button(
+                                mut v,
+                                "grant-${slug}",
+                                "Grant...",
+                                false,
+                                t,
+                                .Grant(row.kind),
+                            )
+                        }
+                        .NeedsRelaunch => {
+                            if row.can_relaunch {
+                                draw_primary_button(
+                                    mut v,
+                                    "relaunch-${slug}",
+                                    "Relaunch",
+                                    false,
+                                    t,
+                                    .Relaunch,
+                                )
+                            } else {
+                                draw_status_pill(mut v, "relaunch-pill-${slug}", "↻", "Relaunch", .Amber, t)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Footer CTA: Open Recording Picker once screen access is granted, else Skip for Now
+        v.row(
+            "welcome-footer",
+            ui.Box {
+                w: .Fill
+                h: .Hug
+                justify: .Center
+                align: .Center
+                pad: ui.Insets { top: SPACE_2, left: 0.0, right: 0.0, bottom: 0.0 }
+            },
+        ) { mut v =>
+            if screen_granted {
+                draw_primary_button(mut v, "get-started", "Open Recording Picker", false, t, .Dismiss)
+            } else {
+                draw_soft_button(mut v, "skip-setup", "Skip for Now", false, t, .Dismiss)
+            }
+        }
+
+        v.key(.Escape, ui.Mods {}, .Dismiss)
+        if screen_granted {
+            v.key(.Enter, ui.Mods {}, .Dismiss)
+        }
+    }
+}

@@ -1,0 +1,807 @@
+namespace reel_ui
+
+// ---------------------------------------------------------------------------
+// Headless test harnesses (using ui.Window.headless(.Dark) + ui.Scene)
+// ---------------------------------------------------------------------------
+
+priv fn click_rect_center<A, Msg: std.Clone + std.Storable>(
+    mut scene: ui.Scene<Msg>,
+    mut app: A,
+    r: ui.Rect,
+    draw: (A, mut ui.View<Msg>) -> () from { draw },
+    on: (mut A, move Msg, move ui.Cmds<Msg>) -> ui.Cmds<Msg> from { scene, on },
+) {
+    let cx = r.x + r.w * 0.5
+    let cy = r.y + r.h * 0.5
+    scene.input_with(mut app, .Move { x: cx, y: cy }, draw, on)
+    scene.input_with(mut app, .Down { x: cx, y: cy }, draw, on)
+    scene.input_with(mut app, .Up { x: cx, y: cy }, draw, on)
+}
+
+priv fn a11y_has_label<Msg>(scene: ui.Scene<Msg>, want: str) -> bool {
+    let nodes: Vec<ui.engine.A11yNode> = []
+    let removed: Vec<u64> = []
+    let bytes: Vec<u8> = []
+    let _ = scene.a11y.pack_full(mut nodes, mut removed, mut bytes)
+    let needle = std.bytes.of_str(want)
+    for node in nodes {
+        let start = node.label_at.to_u64()
+        let len = node.label_len.to_u64()
+        if len == needle.len() && start + len <= bytes.len() {
+            let matched = true
+            for i in 0..len {
+                if bytes[start + i] != needle[i] {
+                    matched = false
+                    break
+                }
+            }
+            if matched { return true }
+        }
+    }
+    false
+}
+
+priv fn step_headless<A, Msg: std.Storable>(
+    mut scene: ui.Scene<Msg>,
+    app: A,
+    mut win: ui.Window,
+    draw: (A, mut ui.View<Msg>) -> () from { draw },
+) {
+    let _ = scene.step_outline_with(app, mut win, ui.OutlineText {}, draw)
+}
+
+// ---------------------------------------------------------------------------
+// Theme tests
+// ---------------------------------------------------------------------------
+
+test "theme graphite tokens, high-contrast variant, and reduced motion transitions" {
+    let base = Theme.graphite()
+    let hc = base.with_high_contrast(true)
+    let rm = base.with_reduced_motion(true)
+
+    assert base.border_w == 1.0
+    assert hc.border_w > base.border_w
+    assert hc.prefs.high_contrast
+    assert !base.prefs.high_contrast
+    assert rm.prefs.reduced_motion
+    assert !base.prefs.reduced_motion
+
+    // High-contrast ink should be brighter than standard ink; desk darker.
+    assert hc.ink.r >= base.ink.r
+    assert hc.desk.r <= base.desk.r
+
+    // Reduced motion collapses UI transitions to Snap.
+    assert match rm.transition_ui() {
+        .Snap => true
+        _ => false
+    }
+    assert match base.transition_ui() {
+        .Curve(_) => true
+        _ => false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared components tests
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum KitMsg {
+    Primary
+    Soft
+    Ghost
+    Danger
+    Icon
+    Tab(u64)
+    Toggle
+    Slide(f32)
+    Confirm
+    Cancel
+    DismissToast
+}
+
+priv struct KitApp {
+    tab: u64 = 0
+    checked: bool = false
+    level: f32 = 0.5
+    modal_open: bool = false
+    toast_open: bool = true
+    clicks: u64 = 0
+    last: Option<KitMsg> = .None
+}
+
+priv fn draw_kit(app: KitApp, mut v: ui.View<KitMsg>) {
+    let t = Theme.graphite()
+    let bg = v.style(t.window_bg().with_pad_all(SPACE_4))
+    v.stack("kit-stack", ui.Box { w: .Fill, h: .Fill, style: bg }) { mut v =>
+        v.col("kit-col", ui.Box { w: .Fill, h: .Fill, gap: SPACE_3 }) { mut v =>
+            draw_brand_lockup(mut v, "brand", t)
+            v.row("btns", ui.Box { w: .Fill, h: .Hug, gap: SPACE_2, align: .Center }) { mut v =>
+                draw_primary_button(mut v, "btn-primary", "Record", false, t, .Primary)
+                draw_soft_button(mut v, "btn-soft", "Settings", false, t, .Soft)
+                draw_ghost_button(mut v, "btn-ghost", "Skip", false, t, .Ghost)
+                draw_danger_button(mut v, "btn-danger", "Trash", false, t, .Danger)
+                draw_icon_button(mut v, "btn-icon", "⚙", "Open Greendale settings", false, t, .Icon)
+            }
+            let tab_labels: [str; 3] = ["Display", "Window", "Area"]
+            draw_segmented_tabs(mut v, "tabs", tab_labels, app.tab, t) { ix => KitMsg.Tab(ix) }
+            v.row("controls", ui.Box { w: .Fill, h: .Hug, gap: SPACE_3, align: .Center }) { mut v =>
+                draw_toggle(mut v, "mic-toggle", "Troy Barnes Microphone", app.checked, false, t, .Toggle)
+                draw_slider(mut v, "vol-slider", "Playback volume", app.level, 0.0, 1.0, 140.0, t) { val =>
+                    KitMsg.Slide(val)
+                }
+                draw_audio_meter(mut v, "audio-meter", 0.72, true, false, t)
+            }
+            v.row("meta", ui.Box { w: .Fill, h: .Hug, gap: SPACE_2, align: .Center }) { mut v =>
+                draw_status_pill(mut v, "pill", "✓", "Granted", .Green, t)
+                draw_badge(mut v, "badge", "HEVC", .Lavender, t)
+                draw_kbd(mut v, "kbd", "⇧⌘R", t)
+            }
+            draw_section_card(mut v, "card", "Greendale Studio", t) { mut v =>
+                v.label("Study Room F capture profile")
+            }
+            if app.toast_open {
+                draw_toast(mut v, "toast", "Saved Greendale tour.mp4", .Green, t, .Some(.DismissToast))
+            }
+        }
+        draw_confirm_sheet(
+            mut v,
+            "confirm-sheet",
+            app.modal_open,
+            "Discard this take?",
+            "Greendale tour.mp4 will move to the Trash.",
+            "Discard",
+            "Cancel",
+            true,
+            t,
+            .Confirm,
+            .Cancel,
+        )
+    }
+}
+
+priv fn on_kit(mut app: KitApp, move msg: KitMsg, move cmds: ui.Cmds<KitMsg>) -> ui.Cmds<KitMsg> {
+    app.clicks += 1
+    app.last = .Some(msg)
+    match msg {
+        .Tab(ix) => app.tab = ix
+        .Toggle => app.checked = !app.checked
+        .Slide(val) => app.level = val
+        .Confirm | .Cancel => app.modal_open = false
+        .DismissToast => app.toast_open = false
+        _ => {}
+    }
+    cmds
+}
+
+test "shared components render cleanly, emit messages, and expose accessible labels" {
+    let win = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<KitMsg>(256, 720.0, 560.0)
+    let app = KitApp {}
+
+    step_headless(mut scene, app, mut win, draw_kit)
+    assert scene.node_count() > 10
+    assert scene.a11y_count() > 0
+
+    // Verify accessible labels on icon button, toggle, meter, status pill, and toast.
+    assert a11y_has_label(scene, "Open Greendale settings")
+    assert a11y_has_label(scene, "Troy Barnes Microphone")
+    assert a11y_has_label(scene, "Playback volume")
+    assert a11y_has_label(scene, "Audio level 72%")
+    assert a11y_has_label(scene, "Saved Greendale tour.mp4")
+
+    // Click primary button
+    let root = ui.key("kit-stack").child("kit-col")
+    let primary_id = root.child("btns").child("btn-primary")
+    let .Some(primary_r) = scene.rect_of(primary_id) else {
+        assert false
+        return
+    }
+    assert primary_r.w > 0.0 && primary_r.h >= PRIMARY_H
+    click_rect_center(mut scene, mut app, primary_r, draw_kit, on_kit)
+    assert app.last == .Some(.Primary)
+
+    // Click segmented tab "Area" (index 2)
+    step_headless(mut scene, app, mut win, draw_kit)
+    let tab2_id = root.child("tabs").child("seg_2")
+    let .Some(tab2_r) = scene.rect_of(tab2_id) else {
+        assert false
+        return
+    }
+    click_rect_center(mut scene, mut app, tab2_r, draw_kit, on_kit)
+    assert app.tab == 2
+
+    // Click toggle switch
+    step_headless(mut scene, app, mut win, draw_kit)
+    let toggle_id = root.child("controls").child("mic-toggle")
+    let .Some(toggle_r) = scene.rect_of(toggle_id) else {
+        assert false
+        return
+    }
+    assert toggle_r.w == 36.0 && toggle_r.h == 21.0
+    click_rect_center(mut scene, mut app, toggle_r, draw_kit, on_kit)
+    assert app.checked
+
+    // Open confirm sheet and verify Escape dismisses it
+    app.modal_open = true
+    scene.invalidate()
+    step_headless(mut scene, app, mut win, draw_kit)
+    assert a11y_has_label(scene, "Discard this take?")
+    scene.input_with(mut app, .Key { key: .Escape }, draw_kit, on_kit)
+    assert !app.modal_open
+    assert app.last == .Some(.Cancel)
+}
+
+// ---------------------------------------------------------------------------
+// Welcome & Permission Gate screen tests
+// ---------------------------------------------------------------------------
+
+priv struct WelcomeHarness {
+    vm: WelcomeViewModel
+    msgs: Vec<WelcomeMsg> = []
+}
+
+priv fn draw_welcome_h(h: WelcomeHarness, mut v: ui.View<WelcomeMsg>) {
+    draw_welcome(h.vm, mut v)
+}
+
+priv fn on_welcome_h(
+    mut h: WelcomeHarness,
+    move msg: WelcomeMsg,
+    move cmds: ui.Cmds<WelcomeMsg>,
+) -> ui.Cmds<WelcomeMsg> {
+    h.msgs.push(msg)
+    cmds
+}
+
+test "welcome screen renders missing permissions, conflict repair, grant buttons, and skip" {
+    let win = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<WelcomeMsg>(256, WELCOME_WINDOW_W, WELCOME_WINDOW_H)
+    let vm = WelcomeViewModel {
+        permissions: [
+            WelcomePermissionRow { kind: .Microphone, status: .NotRequested }
+            WelcomePermissionRow { kind: .Camera, status: .Granted }
+            WelcomePermissionRow { kind: .ScreenRecording, status: .Missing, is_guiding: true }
+        ]
+        shortcut_label: .Some("⇧⌘R")
+        shortcut_conflict: true
+        show_fix_shortcut: true
+        theme: ThemePrefs {}
+    }
+    let h = WelcomeHarness { vm: vm }
+
+    step_headless(mut scene, h, mut win, draw_welcome_h)
+    assert scene.a11y_count() > 0
+    assert a11y_has_label(scene, "Reel application icon")
+    assert a11y_has_label(scene, "Granted")
+    assert a11y_has_label(scene, "Skip for Now")
+    assert a11y_has_label(scene, "Fix in Settings...")
+
+    let root = ui.key("welcome-root")
+
+    // Click Fix in Settings...
+    let fix_id = root.child("shortcut-conflict").child("fix-shortcut")
+    let .Some(fix_r) = scene.rect_of(fix_id) else {
+        assert false
+        return
+    }
+    assert fix_r.w > 0.0 && fix_r.h > 0.0
+    click_rect_center(mut scene, mut h, fix_r, draw_welcome_h, on_welcome_h)
+    assert h.msgs.len() == 1 && h.msgs[0] == .OpenShortcutsSettings
+
+    // Click Grant... on Screen Recording row
+    step_headless(mut scene, h, mut win, draw_welcome_h)
+    let grant_screen_id = root.child("permission-list").child("perm-screen").child("grant-screen")
+    let .Some(grant_r) = scene.rect_of(grant_screen_id) else {
+        assert false
+        return
+    }
+    assert grant_r.h >= CONTROL_H
+    click_rect_center(mut scene, mut h, grant_r, draw_welcome_h, on_welcome_h)
+    assert h.msgs.len() == 2 && h.msgs[1] == .Grant(.ScreenRecording)
+
+    // Click Skip for Now
+    step_headless(mut scene, h, mut win, draw_welcome_h)
+    let skip_id = root.child("welcome-footer").child("skip-setup")
+    let .Some(skip_r) = scene.rect_of(skip_id) else {
+        assert false
+        return
+    }
+    click_rect_center(mut scene, mut h, skip_r, draw_welcome_h, on_welcome_h)
+    assert h.msgs.len() == 3 && h.msgs[2] == .Dismiss
+}
+
+test "welcome screen relaunch and granted states emit Relaunch and Dismiss on Enter" {
+    let win = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<WelcomeMsg>(256, WELCOME_WINDOW_W, WELCOME_WINDOW_H)
+
+    // NeedsRelaunch state
+    let h = WelcomeHarness {
+        vm: WelcomeViewModel {
+            permissions: [
+                WelcomePermissionRow { kind: .Microphone, status: .Granted }
+                WelcomePermissionRow { kind: .Camera, status: .Granted }
+                WelcomePermissionRow { kind: .ScreenRecording, status: .NeedsRelaunch, can_relaunch: true }
+            ]
+            shortcut_label: .Some("⇧⌘R")
+            theme: ThemePrefs { high_contrast: true, reduced_motion: true }
+        }
+    }
+    step_headless(mut scene, h, mut win, draw_welcome_h)
+    let root = ui.key("welcome-root")
+    let relaunch_id = root.child("permission-list").child("perm-screen").child("relaunch-screen")
+    let .Some(relaunch_r) = scene.rect_of(relaunch_id) else {
+        assert false
+        return
+    }
+    click_rect_center(mut scene, mut h, relaunch_r, draw_welcome_h, on_welcome_h)
+    assert h.msgs.len() == 1 && h.msgs[0] == .Relaunch
+
+    // Granted state switches CTA to Open Recording Picker and responds to Enter
+    h.vm.permissions[2].status = .Granted
+    scene.invalidate()
+    step_headless(mut scene, h, mut win, draw_welcome_h)
+    assert a11y_has_label(scene, "Open Recording Picker")
+    scene.input_with(mut h, .Key { key: .Enter }, draw_welcome_h, on_welcome_h)
+    assert h.msgs.len() == 2 && h.msgs[1] == .Dismiss
+}
+
+// ---------------------------------------------------------------------------
+// About Reel screen tests
+// ---------------------------------------------------------------------------
+
+priv struct AboutHarness {
+    vm: AboutViewModel
+    msgs: Vec<AboutMsg> = []
+}
+
+priv fn draw_about_h(h: AboutHarness, mut v: ui.View<AboutMsg>) {
+    draw_about(h.vm, mut v)
+}
+
+priv fn on_about_h(
+    mut h: AboutHarness,
+    move msg: AboutMsg,
+    move cmds: ui.Cmds<AboutMsg>,
+) -> ui.Cmds<AboutMsg> {
+    h.msgs.push(msg)
+    cmds
+}
+
+test "about screen displays version, commit link, and emits update/repo/close messages" {
+    let win = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<AboutMsg>(256, ABOUT_WINDOW_W, ABOUT_WINDOW_H)
+    let h = AboutHarness {
+        vm: AboutViewModel {
+            version: "0.8.0-greendale"
+            commit: "42742b1"
+            has_commit_url: true
+            repo_label: "GitHub"
+            update_status: .UpToDate
+            update_detail: "Up to date"
+            theme: ThemePrefs {}
+        }
+    }
+
+    step_headless(mut scene, h, mut win, draw_about_h)
+    assert a11y_has_label(scene, "Reel logo")
+    assert a11y_has_label(scene, "Check for Updates")
+    assert a11y_has_label(scene, "GitHub")
+    assert a11y_has_label(scene, "42742b1")
+
+    let root = ui.key("about-root")
+
+    let commit_id = root.child("about-meta").child("commit-row").child("commit-link")
+    let .Some(commit_r) = scene.rect_of(commit_id) else {
+        assert false
+        return
+    }
+    click_rect_center(mut scene, mut h, commit_r, draw_about_h, on_about_h)
+    assert h.msgs.len() == 1 && h.msgs[0] == .OpenCommit
+
+    step_headless(mut scene, h, mut win, draw_about_h)
+    let upd_id = root.child("about-actions").child("check-updates")
+    let .Some(upd_r) = scene.rect_of(upd_id) else {
+        assert false
+        return
+    }
+    click_rect_center(mut scene, mut h, upd_r, draw_about_h, on_about_h)
+    assert h.msgs.len() == 2 && h.msgs[1] == .CheckForUpdates
+
+    step_headless(mut scene, h, mut win, draw_about_h)
+    let gh_id = root.child("about-actions").child("open-github")
+    let .Some(gh_r) = scene.rect_of(gh_id) else {
+        assert false
+        return
+    }
+    click_rect_center(mut scene, mut h, gh_r, draw_about_h, on_about_h)
+    assert h.msgs.len() == 3 && h.msgs[2] == .OpenGitHub
+
+    scene.input_with(mut h, .Key { key: .Escape }, draw_about_h, on_about_h)
+    assert h.msgs.len() == 4 && h.msgs[3] == .Close
+}
+
+// ---------------------------------------------------------------------------
+// Countdown overlay tests
+// ---------------------------------------------------------------------------
+
+priv struct CountdownHarness {
+    vm: CountdownViewModel
+    msgs: Vec<CountdownMsg> = []
+}
+
+priv fn draw_countdown_h(h: CountdownHarness, mut v: ui.View<CountdownMsg>) {
+    draw_countdown_overlay(h.vm, mut v)
+}
+
+priv fn on_countdown_h(
+    mut h: CountdownHarness,
+    move msg: CountdownMsg,
+    move cmds: ui.Cmds<CountdownMsg>,
+) -> ui.Cmds<CountdownMsg> {
+    h.msgs.push(msg)
+    cmds
+}
+
+test "countdown overlay renders ring, numeral, buttons, shortcuts, and cancelled X state" {
+    let win = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<CountdownMsg>(128, COUNTDOWN_HUD_SIZE, COUNTDOWN_HUD_SIZE)
+    let h = CountdownHarness {
+        vm: CountdownViewModel {
+            count: 3u32
+            progress: 0.65
+            is_cancelled: false
+            shortcut_label: .Some("⇧⌘R")
+            theme: ThemePrefs {}
+        }
+    }
+
+    assert h.vm.action_hint().eq("Esc or ⇧⌘R to cancel")
+    step_headless(mut scene, h, mut win, draw_countdown_h)
+    assert a11y_has_label(scene, "Starting in 3")
+    assert a11y_has_label(scene, "Cancel countdown")
+    assert a11y_has_label(scene, "Start recording now")
+
+    let hud = ui.key("countdown-root").child("countdown-hud")
+    let actions = hud.child("countdown-actions")
+
+    let .Some(start_r) = scene.rect_of(actions.child("btn-start-now")) else {
+        assert false
+        return
+    }
+    click_rect_center(mut scene, mut h, start_r, draw_countdown_h, on_countdown_h)
+    assert h.msgs.len() == 1 && h.msgs[0] == .StartNow
+
+    step_headless(mut scene, h, mut win, draw_countdown_h)
+    let .Some(cancel_r) = scene.rect_of(actions.child("btn-cancel")) else {
+        assert false
+        return
+    }
+    click_rect_center(mut scene, mut h, cancel_r, draw_countdown_h, on_countdown_h)
+    assert h.msgs.len() == 2 && h.msgs[1] == .Cancel
+
+    // Keyboard shortcuts: Enter -> StartNow, Escape -> Cancel
+    scene.input_with(mut h, .Key { key: .Enter }, draw_countdown_h, on_countdown_h)
+    assert h.msgs.len() == 3 && h.msgs[2] == .StartNow
+    scene.input_with(mut h, .Key { key: .Escape }, draw_countdown_h, on_countdown_h)
+    assert h.msgs.len() == 4 && h.msgs[3] == .Cancel
+
+    // Cancelled X state hides action buttons and exposes cancelled a11y label
+    h.vm.is_cancelled = true
+    h.vm.theme.reduced_motion = true
+    scene.invalidate()
+    step_headless(mut scene, h, mut win, draw_countdown_h)
+    assert a11y_has_label(scene, "Countdown cancelled")
+    assert scene.rect_of(actions.child("btn-start-now")).is_none()
+}
+
+// ---------------------------------------------------------------------------
+// Camera overlay tests
+// ---------------------------------------------------------------------------
+
+priv struct CameraHarness {
+    vm: CameraOverlayViewModel
+    msgs: Vec<CameraOverlayMsg> = []
+}
+
+priv fn draw_camera_h(h: CameraHarness, mut v: ui.View<CameraOverlayMsg>) {
+    draw_camera_overlay(h.vm, mut v)
+}
+
+priv fn on_camera_h(
+    mut h: CameraHarness,
+    move msg: CameraOverlayMsg,
+    move cmds: ui.Cmds<CameraOverlayMsg>,
+) -> ui.Cmds<CameraOverlayMsg> {
+    h.msgs.push(msg)
+    cmds
+}
+
+test "camera overlay renders circle/square, paused badge, external slot, and hover controls" {
+    let win = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<CameraOverlayMsg>(128, 220.0, 220.0)
+    let h = CameraHarness {
+        vm: CameraOverlayViewModel {
+            external_slot: .Some(1u32)
+            shape: .Circle
+            size_preset: .Medium
+            is_paused: true
+            is_hovered: true
+            diameter_pt: 180.0
+            theme: ThemePrefs {}
+        }
+    }
+
+    assert h.vm.corner_radius() == 90.0
+    step_headless(mut scene, h, mut win, draw_camera_h)
+    assert a11y_has_label(scene, "Live camera preview")
+    assert a11y_has_label(scene, "Recording paused")
+    assert a11y_has_label(scene, "Switch to rounded square")
+    assert a11y_has_label(scene, "Large camera size")
+    assert a11y_has_label(scene, "Hide camera overlay")
+    assert scene.surface(1u32).is_some()
+
+    let ctrls = ui.key("camera-root")
+        .child("camera-bubble")
+        .child("camera-chrome-col")
+        .child("camera-controls")
+
+    let .Some(shape_r) = scene.rect_of(ctrls.child("btn-shape")) else {
+        assert false
+        return
+    }
+    click_rect_center(mut scene, mut h, shape_r, draw_camera_h, on_camera_h)
+    assert h.msgs.len() == 1 && h.msgs[0] == .ToggleShape
+
+    step_headless(mut scene, h, mut win, draw_camera_h)
+    let .Some(size_l_r) = scene.rect_of(ctrls.child("btn-size-L")) else {
+        assert false
+        return
+    }
+    click_rect_center(mut scene, mut h, size_l_r, draw_camera_h, on_camera_h)
+    assert h.msgs.len() == 2 && h.msgs[1] == .SetSize(.Large)
+
+    step_headless(mut scene, h, mut win, draw_camera_h)
+    let .Some(hide_r) = scene.rect_of(ctrls.child("btn-hide")) else {
+        assert false
+        return
+    }
+    click_rect_center(mut scene, mut h, hide_r, draw_camera_h, on_camera_h)
+    assert h.msgs.len() == 3 && h.msgs[2] == .Hide
+
+    // Rounded square + disconnected placeholder state
+    h.vm.shape = .RoundedSquare
+    h.vm.external_slot = .None
+    h.vm.is_disconnected = true
+    assert h.vm.corner_radius() == 29.0
+    scene.invalidate()
+    step_headless(mut scene, h, mut win, draw_camera_h)
+    assert a11y_has_label(scene, "Camera disconnected")
+}
+
+// ---------------------------------------------------------------------------
+// Region overlay tests
+// ---------------------------------------------------------------------------
+
+priv struct RegionHarness {
+    vm: RegionOverlayViewModel
+    msgs: Vec<RegionOverlayMsg> = []
+}
+
+priv fn draw_region_h(h: RegionHarness, mut v: ui.View<RegionOverlayMsg>) {
+    draw_region_overlay(h.vm, mut v)
+}
+
+priv fn on_region_h(
+    mut h: RegionHarness,
+    move msg: RegionOverlayMsg,
+    move cmds: ui.Cmds<RegionOverlayMsg>,
+) -> ui.Cmds<RegionOverlayMsg> {
+    h.msgs.push(msg)
+    match msg {
+        .SelectAspect(a) => h.vm.aspect = a
+        _ => {}
+    }
+    cmds
+}
+
+test "region overlay renders cutout, pixel readout, aspect presets, toolbar buttons, and nudges" {
+    let win = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<RegionOverlayMsg>(256, 1280.0, 720.0)
+    let h = RegionHarness {
+        vm: RegionOverlayViewModel {
+            viewport_w: 1280.0
+            viewport_h: 720.0
+            has_selection: true
+            sel_x: 240.0
+            sel_y: 120.0
+            sel_w: 800.0
+            sel_h: 450.0
+            pixel_w: 1600u32
+            pixel_h: 900u32
+            aspect: .Free
+            shift_locked: false
+            theme: ThemePrefs {}
+        }
+    }
+
+    assert h.vm.dimensions_text().eq("1600 × 900 px")
+    step_headless(mut scene, h, mut win, draw_region_h)
+    assert a11y_has_label(scene, "Region selection canvas")
+    assert a11y_has_label(scene, "Selection dimensions 1600 × 900 px")
+    assert a11y_has_label(scene, "Free")
+    assert a11y_has_label(scene, "16:9")
+    assert a11y_has_label(scene, "4:3")
+    assert a11y_has_label(scene, "Square")
+    assert a11y_has_label(scene, "Record")
+    assert a11y_has_label(scene, "Cancel")
+
+    let toolbar = ui.key("region-root")
+        .child("region-hud-layer")
+        .child("region-toolbar")
+
+    // Click 16:9 preset (index 1)
+    let .Some(preset_r) = scene.rect_of(toolbar.child("aspect-presets").child("seg_1")) else {
+        assert false
+        return
+    }
+    click_rect_center(mut scene, mut h, preset_r, draw_region_h, on_region_h)
+    assert h.vm.aspect == .Ratio16x9
+    assert h.vm.dimensions_text().eq("1600 × 900 px · 16:9")
+
+    // Click Record button
+    step_headless(mut scene, h, mut win, draw_region_h)
+    let .Some(rec_r) = scene.rect_of(toolbar.child("region-record")) else {
+        assert false
+        return
+    }
+    assert rec_r.h >= PRIMARY_H
+    click_rect_center(mut scene, mut h, rec_r, draw_region_h, on_region_h)
+    assert h.msgs[h.msgs.len() - 1] == .ConfirmRecord
+
+    // Click Cancel button
+    step_headless(mut scene, h, mut win, draw_region_h)
+    let .Some(cancel_r) = scene.rect_of(toolbar.child("region-cancel")) else {
+        assert false
+        return
+    }
+    click_rect_center(mut scene, mut h, cancel_r, draw_region_h, on_region_h)
+    assert h.msgs[h.msgs.len() - 1] == .Cancel
+
+    // Arrow nudge (1pt) & Shift+Arrow coarse nudge (10pt)
+    scene.input_with(mut h, .Key { key: .Right }, draw_region_h, on_region_h)
+    assert h.msgs[h.msgs.len() - 1] == .Nudge { dx: 1, dy: 0 }
+
+    scene.input_with(
+        mut h,
+        .Key { key: .Up, mods: ui.Mods { shift: true } },
+        draw_region_h,
+        on_region_h,
+    )
+    assert h.msgs[h.msgs.len() - 1] == .Nudge { dx: 0, dy: -10 }
+
+    // Return confirms, Escape cancels
+    scene.input_with(mut h, .Key { key: .Enter }, draw_region_h, on_region_h)
+    assert h.msgs[h.msgs.len() - 1] == .ConfirmRecord
+    scene.input_with(mut h, .Key { key: .Escape }, draw_region_h, on_region_h)
+    assert h.msgs[h.msgs.len() - 1] == .Cancel
+
+    // Drag on canvas emits DragSelection
+    step_headless(mut scene, h, mut win, draw_region_h)
+    scene.input_with(mut h, .Down { x: 400.0, y: 300.0 }, draw_region_h, on_region_h)
+    scene.input_with(mut h, .Move { x: 480.0, y: 340.0 }, draw_region_h, on_region_h)
+    scene.input_with(mut h, .Up { x: 480.0, y: 340.0 }, draw_region_h, on_region_h)
+    let saw_drag = false
+    for m in h.msgs {
+        if m is .DragSelection { .. } {
+            saw_drag = true
+        }
+    }
+    assert saw_drag
+}
+
+test "region overlay without selection disables Record and Enter while Escape cancels" {
+    let win = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<RegionOverlayMsg>(256, 1280.0, 720.0)
+    let h = RegionHarness {
+        vm: RegionOverlayViewModel {
+            viewport_w: 1280.0
+            viewport_h: 720.0
+            has_selection: false
+            sel_w: 0.0
+            sel_h: 0.0
+            theme: ThemePrefs { high_contrast: true, reduced_motion: true }
+        }
+    }
+
+    step_headless(mut scene, h, mut win, draw_region_h)
+    let toolbar = ui.key("region-root").child("region-hud-layer").child("region-toolbar")
+    let .Some(rec_r) = scene.rect_of(toolbar.child("region-record")) else {
+        assert false
+        return
+    }
+    click_rect_center(mut scene, mut h, rec_r, draw_region_h, on_region_h)
+    assert h.msgs.len() == 0
+
+    scene.input_with(mut h, .Key { key: .Enter }, draw_region_h, on_region_h)
+    assert h.msgs.len() == 0
+
+    scene.input_with(mut h, .Key { key: .Escape }, draw_region_h, on_region_h)
+    assert h.msgs.len() == 1 && h.msgs[0] == .Cancel
+}
+
+test "camera overlay compact diameter cycles size and renders FakeShell strokes" {
+    let win = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<CameraOverlayMsg>(128, 160.0, 160.0)
+    let h = CameraHarness {
+        vm: CameraOverlayViewModel {
+            shape: .Circle
+            size_preset: .Small
+            is_paused: false
+            is_hovered: true
+            diameter_pt: 130.0
+            theme: ThemePrefs { high_contrast: true, reduced_motion: false }
+        }
+    }
+
+    step_headless(mut scene, h, mut win, draw_camera_h)
+    assert a11y_has_label(scene, "Cycle camera size")
+
+    let ctrls = ui.key("camera-root")
+        .child("camera-bubble")
+        .child("camera-chrome-col")
+        .child("camera-controls")
+    let .Some(cycle_r) = scene.rect_of(ctrls.child("btn-cycle-size")) else {
+        assert false
+        return
+    }
+    click_rect_center(mut scene, mut h, cycle_r, draw_camera_h, on_camera_h)
+    assert h.msgs.len() == 1 && h.msgs[0] == .CycleSize
+
+    // Also verify FakeShell sees non-zero quads/runs/hits on render
+    let fake = ui.FakeShell {}
+    let scene2 = ui.Scene.open<CameraOverlayMsg>(128, 160.0, 160.0)
+    let _ = scene2.step_outline_with(h, mut fake, ui.OutlineText {}, draw_camera_h)
+    assert fake.presented >= 1
+    assert fake.quads > 0
+    assert fake.hits > 0
+}
+
+test "slider drag updates value and confirm sheet confirm button emits Confirm" {
+    let win = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<KitMsg>(256, 720.0, 560.0)
+    let app = KitApp { level: 0.25, modal_open: false }
+
+    step_headless(mut scene, app, mut win, draw_kit)
+    let root = ui.key("kit-stack").child("kit-col")
+    let slider_id = root.child("controls").child("vol-slider")
+    let .Some(slider_r) = scene.rect_of(slider_id) else {
+        assert false
+        return
+    }
+    // Drag near the right edge of the slider
+    let start_x = slider_r.x + slider_r.w * 0.25
+    let end_x = slider_r.x + slider_r.w * 0.90
+    let mid_y = slider_r.y + slider_r.h * 0.5
+    scene.input_with(mut app, .Down { x: start_x, y: mid_y }, draw_kit, on_kit)
+    scene.input_with(mut app, .Move { x: end_x, y: mid_y }, draw_kit, on_kit)
+    scene.input_with(mut app, .Up { x: end_x, y: mid_y }, draw_kit, on_kit)
+    assert app.level > 0.80
+
+    // Open confirm modal and click Confirm
+    app.modal_open = true
+    scene.invalidate()
+    step_headless(mut scene, app, mut win, draw_kit)
+    let confirm_id = ui.key("kit-stack")
+        .child("confirm-sheet")
+        .child("sheet")
+        .child("actions")
+        .child("confirm")
+    let .Some(confirm_r) = scene.rect_of(confirm_id) else {
+        assert false
+        return
+    }
+    click_rect_center(mut scene, mut app, confirm_r, draw_kit, on_kit)
+    assert !app.modal_open
+    assert app.last == .Some(.Confirm)
+}

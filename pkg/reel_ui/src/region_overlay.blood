@@ -1,0 +1,347 @@
+namespace reel_ui
+
+/// Aspect ratio presets shown in the floating Region Selector toolbar.
+@derive(Copy, Eq)
+pub enum RegionAspect {
+    Free
+    Ratio16x9
+    Ratio4x3
+    Square
+}
+
+pub fn RegionAspect.label(a: RegionAspect) -> str {
+    match a {
+        .Free => "Free"
+        .Ratio16x9 => "16:9"
+        .Ratio4x3 => "4:3"
+        .Square => "Square"
+    }
+}
+
+pub fn RegionAspect.index(a: RegionAspect) -> u64 {
+    match a {
+        .Free => 0
+        .Ratio16x9 => 1
+        .Ratio4x3 => 2
+        .Square => 3
+    }
+}
+
+pub fn RegionAspect.from_index(ix: u64) -> RegionAspect {
+    match ix {
+        1 => .Ratio16x9
+        2 => .Ratio4x3
+        3 => .Square
+        _ => .Free
+    }
+}
+
+/// The 8 corner and edge resize handles on the region selection cutout.
+@derive(Copy, Eq)
+pub enum RegionHandle {
+    TopLeft
+    Top
+    TopRight
+    Right
+    BottomRight
+    Bottom
+    BottomLeft
+    Left
+}
+
+/// Flat view model for the non-activating Region Selector OverlayHud.
+pub struct RegionOverlayViewModel {
+    pub viewport_w: f32 = 1280.0
+    pub viewport_h: f32 = 720.0
+    pub has_selection: bool = true
+    pub sel_x: f32 = 240.0
+    pub sel_y: f32 = 120.0
+    pub sel_w: f32 = 800.0
+    pub sel_h: f32 = 450.0
+    pub pixel_w: u32 = 1600u32
+    pub pixel_h: u32 = 900u32
+    pub aspect: RegionAspect = .Free
+    pub shift_locked: bool = false
+    pub theme: ThemePrefs = ThemePrefs {}
+}
+
+/// User intents emitted by the Region Selector overlay.
+@derive(Copy, Eq)
+pub enum RegionOverlayMsg {
+    SelectAspect(RegionAspect)
+    Nudge { dx: i32, dy: i32 }
+    DragSelection {
+        kind: ui.DragKind
+        x: f32
+        y: f32
+        start_x: f32
+        start_y: f32
+        dx: f32
+        dy: f32
+    }
+    ConfirmRecord
+    Cancel
+}
+
+pub fn RegionOverlayViewModel.dimensions_text(vm: RegionOverlayViewModel) -> str {
+    let base = "${vm.pixel_w} × ${vm.pixel_h} px"
+    if vm.shift_locked {
+        return "${base} · 16:9"
+    }
+    match vm.aspect {
+        .Free => base
+        .Ratio16x9 => "${base} · 16:9"
+        .Ratio4x3 => "${base} · 4:3"
+        .Square => "${base} · 1:1"
+    }
+}
+
+priv fn draw_handle_box(
+    mut c: ui.canvas.Ctx,
+    cx: f32,
+    cy: f32,
+    w: f32,
+    h: f32,
+    fill: ui.Color,
+    outline: ui.Color,
+) {
+    canvas_fill_rect(mut c, cx - w * 0.5 - 1.0, cy - h * 0.5 - 1.0, w + 2.0, h + 2.0, outline)
+    canvas_fill_rect(mut c, cx - w * 0.5, cy - h * 0.5, w, h, fill)
+}
+
+/// Draws the full-screen Region Selector overlay:
+/// dimmed scrim with clear cutout, coral/white selection border, 8 corner/edge
+/// resize handles, live pixel dimensions readout badge, and floating toolbar
+/// with Free / 16:9 / 4:3 / Square presets + Record & Cancel buttons.
+pub fn draw_region_overlay(vm: RegionOverlayViewModel, mut v: ui.View<RegionOverlayMsg>) {
+    let t = Theme.from_prefs(vm.theme)
+    let vw = std.num.max(vm.viewport_w, 320.0)
+    let vh = std.num.max(vm.viewport_h, 240.0)
+
+    let has_sel = vm.has_selection && vm.sel_w >= 20.0 && vm.sel_h >= 20.0
+    let sx = std.num.clamp(vm.sel_x, 0.0, vw)
+    let sy = std.num.clamp(vm.sel_y, 0.0, vh)
+    let sw = std.num.clamp(vm.sel_w, 0.0, vw - sx)
+    let sh = std.num.clamp(vm.sel_h, 0.0, vh - sy)
+
+    let scrim_ink = ui.Color.from_rgb(0x0c0e18u32, if t.prefs.high_contrast { 0.78 } else { 0.65 })
+    let coral_ink = t.coral
+    let white_ink = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    let dark_outline = ui.Color.srgb(12u8, 13u8, 18u8, 0.85)
+    let guide_ink = ui.Color.srgb(255u8, 255u8, 255u8, 0.22)
+    let border_w = if t.prefs.high_contrast { 3.0 } else { 2.0 }
+
+    let hint_txt_st = v.style(ui.Style.plain().with_color(t.ink).with_font(ui.Font {
+        size_pt: 12.0
+        face: ui.FACE_MEDIUM
+        explicit_face: true
+    }))
+    let readout_txt_st = v.style(t.text_mono(12.0))
+    let hint_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x14151cu32, 0.90))
+        color: .Some(t.ink)
+        border_w: t.border_w
+        border: .Some(t.border_strong)
+        radius: RADIUS_MD
+        pad: ui.Insets.xy(SPACE_3, 6.0)
+        font: ui.Font { size_pt: 12.0, face: ui.FACE_MEDIUM, explicit_face: true }
+        overlay: true
+        blocks_input: true
+        ..ui.Style.plain()
+    })
+    let readout_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x111217u32, 0.92))
+        color: .Some(t.ink)
+        border_w: t.border_w
+        border: .Some(t.coral.with_alpha(0.75))
+        radius: RADIUS_SM
+        pad: ui.Insets.xy(10.0, 5.0)
+        font: t.font_mono(12.0)
+        overlay: true
+        blocks_input: true
+        ..ui.Style.plain()
+    })
+    let toolbar_st = v.style(ui.Style {
+        bg: .Some(t.hud_bg)
+        border_w: t.border_w
+        border: .Some(t.border_strong)
+        radius: RADIUS_XL
+        pad: ui.Insets.xy(SPACE_3, SPACE_2)
+        vibrancy: true
+        frost: 0.85
+        shadow_blur: 20.0
+        shadow_dy: 6.0
+        shadow_alpha: 0.50
+        overlay: true
+        blocks_input: true
+        ..ui.Style.plain()
+    })
+
+    v.stack(
+        "region-root",
+        ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Start },
+    ) { mut v =>
+        // 1. Canvas layer: dimmed mask around clear cutout, coral+white border, 8 resize handles
+        v.canvas_static("region-canvas", ui.Size.new(vw, vh)) { mut c =>
+            if !has_sel {
+                canvas_fill_rect(mut c, 0.0, 0.0, vw, vh, scrim_ink)
+            } else {
+                let x2 = sx + sw
+                let y2 = sy + sh
+                // Top band
+                canvas_fill_rect(mut c, 0.0, 0.0, vw, sy, scrim_ink)
+                // Bottom band
+                canvas_fill_rect(mut c, 0.0, y2, vw, vh - y2, scrim_ink)
+                // Left band
+                canvas_fill_rect(mut c, 0.0, sy, sx, sh, scrim_ink)
+                // Right band
+                canvas_fill_rect(mut c, x2, sy, vw - x2, sh, scrim_ink)
+
+                // Subtle rule-of-thirds guides inside selection
+                let third_st = ui.canvas.StrokeStyle {
+                    width: 1.0
+                    ink: guide_ink
+                    ..ui.canvas.StrokeStyle.plain(guide_ink)
+                }
+                let vx1 = sx + sw / 3.0
+                let vx2 = sx + sw * 2.0 / 3.0
+                let hy1 = sy + sh / 3.0
+                let hy2 = sy + sh * 2.0 / 3.0
+                c.line(ui.canvas.Pt.new(vx1, sy), ui.canvas.Pt.new(vx1, y2), third_st)
+                c.line(ui.canvas.Pt.new(vx2, sy), ui.canvas.Pt.new(vx2, y2), third_st)
+                c.line(ui.canvas.Pt.new(sx, hy1), ui.canvas.Pt.new(x2, hy1), third_st)
+                c.line(ui.canvas.Pt.new(sx, hy2), ui.canvas.Pt.new(x2, hy2), third_st)
+
+                // Outer coral accent border + inner crisp white frame
+                let outer_st = ui.canvas.StrokeStyle {
+                    width: border_w + 2.0
+                    ink: coral_ink
+                    ..ui.canvas.StrokeStyle.plain(coral_ink)
+                }
+                let inner_st = ui.canvas.StrokeStyle {
+                    width: border_w
+                    ink: white_ink
+                    ..ui.canvas.StrokeStyle.plain(white_ink)
+                }
+                let tl = ui.canvas.Pt.new(sx, sy)
+                let tr = ui.canvas.Pt.new(x2, sy)
+                let br = ui.canvas.Pt.new(x2, y2)
+                let bl = ui.canvas.Pt.new(sx, y2)
+                c.line(tl, tr, outer_st)
+                c.line(tr, br, outer_st)
+                c.line(br, bl, outer_st)
+                c.line(bl, tl, outer_st)
+
+                c.line(tl, tr, inner_st)
+                c.line(tr, br, inner_st)
+                c.line(br, bl, inner_st)
+                c.line(bl, tl, inner_st)
+
+                // 8 corner and edge resize handles
+                let mx = sx + sw * 0.5
+                let my = sy + sh * 0.5
+                let corner_sz: f32 = 10.0
+                // Corners: NW, NE, SE, SW
+                draw_handle_box(mut c, sx, sy, corner_sz, corner_sz, white_ink, dark_outline)
+                draw_handle_box(mut c, x2, sy, corner_sz, corner_sz, white_ink, dark_outline)
+                draw_handle_box(mut c, x2, y2, corner_sz, corner_sz, white_ink, dark_outline)
+                draw_handle_box(mut c, sx, y2, corner_sz, corner_sz, white_ink, dark_outline)
+                // Edges: N, S, W, E
+                draw_handle_box(mut c, mx, sy, 14.0, 6.0, white_ink, dark_outline)
+                draw_handle_box(mut c, mx, y2, 14.0, 6.0, white_ink, dark_outline)
+                draw_handle_box(mut c, sx, my, 6.0, 14.0, white_ink, dark_outline)
+                draw_handle_box(mut c, x2, my, 6.0, 14.0, white_ink, dark_outline)
+            }
+        }
+        v.on_drag { ev =>
+            .Some(RegionOverlayMsg.DragSelection {
+                kind: ev.kind
+                x: ev.x
+                y: ev.y
+                start_x: ev.start_x
+                start_y: ev.start_y
+                dx: ev.dx
+                dy: ev.dy
+            })
+        }
+        v.describe_label("Region selection canvas")
+
+        // 2. Floating HUD chrome (hint, live pixel readout, aspect presets + Record / Cancel toolbar)
+        v.col(
+            "region-hud-layer",
+            ui.Box {
+                w: .Fill
+                h: .Fill
+                align: .Center
+                justify: .SpaceBetween
+                pad: ui.Insets.xy(SPACE_4, SPACE_5)
+            },
+        ) { mut v =>
+            // Top hint + live pixel dimensions readout
+            v.col("region-top-chrome", ui.Box { w: .Hug, h: .Hug, gap: SPACE_2, align: .Center }) { mut v =>
+                let hint_text = if has_sel {
+                    "Drag handles or use Arrow keys to nudge · Return to record · Esc to cancel"
+                } else {
+                    "Drag to select the area to record · Hold ⇧ for 16:9 · Esc to cancel"
+                }
+                v.row("region-hint", ui.Box { w: .Hug, h: .Hug, style: hint_st }) { mut v =>
+                    v.text("hint-text", hint_text, hint_txt_st)
+                }
+                v.describe_label(hint_text)
+
+                if has_sel {
+                    let dim_text = vm.dimensions_text()
+                    v.row("region-readout", ui.Box { w: .Hug, h: .Hug, style: readout_st }) { mut v =>
+                        v.text("readout-text", dim_text, readout_txt_st)
+                    }
+                    v.describe_live_polite()
+                    v.describe_label("Selection dimensions ${dim_text}")
+                }
+            }
+
+            // Bottom floating toolbar
+            v.row(
+                "region-toolbar",
+                ui.Box { w: .Hug, h: .Hug, gap: SPACE_3, align: .Center, style: toolbar_st },
+            ) { mut v =>
+                let preset_labels: [str; 4] = ["Free", "16:9", "4:3", "Square"]
+                draw_segmented_tabs(
+                    mut v,
+                    "aspect-presets",
+                    preset_labels,
+                    vm.aspect.index(),
+                    t,
+                ) { ix =>
+                    RegionOverlayMsg.SelectAspect(RegionAspect.from_index(ix))
+                }
+
+                draw_divider_v(mut v, "toolbar-sep", 22.0, t)
+
+                draw_soft_button(mut v, "region-cancel", "Cancel", false, t, .Cancel)
+                draw_primary_button(
+                    mut v,
+                    "region-record",
+                    "Record",
+                    !has_sel,
+                    t,
+                    .ConfirmRecord,
+                )
+            }
+        }
+
+        // Keyboard shortcuts: Esc cancels, Return records, Arrows nudge 1pt, Shift+Arrows nudge 10pt
+        v.key(.Escape, ui.Mods {}, .Cancel)
+        if has_sel {
+            v.key(.Enter, ui.Mods {}, .ConfirmRecord)
+            v.key(.Left, ui.Mods {}, .Nudge { dx: -1, dy: 0 })
+            v.key(.Right, ui.Mods {}, .Nudge { dx: 1, dy: 0 })
+            v.key(.Up, ui.Mods {}, .Nudge { dx: 0, dy: -1 })
+            v.key(.Down, ui.Mods {}, .Nudge { dx: 0, dy: 1 })
+            let shift = ui.Mods { shift: true }
+            v.key(.Left, shift, .Nudge { dx: -10, dy: 0 })
+            v.key(.Right, shift, .Nudge { dx: 10, dy: 0 })
+            v.key(.Up, shift, .Nudge { dx: 0, dy: -10 })
+            v.key(.Down, shift, .Nudge { dx: 0, dy: 10 })
+        }
+    }
+}

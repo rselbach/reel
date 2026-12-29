@@ -1,0 +1,559 @@
+namespace reel_ui
+
+/// Visual button variants matching Reel's design system.
+@derive(Copy, Eq)
+pub enum ButtonVariant {
+    Primary
+    Soft
+    Ghost
+    Danger
+    Link
+}
+
+priv fn style_for_button(t: Theme, variant: ButtonVariant, disabled: bool) -> ui.Style {
+    match variant {
+        .Primary => t.btn_primary(disabled)
+        .Soft => t.btn_soft(disabled)
+        .Ghost => t.btn_ghost(disabled)
+        .Danger => t.btn_danger(disabled)
+        .Link => t.btn_link(disabled)
+    }
+}
+
+priv fn min_h_for_button(variant: ButtonVariant) -> f32 {
+    match variant {
+        .Primary => PRIMARY_H
+        .Link => 26.0
+        .Soft | .Ghost | .Danger => CONTROL_H
+    }
+}
+
+/// Helper to fill an axis-aligned rectangle on a canvas using two triangles.
+pub fn canvas_fill_rect(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, ink: ui.Color) {
+    if w <= 0.0 || h <= 0.0 { return }
+    let p0 = ui.canvas.Pt.new(x, y)
+    let p1 = ui.canvas.Pt.new(x + w, y)
+    let p2 = ui.canvas.Pt.new(x + w, y + h)
+    let p3 = ui.canvas.Pt.new(x, y + h)
+    c.tri_solid(p0, p1, p2, ink, 0u32)
+    c.tri_solid(p0, p2, p3, ink, 0u32)
+}
+
+/// Helper to fill a regular polygon approximation of a circle on a canvas.
+pub fn canvas_fill_circle(mut c: ui.canvas.Ctx, cx: f32, cy: f32, radius: f32, segments: u32, ink: ui.Color) {
+    if radius <= 0.0 || segments < 3u32 { return }
+    let center = ui.canvas.Pt.new(cx, cy)
+    let step = std.f32.TAU / segments.to_f32()
+    for i in 0u32..segments {
+        let a0 = i.to_f32() * step
+        let a1 = (i + 1u32).to_f32() * step
+        let p0 = ui.canvas.Pt.new(cx + std.f32.cos(a0) * radius, cy + std.f32.sin(a0) * radius)
+        let p1 = ui.canvas.Pt.new(cx + std.f32.cos(a1) * radius, cy + std.f32.sin(a1) * radius)
+        c.tri_solid(center, p0, p1, ink, 0u32)
+    }
+}
+
+/// Draws the coral Reel film-reel brand mark using pure Blood vector canvas geometry.
+/// Matches the 24x24 silhouette from docs/blood/reel.html: coral reel disc,
+/// four radial sprocket holes, central hub ring, and bottom-right film leader tail.
+pub fn draw_brand_mark<Msg>(mut v: ui.View<Msg>, key: str, size: f32, t: Theme) {
+    let coral = t.coral
+    let hole = t.desk
+    let tail_ink = t.coral
+    v.canvas_static(key, ui.Size.new(size, size)) { mut c =>
+        let s = size / 24.0
+        let cx = 12.0 * s
+        let cy = 12.0 * s
+        let outer_r = 10.6 * s
+        // Main coral reel disc
+        canvas_fill_circle(mut c, cx, cy, outer_r, 28u32, coral)
+        // Bottom-right film tail extending tangent to bottom edge
+        canvas_fill_rect(mut c, 12.0 * s, 20.6 * s, 11.2 * s, 2.0 * s, tail_ink)
+        // 4 radial sprocket cutouts (N, W, S, E)
+        let hole_r = 2.55 * s
+        canvas_fill_circle(mut c, 12.0 * s, 6.4 * s, hole_r, 16u32, hole)
+        canvas_fill_circle(mut c, 6.55 * s, 12.0 * s, hole_r, 16u32, hole)
+        canvas_fill_circle(mut c, 12.0 * s, 17.5 * s, hole_r, 16u32, hole)
+        canvas_fill_circle(mut c, 17.45 * s, 12.0 * s, hole_r, 16u32, hole)
+        // Center hub dot
+        canvas_fill_circle(mut c, cx, cy, 1.3 * s, 12u32, hole)
+    }
+    v.decorative()
+}
+
+/// Brand mark paired with the bold humanist "Reel" wordmark.
+pub fn draw_brand_lockup<Msg>(mut v: ui.View<Msg>, key: str, t: Theme) {
+    let title_st = v.style(ui.Style.plain().with_color(t.ink).with_font(t.font_brand()))
+    v.row(key, ui.Box { w: .Hug, h: .Hug, gap: SPACE_2, align: .Center }) { mut v =>
+        draw_brand_mark(mut v, "mark", 28.0, t)
+        v.text("wordmark", APP_NAME, title_st)
+    }
+}
+
+/// Styled button supporting all Reel variants with 34–36pt target heights.
+pub fn draw_button<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    variant: ButtonVariant,
+    disabled: bool,
+    t: Theme,
+    move msg: Msg,
+) {
+    let btn_style = style_for_button(t, variant, disabled)
+    let st = v.style(btn_style)
+    let h = min_h_for_button(variant)
+    if disabled {
+        let txt_st = v.style(ui.Style {
+            color: btn_style.color
+            font: btn_style.font
+            text_align: btn_style.text_align
+            opacity: btn_style.opacity
+            ..ui.Style.plain()
+        })
+        v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: h }, align: .Center, justify: .Center, style: st }) { mut v =>
+            v.text("label", label, txt_st)
+        }
+        v.describe_label(label)
+    } else {
+        v.button_box(key, label, .Hug, .Fixed { pt: h }, st, move msg)
+        v.describe_label(label)
+    }
+}
+
+pub fn draw_primary_button<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    disabled: bool,
+    t: Theme,
+    move msg: Msg,
+) {
+    draw_button(mut v, key, label, .Primary, disabled, t, move msg)
+}
+
+pub fn draw_soft_button<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    disabled: bool,
+    t: Theme,
+    move msg: Msg,
+) {
+    draw_button(mut v, key, label, .Soft, disabled, t, move msg)
+}
+
+pub fn draw_ghost_button<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    disabled: bool,
+    t: Theme,
+    move msg: Msg,
+) {
+    draw_button(mut v, key, label, .Ghost, disabled, t, move msg)
+}
+
+pub fn draw_danger_button<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    disabled: bool,
+    t: Theme,
+    move msg: Msg,
+) {
+    draw_button(mut v, key, label, .Danger, disabled, t, move msg)
+}
+
+/// Square 34x34pt icon button with explicit accessible label.
+pub fn draw_icon_button<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    glyph: str,
+    accessible_label: str,
+    active: bool,
+    t: Theme,
+    move msg: Msg,
+) {
+    let st = v.style(t.btn_icon(active))
+    v.button_box(
+        key,
+        glyph,
+        .Fixed { pt: ICON_BTN_SIZE },
+        .Fixed { pt: ICON_BTN_SIZE },
+        st,
+        move msg,
+    )
+    v.describe_label(accessible_label)
+}
+
+/// Segmented tabs control matching `.tabs` in docs/blood/reel.html.
+pub fn draw_segmented_tabs<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    labels: [str],
+    selected: u64,
+    t: Theme,
+    on_select: u64 -> Msg,
+) {
+    let track_st = v.style(ui.Style {
+        bg: .Some(t.segment_track)
+        border_w: t.border_w
+        border: .Some(t.line)
+        radius: 11.0
+        pad: ui.Insets.all(SPACE_1)
+        ..ui.Style.plain()
+    })
+    let active_st = v.style(ui.Style {
+        bg: .Some(t.segment_active)
+        hover_bg: .Some(t.control_hover)
+        pressed_bg: .Some(t.control_pressed)
+        color: .Some(t.ink)
+        border_w: if t.prefs.high_contrast { 1.5 } else { 1.0 }
+        border: .Some(if t.prefs.high_contrast { t.focus_ring } else { t.border_strong })
+        radius: RADIUS_MD
+        pad: ui.Insets.xy(SPACE_3, 6.0)
+        font: t.font_control()
+        text_align: .Some(ui.TextAlign.Center)
+        transition: t.transition_ui()
+        ..ui.Style.plain()
+    })
+    let idle_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(t.ghost_hover)
+        pressed_bg: .Some(t.ghost_pressed)
+        color: .Some(t.dim)
+        hover_color: .Some(t.ink)
+        radius: RADIUS_MD
+        pad: ui.Insets.xy(SPACE_3, 6.0)
+        font: t.font_control()
+        text_align: .Some(ui.TextAlign.Center)
+        transition: t.transition_ui()
+        ..ui.Style.plain()
+    })
+
+    v.row(key, ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center, style: track_st }) { mut v =>
+        for i in 0..labels.len() {
+            let is_on = i == selected
+            let seg_st = if is_on { active_st } else { idle_st }
+            v.button_box("seg_${i}", labels[i], .Hug, .Fixed { pt: 30.0 }, seg_st, on_select(i))
+            v.describe_radio(is_on)
+            v.describe_label(labels[i])
+        }
+    }
+}
+
+/// Coral pill toggle switch matching `input[type=checkbox]` in docs/blood/reel.html.
+/// 36x21pt track with 15pt white circular thumb, paired with accessible switch role.
+pub fn draw_toggle<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    checked: bool,
+    disabled: bool,
+    t: Theme,
+    move on_toggle: Msg,
+) {
+    let track_bg = if checked { t.coral } else { ui.Color.from_rgb(0x565863u32, 1.0) }
+    let track_border = if checked { t.coral } else { t.border_strong }
+    let track_st = v.style(ui.Style {
+        bg: .Some(track_bg)
+        border_w: if t.prefs.high_contrast { 1.5 } else { 1.0 }
+        border: .Some(if t.prefs.high_contrast { t.focus_ring } else { track_border })
+        radius: RADIUS_PILL
+        corners: ui.CornerShape.Capsule
+        pad: ui.Insets.all(3.0)
+        opacity: if disabled { 0.38 } else { 1.0 }
+        transition: t.transition_ui()
+        ..ui.Style.plain()
+    })
+    let thumb_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 1.0))
+        radius: RADIUS_PILL
+        corners: ui.CornerShape.Circle
+        ..ui.Style.plain()
+    })
+
+    v.row(
+        key,
+        ui.Box {
+            w: .Fixed { pt: 36.0 }
+            h: .Fixed { pt: 21.0 }
+            align: .Center
+            justify: if checked { .End } else { .Start }
+            style: track_st
+        },
+    ) { mut v =>
+        v.rect("thumb", ui.Box { w: .Fixed { pt: 15.0 }, h: .Fixed { pt: 15.0 }, style: thumb_st })
+        v.decorative()
+    }
+    if !disabled {
+        v.on_click(move on_toggle)
+    }
+    v.describe_switch(checked)
+    v.describe_label(label)
+}
+
+/// Interactive horizontal slider with graphite track, coral active fill, and keyboard support.
+pub fn draw_slider<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    value: f32,
+    min_val: f32,
+    max_val: f32,
+    width: f32,
+    t: Theme,
+    on_change: f32 -> Msg,
+) {
+    let span = if max_val > min_val { max_val - min_val } else { 1.0 }
+    let clamped = std.num.clamp(value, min_val, max_val)
+    let ratio = std.num.clamp((clamped - min_val) / span, 0.0, 1.0)
+    let track_ink = ui.Color.from_rgb(0x4e5058u32, 1.0)
+    let fill_ink = t.coral
+    let thumb_ink = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    let rim_ink = t.desk
+
+    let h = 24.0
+    v.canvas_static(key, ui.Size.new(width, h)) { mut c =>
+        let cy = h * 0.5
+        let pad_x = 7.0
+        let usable = if width > pad_x * 2.0 { width - pad_x * 2.0 } else { 1.0 }
+        let thumb_x = pad_x + usable * ratio
+        let track_st = ui.canvas.StrokeStyle {
+            width: 4.0
+            ink: track_ink
+            caps: ui.CAP_ROUND
+            ..ui.canvas.StrokeStyle.plain(track_ink)
+        }
+        c.line(ui.canvas.Pt.new(pad_x, cy), ui.canvas.Pt.new(pad_x + usable, cy), track_st)
+        if ratio > 0.001 {
+            let fill_st = ui.canvas.StrokeStyle {
+                width: 4.0
+                ink: fill_ink
+                caps: ui.CAP_ROUND
+                ..ui.canvas.StrokeStyle.plain(fill_ink)
+            }
+            c.line(ui.canvas.Pt.new(pad_x, cy), ui.canvas.Pt.new(thumb_x, cy), fill_st)
+        }
+        canvas_fill_circle(mut c, thumb_x, cy, 7.0, 16u32, rim_ink)
+        canvas_fill_circle(mut c, thumb_x, cy, 5.5, 16u32, thumb_ink)
+    }
+    v.on_drag { ev =>
+        let r = std.num.clamp(ev.ratio_x(), 0.0, 1.0)
+        .Some(on_change(min_val + r * span))
+    }
+    let step = span * 0.05
+    let dec = std.num.clamp(clamped - step, min_val, max_val)
+    let inc = std.num.clamp(clamped + step, min_val, max_val)
+    v.key(.Left, ui.Mods {}, on_change(dec))
+    v.key(.Right, ui.Mods {}, on_change(inc))
+    v.describe_range(clamped, min_val, max_val, true, true)
+    v.describe_label(label)
+}
+
+/// Segmented audio input level meter matching `.meter` in docs/blood/reel.html.
+/// Draws 12 vertical bars: green up to 70%, amber 70–90%, coral/danger >90% (or clipped).
+pub fn draw_audio_meter<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    level: f32,
+    active: bool,
+    clipped: bool,
+    t: Theme,
+) {
+    let clamped = if active { std.num.clamp(level, 0.0, 1.0) } else { 0.0 }
+    let off_ink = ui.Color.from_rgb(0x4e5058u32, 1.0)
+    let green = t.green
+    let amber = t.amber
+    let coral = t.coral
+
+    let bar_count: u32 = 12u32
+    let bar_w: f32 = 4.0
+    let gap: f32 = 2.0
+    let w = bar_count.to_f32() * bar_w + (bar_count - 1u32).to_f32() * gap
+    let h: f32 = 12.0
+
+    v.canvas_static(key, ui.Size.new(w, h)) { mut c =>
+        for i in 0u32..bar_count {
+            let frac = (i.to_f32() + 0.5) / bar_count.to_f32()
+            let lit = active && clamped >= frac
+            let ink = if !lit {
+                off_ink
+            } else if clipped || frac >= 0.90 {
+                coral
+            } else if frac >= 0.70 {
+                amber
+            } else {
+                green
+            }
+            let x = i.to_f32() * (bar_w + gap)
+            canvas_fill_rect(mut c, x, 0.0, bar_w, h, ink)
+        }
+    }
+    let pct = std.f32.round(clamped * 100.0).to_u64()
+    if !active {
+        v.describe_label("Audio meter inactive")
+    } else if clipped {
+        v.describe_label("Audio level ${pct}% (clipping)")
+    } else {
+        v.describe_label("Audio level ${pct}%")
+    }
+}
+
+/// Capsule status pill pairing a glyph/icon prefix with readable text and semantic tint.
+pub fn draw_status_pill<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    glyph: str,
+    label: str,
+    tone: Tone,
+    t: Theme,
+) {
+    let st = v.style(t.pill_style(tone))
+    let txt_st = v.style(ui.Style.plain().with_color(t.tone_fg(tone)).with_font(ui.Font {
+        size_pt: 12.0
+        face: ui.FACE_SEMIBOLD
+        explicit_face: true
+    }))
+    v.row(key, ui.Box { w: .Hug, h: .Hug, gap: SPACE_1, align: .Center, style: st }) { mut v =>
+        if !glyph.is_empty() {
+            v.text("glyph", glyph, txt_st)
+            v.decorative()
+        }
+        v.text("label", label, txt_st)
+    }
+    v.describe_label(label)
+}
+
+/// Compact semantic badge.
+pub fn draw_badge<Msg>(mut v: ui.View<Msg>, key: str, label: str, tone: Tone, t: Theme) {
+    let st = v.style(t.badge_style(tone))
+    let txt_st = v.style(ui.Style.plain().with_color(t.tone_fg(tone)).with_font(t.font_caption()))
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, style: st }) { mut v =>
+        v.text("label", label, txt_st)
+    }
+    v.describe_label(label)
+}
+
+/// Tabular monospace keycap chip (e.g. `⇧⌘R`, `Esc`).
+pub fn draw_kbd<Msg>(mut v: ui.View<Msg>, key: str, shortcut: str, t: Theme) {
+    let box_st = v.style(t.kbd_style())
+    let txt_st = v.style(ui.Style.plain().with_color(t.ink).with_font(t.font_mono(12.0)))
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, style: box_st }) { mut v =>
+        v.text("keys", shortcut, txt_st)
+    }
+    v.describe_label("Shortcut ${shortcut}")
+}
+
+/// 1pt horizontal divider rule.
+pub fn draw_divider_h<Msg>(mut v: ui.View<Msg>, key: str, t: Theme) {
+    let st = v.style(t.divider_style())
+    v.rect(key, ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st })
+    v.decorative()
+}
+
+/// 1pt vertical separator rule.
+pub fn draw_divider_v<Msg>(mut v: ui.View<Msg>, key: str, height: f32, t: Theme) {
+    let st = v.style(t.divider_style())
+    v.rect(key, ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: height }, style: st })
+    v.decorative()
+}
+
+/// Rounded graphite card with optional section title.
+pub fn draw_section_card<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    title: str,
+    t: Theme,
+    body: (mut ui.View<Msg>) -> (),
+) {
+    let card_st = v.style(t.card_style().with_pad_all(SPACE_4))
+    let head_st = v.style(t.text_heading())
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: SPACE_3, style: card_st }) { mut v =>
+        if !title.is_empty() {
+            v.text("heading", title, head_st)
+            v.describe_heading()
+        }
+        body(mut v)
+    }
+}
+
+/// Modal confirmation dialog sheet with dimming backdrop scrim and Escape dismissal.
+pub fn draw_confirm_sheet<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    open: bool,
+    title: str,
+    message: str,
+    confirm_label: str,
+    cancel_label: str,
+    destructive: bool,
+    t: Theme,
+    move on_confirm: Msg,
+    move on_cancel: Msg,
+) {
+    if !open { return }
+    let scrim_st = v.style(t.modal_scrim_style())
+    let sheet_st = v.style(t.modal_sheet_style())
+    let title_st = v.style(t.text_title())
+    let body_st = v.style(t.text_secondary())
+    let confirm_variant = if destructive { ButtonVariant.Danger } else { ButtonVariant.Primary }
+
+    v.stack(key, ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: scrim_st }) { mut v =>
+        v.col(
+            "sheet",
+            ui.Box {
+                w: .Fixed { pt: 420.0 }
+                h: .Hug
+                gap: SPACE_4
+                style: sheet_st
+            },
+        ) { mut v =>
+            v.text("title", title, title_st)
+            v.describe_heading()
+            v.text("message", message, body_st)
+            v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: SPACE_2, justify: .End, align: .Center }) { mut v =>
+                draw_soft_button(mut v, "cancel", cancel_label, false, t, on_cancel.clone())
+                draw_button(mut v, "confirm", confirm_label, confirm_variant, false, t, move on_confirm)
+            }
+        }
+        v.describe_dialog()
+        v.describe_label(title)
+        v.key(.Escape, ui.Mods {}, move on_cancel)
+    }
+}
+
+/// Transient floating status toast with polite live-region accessibility.
+pub fn draw_toast<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    message: str,
+    tone: Tone,
+    t: Theme,
+    move on_dismiss: Option<Msg>,
+) {
+    if message.is_empty() { return }
+    let st = v.style(t.toast_style(tone))
+    let dot_st = v.style(ui.Style {
+        bg: .Some(t.tone_fg(tone))
+        radius: RADIUS_PILL
+        corners: ui.CornerShape.Circle
+        ..ui.Style.plain()
+    })
+    let txt_st = v.style(ui.Style.plain().with_color(t.ink).with_font(ui.Font {
+        size_pt: 13.0
+        face: ui.FACE_MEDIUM
+        explicit_face: true
+    }))
+    v.row(key, ui.Box { w: .Hug, h: .Hug, gap: SPACE_2, align: .Center, style: st }) { mut v =>
+        v.rect("dot", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: dot_st })
+        v.decorative()
+        v.text("msg", message, txt_st)
+        if on_dismiss is .Some(dismiss_msg) {
+            draw_ghost_button(mut v, "dismiss", "Dismiss", false, t, move dismiss_msg)
+        }
+    }
+    v.describe_live_polite()
+    v.describe_label(message)
+}

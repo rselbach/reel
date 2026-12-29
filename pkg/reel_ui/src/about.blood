@@ -1,0 +1,146 @@
+namespace reel_ui
+
+/// Update check progress displayed in the About window.
+@derive(Copy, Eq)
+pub enum UpdateCheckStatus {
+    Idle
+    Checking
+    UpToDate
+    UpdateAvailable
+    Failed
+}
+
+/// Flat view model for the About Reel window.
+pub struct AboutViewModel {
+    pub version: str = "0.8.0"
+    pub commit: str = "dev"
+    pub has_commit_url: bool = false
+    pub repo_label: str = "GitHub"
+    pub update_status: UpdateCheckStatus = .Idle
+    pub update_detail: str = ""
+    pub theme: ThemePrefs = ThemePrefs {}
+}
+
+/// User intents emitted by the About window.
+@derive(Copy, Eq)
+pub enum AboutMsg {
+    OpenGitHub
+    OpenCommit
+    CheckForUpdates
+    Close
+}
+
+/// Draws the About Reel window.
+pub fn draw_about(vm: AboutViewModel, mut v: ui.View<AboutMsg>) {
+    let t = Theme.from_prefs(vm.theme)
+    let bg_st = v.style(t.window_bg().with_pad_all(SPACE_6))
+    let title_st = v.style(ui.Style {
+        text_align: .Some(ui.TextAlign.Center)
+        ..t.text_title()
+    })
+    let subtitle_st = v.style(ui.Style {
+        text_align: .Some(ui.TextAlign.Center)
+        ..t.text_dim()
+    })
+    let card_st = v.style(t.card_style().with_pad_xy(SPACE_4, SPACE_3))
+    let key_st = v.style(t.text_dim())
+    let mono_st = v.style(t.text_mono(13.0))
+    let icon_tile_st = v.style(ui.Style {
+        bg: .Some(t.card)
+        border_w: t.border_w
+        border: .Some(t.border_subtle)
+        radius: 24.0
+        pad: ui.Insets.all(SPACE_4)
+        ..ui.Style.plain()
+    })
+
+    v.col(
+        "about-root",
+        ui.Box {
+            w: .Fill
+            h: .Fill
+            gap: SPACE_4
+            align: .Center
+            justify: .Center
+            style: bg_st
+        },
+    ) { mut v =>
+        v.stack(
+            "about-mark-tile",
+            ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: icon_tile_st },
+        ) { mut v =>
+            draw_brand_mark(mut v, "about-mark", 72.0, t)
+        }
+        v.describe_image("Reel logo")
+
+        v.col("about-heading", ui.Box { w: .Fill, h: .Hug, gap: SPACE_1, align: .Center }) { mut v =>
+            v.text("about-title", APP_NAME, title_st)
+            v.describe_heading()
+            v.text("about-subtitle", APP_TAGLINE, subtitle_st)
+        }
+
+        // Version & Commit metadata card
+        v.col("about-meta", ui.Box { w: .Fill, h: .Hug, gap: SPACE_2, style: card_st }) { mut v =>
+            v.row(
+                "version-row",
+                ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween },
+            ) { mut v =>
+                v.text("version-label", "Version", key_st)
+                v.text("version-value", vm.version, mono_st)
+            }
+
+            draw_divider_h(mut v, "meta-div", t)
+
+            v.row(
+                "commit-row",
+                ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween },
+            ) { mut v =>
+                v.text("commit-label", "Commit", key_st)
+                if vm.has_commit_url {
+                    draw_button(mut v, "commit-link", vm.commit, .Link, false, t, .OpenCommit)
+                } else {
+                    v.text("commit-value", vm.commit, mono_st)
+                }
+            }
+        }
+
+        // Update status pill when active
+        match vm.update_status {
+            .Idle => {}
+            .Checking => {
+                draw_status_pill(mut v, "update-status", "…", "Checking for updates…", .Neutral, t)
+            }
+            .UpToDate => {
+                let txt = if vm.update_detail.is_empty() { "Up to date" } else { vm.update_detail }
+                draw_status_pill(mut v, "update-status", "✓", txt, .Green, t)
+            }
+            .UpdateAvailable => {
+                let txt = if vm.update_detail.is_empty() { "Update available" } else { vm.update_detail }
+                draw_status_pill(mut v, "update-status", "↑", txt, .Coral, t)
+            }
+            .Failed => {
+                let txt = if vm.update_detail.is_empty() { "Update check failed" } else { vm.update_detail }
+                draw_status_pill(mut v, "update-status", "!", txt, .Danger, t)
+            }
+        }
+
+        // Action buttons
+        v.row(
+            "about-actions",
+            ui.Box { w: .Fill, h: .Hug, gap: SPACE_2, align: .Center, justify: .Center },
+        ) { mut v =>
+            let checking = vm.update_status == .Checking
+            draw_primary_button(
+                mut v,
+                "check-updates",
+                if checking { "Checking…" } else { "Check for Updates" },
+                checking,
+                t,
+                .CheckForUpdates,
+            )
+            draw_soft_button(mut v, "open-github", vm.repo_label, false, t, .OpenGitHub)
+        }
+
+        v.key(.Escape, ui.Mods {}, .Close)
+    }
+}
