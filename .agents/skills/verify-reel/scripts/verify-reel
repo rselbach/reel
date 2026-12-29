@@ -192,12 +192,15 @@ cleanup_failed_launch() {
 sign_verification_app() {
   local evidence_dir="$1"
   local identity="${SIGNING_IDENTITY:-}"
+  local sparkle_framework="${APP_PATH}/Contents/Frameworks/Sparkle.framework"
 
   [[ -n "${identity}" ]] || return 0
 
-  codesign --force --options runtime --deep \
-    --sign "${identity}" \
-    "${APP_PATH}/Contents/Frameworks/Sparkle.framework"
+  if [[ -d "${sparkle_framework}" ]]; then
+    codesign --force --options runtime --deep \
+      --sign "${identity}" \
+      "${sparkle_framework}"
+  fi
   codesign --force --options runtime \
     --entitlements "${REPO_ROOT}/Reel.entitlements" \
     --sign "${identity}" \

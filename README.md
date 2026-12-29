@@ -1,6 +1,6 @@
 # Reel
 
-A lightweight macOS screen recording app built with Swift and ScreenCaptureKit.
+A lightweight macOS screen recording app built with Blood 0.0.26 and ScreenCaptureKit.
 
 ## Features
 
@@ -51,30 +51,44 @@ A lightweight macOS screen recording app built with Swift and ScreenCaptureKit.
   recordings
 - Automatic updates via Sparkle
 
+## Architecture
+
+Reel is a Blood 0.0.26 workspace (`workspace.blood`) organized into four packages, keeping over 90% of handwritten production source in Blood (`just ratio`):
+
+- `pkg/reel_core` — pure Blood domain state, permissions, source matching, settings/profiles, region geometry, recording lifecycle, cursor timeline, clip/zoom editing, file storage, and export planning
+- `pkg/reel_ui` — Blood desktop views, theme, reusable controls, picker, settings, overlays, and post-recording editor timeline
+- `pkg/reel_mac` — Blood FFI boundary plus a minimal Objective-C macOS adapter (`pkg/reel_mac/native/reel_mac.m`) for ScreenCaptureKit, AVFoundation, AppKit status item/menus, global hotkeys, and system integrations
+- `app` — Blood executable entry point (`reel.main`) wiring state, projections, and platform effects
+
 ## Requirements
 
-- macOS 26.0 or later (Swift 6.2)
+- macOS 26.0 or later
+- Blood 0.0.26 (`blood`)
+- `just` (optional, for bundle/signing/validation recipes)
 
-## Building
+## Building and Testing
 
 ```bash
-swift build
+just build-app   # Build release binary and assemble .build/Reel.app
+just test        # Run Blood workspace tests (blood test)
+just check       # Type-check Blood workspace (blood check)
+just lint        # Lint Blood workspace (blood lint)
+just ratio       # Verify >90% handwritten production Blood source ratio
+just validate    # Run check, ratio, docs validation, and script/plist lint
 ```
 
-Or use the included build script for a full app bundle:
+Or invoke Blood directly:
 
 ```bash
-just build-app
+blood build reel.main --release -o .build/release/Reel
+blood test
 ```
 
 ## Auto-Updates Setup (for maintainers)
 
 Releases are signed with Sparkle for automatic updates. To set up:
 
-1. Generate an EdDSA keypair (after running `swift build` once):
-   ```bash
-   .build/artifacts/sparkle/Sparkle/bin/generate_keys
-   ```
+1. Point `SPARKLE_FRAMEWORK_PATH` at `Sparkle.framework` when building release bundles (`just build-app` / `just sign`), and generate an EdDSA keypair with Sparkle's `generate_keys` tool.
 
 2. Add the private key to GitHub Secrets as `SPARKLE_PRIVATE_KEY`
 

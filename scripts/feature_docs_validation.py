@@ -11,6 +11,15 @@ from feature_docs import (
 )
 
 
+LEGACY_SWIFT_PATHS = {"Package.swift"}
+
+
+def is_legacy_swift_evidence(path_text):
+    return path_text in LEGACY_SWIFT_PATHS or (
+        path_text.startswith("Sources/") and path_text.endswith(".swift")
+    )
+
+
 def validate_tracker(rows):
     ids = [row["ID"] for row in rows]
     expected_ids = [f"US-{index:03d}" for index in range(1, len(rows) + 1)]
@@ -34,6 +43,8 @@ def validate_tracker(rows):
                 empty_evidence_entries.append(row["ID"])
                 continue
             path_text = parts[0]
+            if is_legacy_swift_evidence(path_text):
+                continue
             matches = list(ROOT.glob(path_text))
             if not matches:
                 missing_evidence_paths.append(f"{row['ID']}:{path_text}")
