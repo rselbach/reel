@@ -1,0 +1,735 @@
+namespace reel_core
+
+priv fn app_approx(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+priv fn make_test_state() -> AppState {
+    let settings = AppSettings.defaults("/Users/troy/Movies/Reel")
+    let about = AboutInfo.from_bundle(.Some("0.8.0"), .Some("42742b1"))
+    AppState.new(settings, about)
+}
+
+priv fn make_granted_state() -> AppState {
+    let st = make_test_state()
+    st.settings.has_shown_welcome = true
+    let _ = st.on_launch(LaunchCheckInput {
+        screen_in_effect: true,
+        screen_allowed_in_settings: true,
+        mic_state: .Granted,
+        cam_state: .Granted,
+    })
+    st
+}
+
+priv fn make_greendale_display(id: u32, name: str) -> DisplayTarget {
+    DisplayTarget {
+        display_id: id,
+        localized_name: .Some(name.clone()),
+        point_width: 1440.0,
+        point_height: 900.0,
+        pixel_width: 2880u64,
+        pixel_height: 1800u64,
+        backing_scale: 2.0,
+        frame: ScreenRect { x: 0.0, y: 0.0, width: 1440.0, height: 900.0 },
+    }
+}
+
+priv fn make_greendale_window(id: u32, app: str, title: str) -> WindowTarget {
+    WindowTarget {
+        window_id: id,
+        app_name: app.clone(),
+        bundle_id: "edu.greendale.app",
+        title: .Some(title.clone()),
+        layer: 0,
+        is_on_screen: true,
+        frame: ScreenRect { x: 100.0, y: 120.0, width: 900.0, height: 600.0 },
+    }
+}
+
+priv fn make_preview_params(path: str, duration_s: f64) -> PreviewOpenParams {
+    PreviewOpenParams {
+        file_path: path.clone(),
+        duration_s,
+        width: 1920u32,
+        height: 1080u32,
+        fps: 30.0,
+        cursor_track: CursorTrack.empty(),
+        persisted_edit_json: .None,
+    }
+}
+
+priv fn effects_contain(effects: [AppEffect], target: AppEffect) -> bool {
+    for e in effects {
+        if e == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_submenu(rows: [MenuRow], label: str) -> Option<Vec<MenuRow>> {
+    for r in rows {
+        if r is .Submenu { label: l, items } {
+            if l == label {
+                return .Some(items.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn menu_has_label(rows: [MenuRow], label: str) -> bool {
+    for r in rows {
+        if r is .Item { label: l, .. } {
+            if l == label {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn menu_item_for_action(rows: [MenuRow], action: MenuAction) -> Option<(str, str, bool, bool)> {
+    let want = encode_menu_action_id(action)
+    for r in rows {
+        if r is .Item { id, label, shortcut, enabled, checked } {
+            if id == want {
+                return .Some((label.clone(), shortcut.clone(), enabled, checked))
+            }
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// 1. Window Identity, Dock Policy, Cascade & Deduplication
+// ============================================================================
+
+test "window identity, dock activation policy, and focus reassertion" {
+    assert WinId.Welcome.is_standard_window()
+    assert WinId.Picker.is_standard_window()
+    assert WinId.Settings.is_standard_window()
+    assert WinId.About.is_standard_window()
+    assert WinId.Preview(7u64).is_standard_window()
+    assert !WinId.Countdown.is_standard_window()
+    assert !WinId.CameraOverlay.is_standard_window()
+    assert !WinId.RegionOverlay.is_standard_window()
+
+    let st = make_granted_state()
+    assert !should_show_dock_icon(st)
+    assert !should_reassert_window_focus(st, .About, true)
+
+    // Opening About turns on Dock icon
+    let eff1 = st.open_window(.About)
+    assert should_show_dock_icon(st)
+    assert effects_contain(eff1.view_of(), .SetDockVisible { visible: true })
+    assert should_reassert_window_focus(st, .About, true)
+    assert !should_reassert_window_focus(st, .About, false)
+    assert st.window_slot(.About).is_open
+    assert st.window_slot(.About).is_focused
+
+    // Opening Settings keeps Dock visible without redundant SetDockVisible
+    let eff2 = st.open_window(.Settings)
+    assert !effects_contain(eff2.view_of(), .SetDockVisible { visible: true })
+    assert st.focused_window == .Some(.Settings)
+
+    // Closing About leaves Settings open -> Dock stays visible
+    let eff3 = st.close_window(.About)
+    assert should_show_dock_icon(st)
+    assert !effects_contain(eff3.view_of(), .SetDockVisible { visible: false })
+    assert !should_reassert_window_focus(st, .About, true)
+
+    // Closing Settings returns to menu-bar-only accessory mode
+    let eff4 = st.close_window(.Settings)
+    assert !should_show_dock_icon(st)
+    assert effects_contain(eff4.view_of(), .SetDockVisible { visible: false })
+
+    // Floating overlays alone never show the Dock icon
+    st.camera_overlay_visible = true
+    assert !should_show_dock_icon(st)
+}
+
+test "multiple previews cascade down-right and deduplicate by canonical path" {
+    let st = make_granted_state()
+    st.screen_visible_frame = ScreenRect { x: 0.0, y: 0.0, width: 1600.0, height: 1000.0 }
+
+    let eff1 = st.open_or_focus_preview(make_preview_params("/Users/troy/Movies/Reel/greendale tour.mp4", 12.0))
+    assert st.previews.len() == 1u64
+    assert should_show_dock_icon(st)
+    assert effects_contain(eff1.view_of(), .SetDockVisible { visible: true })
+    let .Some(frame1) = st.previews[0u64].window_frame else { assert false; return }
+
+    // Reopening the same recording via percent-encoded path focuses existing preview instead of duplicating
+    let eff_dup = st.open_or_focus_preview(make_preview_params("/Users/troy/Movies/Reel/greendale%20tour.mp4", 12.0))
+    assert st.previews.len() == 1u64
+    assert effects_contain(eff_dup.view_of(), .FocusWindow { win: .Preview(1u64) })
+
+    // Opening a second distinct recording cascades down and to the right by 24pt
+    let _ = st.open_or_focus_preview(make_preview_params("/Users/troy/Movies/Reel/study-room-f.mp4", 8.0))
+    assert st.previews.len() == 2u64
+    let .Some(frame2) = st.previews[1u64].window_frame else { assert false; return }
+    assert app_approx(frame2.x, frame1.x + PREVIEW_CASCADE_OFFSET, 0.001)
+    assert app_approx(frame2.y, frame1.y - PREVIEW_CASCADE_OFFSET, 0.001)
+
+    // Cascade falls back to base frame when step would exceed visible screen
+    let tiny_screen = ScreenRect { x: 0.0, y: 0.0, width: 400.0, height: 300.0 }
+    let base = ScreenRect { x: 10.0, y: 10.0, width: 380.0, height: 280.0 }
+    let prev = ScreenRect { x: 10.0, y: 10.0, width: 380.0, height: 280.0 }
+    let clamped = cascaded_preview_frame(base, prev, tiny_screen)
+    assert clamped == base
+}
+
+// ============================================================================
+// 2. Launch Permission Gate & Welcome Dismissal
+// ============================================================================
+
+test "launch permission gate shows welcome without enumerating sources until granted" {
+    let st = make_test_state()
+    let eff = st.apply_intent(.Launch(LaunchCheckInput {
+        screen_in_effect: false,
+        screen_allowed_in_settings: false,
+        mic_state: .NotDetermined,
+        cam_state: .NotDetermined,
+    }))
+    assert st.open_welcome
+    assert should_show_dock_icon(st)
+    assert effects_contain(eff.view_of(), .OpenWindow { win: .Welcome, placement: .Centered })
+    assert !effects_contain(eff.view_of(), .RefreshSources)
+
+    // Skipping welcome without permission saves has_shown_welcome and does NOT open picker
+    let skip_eff = st.apply_intent(.DismissWelcome)
+    assert !st.open_welcome
+    assert !st.open_picker
+    assert st.settings.has_shown_welcome
+    assert effects_contain(skip_eff.view_of(), .SaveSettings)
+
+    // Relaunch with screen access granted still shows Welcome if not yet shown, and opens Picker on dismiss
+    let st2 = make_test_state()
+    let eff2 = st2.apply_intent(.Launch(LaunchCheckInput {
+        screen_in_effect: true,
+        screen_allowed_in_settings: true,
+        mic_state: .NotDetermined,
+        cam_state: .NotDetermined,
+    }))
+    assert st2.open_welcome
+    assert effects_contain(eff2.view_of(), .RefreshSources)
+    let cont_eff = st2.apply_intent(.DismissWelcome)
+    assert !st2.open_welcome
+    assert st2.open_picker
+    assert effects_contain(cont_eff.view_of(), .OpenWindow { win: .Picker, placement: .Centered })
+}
+
+// ============================================================================
+// 3. Menu Encoding, Status Menu & App Menu Builder
+// ============================================================================
+
+test "menu action id encoding round-trips all fixed, recent, and preview actions" {
+    let fixed: [MenuAction] = [
+        .StartRecording,
+        .QuickRecord,
+        .CancelPendingStart,
+        .StopRecording,
+        .PauseOrResume,
+        .DiscardRecording,
+        .ClearRecents,
+        .OpenRecordingsFolder,
+        .GrantAccess,
+        .RelaunchReel,
+        .OpenSettings,
+        .OpenShortcutsSettings,
+        .OpenAbout,
+        .CheckForUpdates,
+        .DismissError,
+        .QuitReel,
+        .Undo,
+        .Redo,
+        .Cut,
+        .Copy,
+        .Paste,
+        .SelectAll,
+        .CloseWindow,
+        .MinimizeWindow,
+        .BringAllToFront,
+        .FocusWindow(.Welcome),
+        .FocusWindow(.Picker),
+        .FocusWindow(.Settings),
+        .FocusWindow(.About),
+    ]
+    for a in fixed {
+        let id = encode_menu_action_id(a)
+        assert id != 0u32
+        assert decode_menu_action_id(id) == .Some(a)
+    }
+    assert decode_menu_action_id(0u32) is .None
+    assert decode_menu_action_id(encode_menu_action_id(.OpenRecent(3u64))) == .Some(.OpenRecent(3u64))
+    assert decode_menu_action_id(encode_menu_action_id(.FocusPreview(42u64))) == .Some(.FocusPreview(42u64))
+}
+
+test "status menu reflects permission gate, recording clock, paused state, and idle recents" {
+    // 1. Missing screen permission
+    let st = make_test_state()
+    let _ = st.on_launch(LaunchCheckInput {
+        screen_in_effect: false,
+        screen_allowed_in_settings: false,
+        mic_state: .Denied,
+        cam_state: .Denied,
+    })
+    let perm_menu = build_status_menu(st)
+    assert menu_has_label(perm_menu.view_of(), PERM_REQUIRED_TITLE)
+    assert menu_item_for_action(perm_menu.view_of(), .GrantAccess) is .Some(_)
+    assert menu_item_for_action(perm_menu.view_of(), .RelaunchReel) is .Some(_)
+    assert menu_item_for_action(perm_menu.view_of(), .QuitReel) is .Some(_)
+
+    // 2. Idle with permission + remembered target + recents
+    let idle = make_granted_state()
+    idle.can_check_updates = true
+    idle.targets.displays = [make_greendale_display(1u32, "Built-in Retina Display")]
+    idle.settings.remembered_target = .Some(.Display { display_id: 1u32 })
+    idle.recent_recordings = [
+        "/Users/troy/Movies/Reel/troy-and-abed.mp4",
+        "/Users/troy/Movies/Reel/greendale-commercial.mp4",
+    ]
+    let idle_menu = build_status_menu(idle)
+    let .Some(quick_row) = menu_item_for_action(idle_menu.view_of(), .QuickRecord) else {
+        assert false
+        return
+    }
+    assert quick_row.0 == "Record Entire Screen"
+    assert quick_row.1 == "⇧⌘R"
+    assert menu_item_for_action(idle_menu.view_of(), .StartRecording) is .Some(_)
+    assert menu_item_for_action(idle_menu.view_of(), .CheckForUpdates) is .Some(_)
+
+    let .Some(recents_sub) = find_submenu(idle_menu.view_of(), "Recent Recordings") else {
+        assert false
+        return
+    }
+    assert menu_item_for_action(recents_sub.view_of(), .OpenRecent(0u64)) is .Some(_)
+    assert menu_item_for_action(recents_sub.view_of(), .OpenRecordingsFolder) is .Some(_)
+    assert menu_item_for_action(recents_sub.view_of(), .ClearRecents) is .Some(_)
+
+    // Window quick-record wording
+    idle.targets.windows = [make_greendale_window(10u32, "Greendale Browser", "Study Room F")]
+    idle.settings.remembered_target = .Some(.Window {
+        bundle_id: "edu.greendale.app",
+        title: .Some("Study Room F"),
+    })
+    assert quick_record_menu_label(idle) == .Some("Record Study Room F — Greendale Browser")
+
+    // Area quick-record wording
+    idle.settings.remembered_target = .Some(.Area {
+        display_id: 1u32,
+        rect: ScreenRect { x: 100.0, y: 100.0, width: 640.0, height: 360.0 },
+    })
+    assert quick_record_menu_label(idle) == .Some("Record Selected Area")
+
+    // 3. Actively recording at 01:24
+    idle.settings.countdown_duration = 0u64
+    let disp = idle.targets.displays[0u64].clone()
+    let _ = idle.start_recording_target(.Display(disp), TakeOverrides.none(), 100.0)
+    idle.last_clock_s = 184.0
+    let rec_menu = build_status_menu(idle)
+    assert menu_has_label(rec_menu.view_of(), "Recording 01:24")
+    let .Some(pause_item) = menu_item_for_action(rec_menu.view_of(), .PauseOrResume) else {
+        assert false
+        return
+    }
+    assert pause_item.0 == "Pause Recording"
+    assert pause_item.1 == "⇧⌘P"
+    let .Some(stop_item) = menu_item_for_action(rec_menu.view_of(), .StopRecording) else {
+        assert false
+        return
+    }
+    assert stop_item.1 == "⇧⌘R"
+    let .Some(disc_item) = menu_item_for_action(rec_menu.view_of(), .DiscardRecording) else {
+        assert false
+        return
+    }
+    assert disc_item.1 == "⌥⇧⌘R"
+
+    // 4. Paused at 01:24
+    let _ = idle.toggle_pause(184.0)
+    idle.last_clock_s = 220.0
+    let paused_menu = build_status_menu(idle)
+    assert menu_has_label(paused_menu.view_of(), "Paused 01:24")
+    let .Some(resume_item) = menu_item_for_action(paused_menu.view_of(), .PauseOrResume) else {
+        assert false
+        return
+    }
+    assert resume_item.0 == "Resume Recording"
+}
+
+test "app menu bar exposes descriptive Undo/Redo titles and open window list" {
+    let st = make_granted_state()
+    let _ = st.open_or_focus_preview(make_preview_params("/Users/abed/Movies/Reel/inspector-spacetime.mp4", 10.0))
+    let _ = st.previews[0u64].split_at(4.0, 1.0)
+    let _ = st.previews[0u64].delete_clip(st.previews[0u64].timeline.clips[1u64].id, 2.0)
+
+    let bar = build_app_menu(st)
+    assert bar.len() == 4u64
+    let .Some(edit_items) = find_submenu(bar.view_of(), "Edit") else { assert false; return }
+    let .Some(undo_item) = menu_item_for_action(edit_items.view_of(), .Undo) else { assert false; return }
+    assert undo_item.0 == "Undo Delete Clip"
+    assert undo_item.2
+
+    // Perform Undo via menu action -> Redo becomes "Redo Delete Clip"
+    let undo_eff = st.handle_menu_action(.Undo, 3.0)
+    assert !undo_eff.is_empty()
+    let bar2 = build_app_menu(st)
+    let .Some(edit_items2) = find_submenu(bar2.view_of(), "Edit") else { assert false; return }
+    let .Some(redo_item) = menu_item_for_action(edit_items2.view_of(), .Redo) else { assert false; return }
+    assert redo_item.0 == "Redo Delete Clip"
+    assert redo_item.2
+
+    let .Some(win_items) = find_submenu(bar2.view_of(), "Window") else { assert false; return }
+    let .Some(prev_row) = menu_item_for_action(win_items.view_of(), .FocusPreview(1u64)) else {
+        assert false
+        return
+    }
+    assert prev_row.0 == "inspector-spacetime.mp4"
+    assert prev_row.3
+}
+
+// ============================================================================
+// 4. PreviewSession Edits, Playback, Cursor Seeding & Cache Invalidation
+// ============================================================================
+
+test "preview session edits, cursor-seeded zoom, playback skipping, and export cache invalidation" {
+    let cursor = CursorTrack.from_samples([
+        CursorSample.new(2.0, .Some(CursorPoint { x: 0.72, y: 0.34 }), 1u64, true),
+    ])
+    let params = PreviewOpenParams {
+        file_path: "/Users/annie/Movies/Reel/greendale-notes.mp4",
+        duration_s: 12.0,
+        width: 1920u32,
+        height: 1080u32,
+        fps: 30.0,
+        cursor_track: cursor,
+        persisted_edit_json: .None,
+    }
+    let .Some(session) = PreviewSession.new(1u64, params) else { assert false; return }
+
+    // Populate cached export for the unedited timeline
+    session.set_cached_export("/tmp/cached-greendale.mp4", .EditedVideo)
+    assert session.cached_export_path == .Some("/tmp/cached-greendale.mp4")
+
+    // Pure clip split leaves output identical -> does NOT invalidate cached export
+    let split1 = session.split_at(3.0, 10.0)
+    assert split1.changed
+    assert !split1.cache_invalidated
+    assert session.cached_export_path == .Some("/tmp/cached-greendale.mp4")
+
+    let split2 = session.split_at(6.0, 11.0)
+    assert split2.changed
+    // Middle clip [3.0, 6.0] is selected automatically after second split
+    let .Clip(mid_id) = session.selection else { assert false; return }
+
+    // Deleting middle clip DOES invalidate cached export
+    let del = session.delete_clip(mid_id, 12.0)
+    assert del.changed
+    assert del.cache_invalidated
+    assert session.cached_export_path is .None
+    assert app_approx(session.timeline.edited_duration_s(), 9.0, 0.001)
+
+    // Playback skips deleted clip [3.0, 6.0] forward and backward
+    session.seek(2.5)
+    session.toggle_play()
+    let step_fwd = session.step_playback(1.0)
+    assert step_fwd.did_skip_deleted
+    assert app_approx(session.playhead_s, 6.0, 0.001)
+
+    session.press_j()
+    let step_rev = session.step_playback(1.0)
+    assert step_rev.did_skip_deleted
+    assert app_approx(session.playhead_s, 3.0, 0.001)
+
+    // Add zoom with .None focal seeds from cursor track at 2.0s (0.72, 0.34)
+    let .Some(zid) = session.add_zoom(1.0, 2.8, .None, ZoomSettings.standard(), 13.0) else {
+        assert false
+        return
+    }
+    let .Some(z) = session.timeline.zoom_scene(zid) else { assert false; return }
+    assert app_approx(z.focus_x, 0.72, 0.001)
+    assert app_approx(z.focus_y, 0.34, 0.001)
+
+    // Rapid focus drag coalesces and marks debounce_save = true
+    let f1 = session.set_zoom_focus(zid, UnitPoint2D { x: 0.4, y: 0.4 }, 14.0)
+    assert f1.changed && f1.debounce_save
+    let undo_before = session.history.undo_count()
+    let f2 = session.set_zoom_focus(zid, UnitPoint2D { x: 0.5, y: 0.5 }, 14.2)
+    assert f2.changed && f2.debounce_save
+    assert session.history.undo_count() == undo_before
+
+    // Revert all is undoable and restores unedited duration
+    let rev = session.revert_all(20.0)
+    assert rev.changed
+    assert !session.timeline.has_meaningful_changes()
+    assert session.undo_menu_title() == "Undo Revert to Original"
+    assert session.undo().changed
+    assert session.timeline.has_meaningful_changes()
+}
+
+// ============================================================================
+// 5. Quit Policy, Export Close Guard, Countdown, Discard Gate & Stream Loss
+// ============================================================================
+
+test "quit policy defers stop during recording and confirms active exports" {
+    let st = make_granted_state()
+    st.targets.displays = [make_greendale_display(1u32, "Main")]
+    st.settings.countdown_duration = 0u64
+
+    // Idle -> QuitNow
+    assert st.evaluate_quit() == .QuitNow
+    assert effects_contain(st.request_quit(1.0).view_of(), .TerminateApp)
+
+    // Start recording -> DeferStopRecording -> stops capture, then terminates on finalize
+    let disp = st.targets.displays[0u64].clone()
+    let _ = st.start_recording_target(.Display(disp), TakeOverrides.none(), 10.0)
+    assert st.evaluate_quit() == .DeferStopRecording
+    let q_eff = st.request_quit(25.0)
+    assert st.pending_quit
+    assert effects_contain(q_eff.view_of(), .StopCapture)
+    assert !effects_contain(q_eff.view_of(), .TerminateApp)
+
+    let fin_eff = st.on_recording_finalized(
+        "/Users/troy/Movies/Reel/final-take.mp4",
+        make_preview_params("/Users/troy/Movies/Reel/final-take.mp4", 15.0),
+        26.0,
+    )
+    assert !st.pending_quit
+    assert effects_contain(fin_eff.view_of(), .TerminateApp)
+    // Deferred quit must NOT open a new preview window
+    assert st.previews.is_empty()
+
+    // Open preview with edits (no export) -> closes immediately without confirmation
+    let _ = st.open_or_focus_preview(make_preview_params("/Users/troy/Movies/Reel/edited.mp4", 10.0))
+    let _ = st.previews[0u64].trim(.Start, 2.0, 30.0)
+    assert st.evaluate_preview_close(1u64) == .CloseNow
+
+    // Start in-flight export -> closing preview and quitting both require confirmation
+    assert st.previews[0u64].export_state.start(.ExportFile, .None)
+    assert st.evaluate_preview_close(1u64) == .ConfirmCancelExport
+    let close_prompt = st.request_close_preview(1u64)
+    assert effects_contain(close_prompt.view_of(), .PromptExportCloseConfirmation { preview_id: 1u64 })
+    assert st.previews.len() == 1u64
+
+    // Declining keeps preview open
+    let _ = st.confirm_close_preview_export(1u64, false)
+    assert st.previews.len() == 1u64
+
+    // Quit while exporting prompts confirmation; confirming cancels export & terminates
+    assert st.evaluate_quit() == .ConfirmActiveExport
+    let q_exp = st.request_quit(40.0)
+    assert effects_contain(q_exp.view_of(), .PromptQuitExportConfirmation)
+    let q_conf = st.confirm_quit_during_export(true)
+    assert effects_contain(q_conf.view_of(), .CancelExport { preview_id: 1u64 })
+    assert effects_contain(q_conf.view_of(), .TerminateApp)
+}
+
+test "countdown, discard >10s gate, stream loss recovery, hotkeys, and status item clicks" {
+    let st = make_granted_state()
+    st.targets.displays = [make_greendale_display(1u32, "Studio Display")]
+    st.settings.countdown_duration = 3u64
+    st.settings.record_camera = true
+
+    // Start with 3s countdown -> opens Countdown + CameraOverlay
+    let disp = st.targets.displays[0u64].clone()
+    let start_eff = st.start_recording_target(.Display(disp.clone()), TakeOverrides.none(), 50.0)
+    assert st.recorder.phase == .Countdown
+    assert st.camera_overlay_visible
+    assert effects_contain(start_eff.view_of(), .OpenWindow { win: .Countdown, placement: .Centered })
+    assert effects_contain(start_eff.view_of(), .OpenWindow { win: .CameraOverlay, placement: .Centered })
+
+    // Duplicate start while counting down is blocked
+    assert st.start_recording_target(.Display(disp.clone()), TakeOverrides.none(), 50.5).is_empty()
+
+    // Cancel via ToggleRecording hotkey tears down countdown & camera overlay
+    let cancel_eff = st.dispatch_hotkey(.ToggleRecording, 51.0)
+    assert st.recorder.phase == .Idle
+    assert !st.camera_overlay_visible
+    assert effects_contain(cancel_eff.view_of(), .CloseWindow { win: .Countdown })
+    assert effects_contain(cancel_eff.view_of(), .DiscardCameraPreview)
+
+    // Start again and skip via Start Now
+    let _ = st.start_recording_target(.Display(disp.clone()), TakeOverrides.none(), 60.0)
+    let now_eff = st.countdown_start_now(61.0)
+    assert st.recorder.phase == .Recording
+    assert effects_contain(now_eff.view_of(), .CloseWindow { win: .Countdown })
+
+    // Status item left-click stops active recording; right-click or paused opens menu
+    assert st.decide_status_item_click(StatusItemClick { is_right_click: false, is_mouse_click: true }) == .StopRecording
+    assert st.decide_status_item_click(StatusItemClick { is_right_click: true, is_mouse_click: true }) == .OpenMenu
+    assert st.decide_status_item_click(StatusItemClick { is_right_click: false, is_mouse_click: false }) == .OpenMenu
+
+    // Shortcut discard at 5s (<10s) executes immediately without confirmation and skips recents
+    let disc_short = st.dispatch_hotkey(.DiscardRecording, 66.0)
+    assert !st.pending_discard_confirm
+    assert effects_contain(disc_short.view_of(), .DiscardCapture)
+    let disc_done = st.on_recording_discarded(.None)
+    assert st.recorder.phase == .Idle
+    assert st.recent_recordings.is_empty()
+    assert effects_contain(disc_done.view_of(), .ShowToast { message: "Recording discarded" })
+
+    // Long take (>10s) shortcut discard requires confirmation
+    st.settings.countdown_duration = 0u64
+    let _ = st.start_recording_target(.Display(disp), TakeOverrides.none(), 100.0)
+    let disc_long = st.dispatch_hotkey(.DiscardRecording, 112.0)
+    assert st.pending_discard_confirm
+    assert effects_contain(disc_long.view_of(), .PromptDiscardConfirmation)
+    let _ = st.confirm_discard_recording(false, 112.5)
+    assert st.recorder.phase == .Recording
+
+    // Hotkey suspension ignores triggers while rebinding
+    assert effects_contain(st.suspend_hotkeys().view_of(), .SuspendHotkeys)
+    assert st.dispatch_hotkey(.PauseRecording, 113.0).is_empty()
+    assert st.recorder.phase == .Recording
+    assert effects_contain(st.resume_hotkeys().view_of(), .ResumeHotkeys)
+
+    // Stream loss with playable partial saves to recents, opens preview, and records error
+    let partial = "/Users/troy/Movies/Reel/partial-paintball.mp4"
+    let loss_eff = st.on_stream_loss(
+        .Some(partial.clone()),
+        .Some(make_preview_params(partial, 14.0)),
+        "Window closed during recording.",
+        114.0,
+    )
+    assert st.recorder.phase == .Idle
+    assert st.banner_error == .Some("Window closed during recording.")
+    assert st.recent_recordings.len() == 1u64
+    assert st.previews.len() == 1u64
+    assert effects_contain(loss_eff.view_of(), .SaveSettings)
+
+    // Error recovery inference matches AppLifecycleTests.swift cases
+    assert infer_error_recovery("Microphone access was denied in System Settings.") == .Some(.OpenSystemSettings(.Microphone))
+    assert infer_error_recovery("Camera permission is required for overlay.") == .Some(.OpenSystemSettings(.Camera))
+    assert infer_error_recovery("Not enough free space in /Users/troy/Movies/Reel") == .Some(.ChooseOutputFolder)
+    assert infer_error_recovery("Unexpected encoder glitch.") is .None
+}
+
+test "settings profiles, camera placement updates, region selection, and trash preview flow" {
+    let st = make_granted_state()
+    st.targets.displays = [make_greendale_display(1u32, "Main")]
+
+    // Apply built-in 4K Demo profile without clobbering output_directory
+    let profiles = built_in_profiles()
+    let _ = st.apply_intent(.ApplyProfile(profiles[2u64].clone()))
+    assert st.settings.frame_rate == 60u64
+    assert st.settings.video_codec == .Hevc
+    assert st.settings.output_directory == "/Users/troy/Movies/Reel"
+
+    // Save & delete custom profile
+    let _ = st.apply_intent(.SaveCustomProfile { name: "Greendale Lecture", new_id: "custom.greendale" })
+    assert st.settings.custom_profiles.len() == 1u64
+    let _ = st.apply_intent(.DeleteCustomProfile { id: "custom.greendale" })
+    assert st.settings.custom_profiles.is_empty()
+
+    // Update camera placement & shape
+    let placed = CameraPlacement.defaults().with_custom_origin(0.25, 0.75)
+    let _ = st.apply_intent(.UpdateCameraPlacement(placed))
+    let _ = st.apply_intent(.UpdateCameraShape(.RoundedSquare))
+    assert st.camera_placement == placed
+    assert st.settings.camera_shape == .RoundedSquare
+
+    // Interactive region selection -> draw -> commit enters countdown
+    let bounds = ScreenRect { x: 0.0, y: 0.0, width: 1440.0, height: 900.0 }
+    let _ = st.apply_intent(.BeginRegionSelection { display_id: 1u32, bounds, backing_scale: 2.0 })
+    assert st.is_selecting_region
+    st.region_state.pointer_down(ScreenPoint { x: 100.0, y: 100.0 }, 1u32, false)
+    st.region_state.pointer_drag(ScreenPoint { x: 500.0, y: 400.0 }, false)
+    st.region_state.pointer_up()
+    let reg_eff = st.apply_intent(.CommitRegionSelection { now_s: 200.0 })
+    assert !st.is_selecting_region
+    assert st.recorder.phase == .Countdown
+    assert effects_contain(reg_eff.view_of(), .CloseWindow { win: .RegionOverlay })
+
+    // Trash preview failure keeps preview open with error; success forgets recent and closes preview
+    let _ = st.apply_intent(.CancelPendingStart)
+    let path = "/Users/troy/Movies/Reel/dean-announcement.mp4"
+    st.recent_recordings = [path.clone()]
+    let _ = st.open_or_focus_preview(make_preview_params(path, 6.0))
+    let trash_req = st.apply_intent(.RequestTrashPreview { preview_id: 1u64 })
+    assert effects_contain(trash_req.view_of(), .TrashFile { path: path.clone(), preview_id: .Some(1u64) })
+
+    let _ = st.apply_intent(.TrashPreviewResult {
+        preview_id: 1u64,
+        ok: false,
+        error_message: .Some("Permission denied"),
+    })
+    assert st.previews.len() == 1u64
+    assert st.previews[0u64].status_error == .Some("Permission denied")
+
+    let _ = st.apply_intent(.TrashPreviewResult {
+        preview_id: 1u64,
+        ok: true,
+        error_message: .None,
+    })
+    assert st.previews.is_empty()
+    assert st.recent_recordings.is_empty()
+}
+
+test "countdown tick sequence, preview zoom cleanup, transport controls, and menu recents" {
+    let st = make_granted_state()
+    st.targets.displays = [make_greendale_display(1u32, "Retina Display")]
+    st.settings.countdown_duration = 3u64
+    st.settings.post_recording_action = .RevealInFinder
+
+    // Tick 3 -> 2 -> 1 -> StartCapture
+    let disp = st.targets.displays[0u64].clone()
+    let _ = st.start_recording_target(.Display(disp), TakeOverrides.none(), 10.0)
+    assert st.tick_countdown(11.0).is_empty()
+    assert st.tick_countdown(12.0).is_empty()
+    let start_eff = st.tick_countdown(13.0)
+    assert st.recorder.phase == .Recording
+    assert effects_contain(start_eff.view_of(), .CloseWindow { win: .Countdown })
+
+    // Stop and finalize with RevealInFinder post action
+    let _ = st.request_stop_recording(20.0)
+    let saved_path = "/Users/shirley/Movies/Reel/shirleys-sandwiches.mp4"
+    let fin = st.on_recording_finalized(saved_path, make_preview_params(saved_path, 7.0), 21.0)
+    assert effects_contain(fin.view_of(), .RevealInFinder { path: saved_path.clone() })
+    assert st.recent_recordings.len() == 1u64
+
+    // OpenRecent when closed emits LoadAndOpenPreview; ClearRecents clears list
+    let open_recent_eff = st.handle_menu_action(.OpenRecent(0u64), 22.0)
+    assert effects_contain(open_recent_eff.view_of(), .LoadAndOpenPreview { file_path: saved_path.clone() })
+    let _ = st.open_or_focus_preview(make_preview_params(saved_path, 10.0))
+    let focus_recent_eff = st.handle_menu_action(.OpenRecent(0u64), 23.0)
+    assert effects_contain(focus_recent_eff.view_of(), .FocusWindow { win: .Preview(1u64) })
+
+    // Exercise zoom move, resize, settings, cleanup, restore, transport & volume controls
+    let p = st.previews[0u64]
+    let _ = p.split_at(4.0, 24.0)
+    let .Some(zid) = p.add_zoom(2.0, 5.0, .Some(UnitPoint2D.center()), ZoomSettings.standard(), 25.0) else {
+        assert false
+        return
+    }
+    assert p.move_zoom(zid, 0.5, 26.0).changed
+    assert p.resize_zoom(zid, 2.0, 6.0, 27.0).changed
+    assert p.set_zoom_settings(zid, ZoomSettings.new(2.0, .Fast), 28.0).changed
+    let right_clip = p.timeline.clips[1u64].id
+    assert p.delete_clip(right_clip, 29.0).changed
+    assert !p.timeline.zoom_scenes_overlapping_deleted().is_empty()
+    assert p.clean_up_overlapping_zooms(30.0).changed
+    assert p.timeline.zoom_scenes_overlapping_deleted().is_empty()
+    assert p.restore_clip(right_clip, 31.0).changed
+
+    p.jump_start()
+    p.skip_seconds(5.0)
+    assert app_approx(p.playhead_s, 5.0, 0.001)
+    p.step_frames(30i64)
+    assert app_approx(p.playhead_s, 6.0, 0.001)
+    p.jump_end()
+    assert app_approx(p.playhead_s, 10.0, 0.001)
+    p.set_volume(0.65)
+    p.set_muted(true)
+    p.set_timeline_zoom(4.0)
+    assert app_approx(p.volume, 0.65, 0.001)
+    assert p.muted
+    assert app_approx(p.timeline_zoom, 4.0, 0.001)
+
+    // Clear recents via menu
+    let clear_eff = st.handle_menu_action(.ClearRecents, 32.0)
+    assert st.recent_recordings.is_empty()
+    assert effects_contain(clear_eff.view_of(), .SaveSettings)
+}
+

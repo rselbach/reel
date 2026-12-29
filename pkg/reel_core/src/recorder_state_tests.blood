@@ -66,7 +66,10 @@ test "recording lifecycle enforces transitions, duplicate-start guard, pause clo
         false
     } catch {
         RecorderError.DuplicateStart => true,
-        _ => false,
+        RecorderError.InvalidTransition
+        | RecorderError.NotRecording
+        | RecorderError.NotPaused
+        | RecorderError.InvalidTimestamp => false,
     }
     assert dup
 
@@ -177,10 +180,25 @@ test "audio level metering detects audible signal, clipping, silence grace, and 
 
 test "frame compositor plans window-only framing, 5 backdrop presets, camera PiP, click ring, and 7-anchor watermark" {
     // Framing only applies in window mode when enabled
-    assert plan_window_frame(false, true, 1200.0, 800.0, .Charcoal) is .None
-    assert plan_window_frame(true, false, 1200.0, 800.0, .Charcoal) is .None
+    assert plan_window_frame(
+        WindowFrameOptions { is_window_mode: false, framing_enabled: true },
+        1200.0,
+        800.0,
+        .Charcoal,
+    ) is .None
+    assert plan_window_frame(
+        WindowFrameOptions { is_window_mode: true, framing_enabled: false },
+        1200.0,
+        800.0,
+        .Charcoal,
+    ) is .None
 
-    let .Some(wf) = plan_window_frame(true, true, 1200.0, 800.0, .Dusk) else {
+    let .Some(wf) = plan_window_frame(
+        WindowFrameOptions { is_window_mode: true, framing_enabled: true },
+        1200.0,
+        800.0,
+        .Dusk,
+    ) else {
         assert false
         return
     }

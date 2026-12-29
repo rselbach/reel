@@ -345,15 +345,11 @@ pub fn TimelineEdit.delete_clip(mut edit: TimelineEdit, id: u64) -> bool {
     for i in 0u64..edit.clips.len() {
         if edit.clips[i].id == id {
             let c = edit.clips[i]
-            let _ = try {
-                edit.clips.set(i, TimelineClip {
-                    id: c.id,
-                    start_s: c.start_s,
-                    end_s: c.end_s,
-                    deleted: true,
-                })?
-            } catch {
-                std.NotFound => {},
+            edit.clips[i] = TimelineClip {
+                id: c.id,
+                start_s: c.start_s,
+                end_s: c.end_s,
+                deleted: true,
             }
             return true
         }
@@ -368,15 +364,11 @@ pub fn TimelineEdit.restore_clip(mut edit: TimelineEdit, id: u64) -> bool {
             if !c.deleted {
                 return false
             }
-            let _ = try {
-                edit.clips.set(i, TimelineClip {
-                    id: c.id,
-                    start_s: c.start_s,
-                    end_s: c.end_s,
-                    deleted: false,
-                })?
-            } catch {
-                std.NotFound => {},
+            edit.clips[i] = TimelineClip {
+                id: c.id,
+                start_s: c.start_s,
+                end_s: c.end_s,
+                deleted: false,
             }
             return true
         }
@@ -461,15 +453,11 @@ priv fn clips_trimming_start(
             cut = 0.0
         }
         let first = remaining[0u64]
-        let _ = try {
-            remaining.set(0u64, TimelineClip {
-                id: first.id,
-                start_s: cut,
-                end_s: first.end_s,
-                deleted: false,
-            })?
-        } catch {
-            std.NotFound => {},
+        remaining[0u64] = TimelineClip {
+            id: first.id,
+            start_s: cut,
+            end_s: first.end_s,
+            deleted: false,
         }
     } else {
         let filtered = Vec.new<TimelineClip>()
@@ -502,28 +490,20 @@ priv fn clips_trimming_start(
                         cut = clip.start_s
                     } else {
                         cut = clamped_cut
-                        let _ = try {
-                            remaining.set(0u64, TimelineClip {
-                                id: clip.id,
-                                start_s: cut,
-                                end_s: clip.end_s,
-                                deleted: false,
-                            })?
-                        } catch {
-                            std.NotFound => {},
+                        remaining[0u64] = TimelineClip {
+                            id: clip.id,
+                            start_s: cut,
+                            end_s: clip.end_s,
+                            deleted: false,
                         }
                     }
                 }
             } else {
-                let _ = try {
-                    remaining.set(0u64, TimelineClip {
-                        id: clip.id,
-                        start_s: cut,
-                        end_s: clip.end_s,
-                        deleted: false,
-                    })?
-                } catch {
-                    std.NotFound => {},
+                remaining[0u64] = TimelineClip {
+                    id: clip.id,
+                    start_s: cut,
+                    end_s: clip.end_s,
+                    deleted: false,
                 }
             }
         }
@@ -578,15 +558,11 @@ priv fn clips_trimming_end(
             cut = edit.source_duration_s
         }
         let last = remaining[last_i]
-        let _ = try {
-            remaining.set(last_i, TimelineClip {
-                id: last.id,
-                start_s: last.start_s,
-                end_s: cut,
-                deleted: false,
-            })?
-        } catch {
-            std.NotFound => {},
+        remaining[last_i] = TimelineClip {
+            id: last.id,
+            start_s: last.start_s,
+            end_s: cut,
+            deleted: false,
         }
     } else {
         let filtered = Vec.new<TimelineClip>()
@@ -623,28 +599,20 @@ priv fn clips_trimming_end(
                             cut = clip.end_s
                         } else {
                             cut = clamped_cut
-                            let _ = try {
-                                remaining.set(li, TimelineClip {
-                                    id: clip.id,
-                                    start_s: clip.start_s,
-                                    end_s: cut,
-                                    deleted: false,
-                                })?
-                            } catch {
-                                std.NotFound => {},
+                            remaining[li] = TimelineClip {
+                                id: clip.id,
+                                start_s: clip.start_s,
+                                end_s: cut,
+                                deleted: false,
                             }
                         }
                     }
                 } else {
-                    let _ = try {
-                        remaining.set(li, TimelineClip {
-                            id: clip.id,
-                            start_s: clip.start_s,
-                            end_s: cut,
-                            deleted: false,
-                        })?
-                    } catch {
-                        std.NotFound => {},
+                    remaining[li] = TimelineClip {
+                        id: clip.id,
+                        start_s: clip.start_s,
+                        end_s: cut,
+                        deleted: false,
                     }
                 }
             }
@@ -798,18 +766,14 @@ pub fn TimelineEdit.set_zoom_focal_point(
     for i in 0u64..edit.zoom_scenes.len() {
         if edit.zoom_scenes[i].id == id {
             let s = edit.zoom_scenes[i]
-            let _ = try {
-                edit.zoom_scenes.set(i, ZoomScene {
-                    id: s.id,
-                    start_s: s.start_s,
-                    end_s: s.end_s,
-                    scale: s.scale,
-                    focus_x: clamped.x,
-                    focus_y: clamped.y,
-                    speed: s.speed,
-                })?
-            } catch {
-                std.NotFound => {},
+            edit.zoom_scenes[i] = ZoomScene {
+                id: s.id,
+                start_s: s.start_s,
+                end_s: s.end_s,
+                scale: s.scale,
+                focus_x: clamped.x,
+                focus_y: clamped.y,
+                speed: s.speed,
             }
             return
         }
@@ -826,18 +790,14 @@ pub fn TimelineEdit.set_zoom_settings(
     for i in 0u64..edit.zoom_scenes.len() {
         if edit.zoom_scenes[i].id == id {
             let s = edit.zoom_scenes[i]
-            let _ = try {
-                edit.zoom_scenes.set(i, ZoomScene {
-                    id: s.id,
-                    start_s: s.start_s,
-                    end_s: s.end_s,
-                    scale: clamped,
-                    focus_x: s.focus_x,
-                    focus_y: s.focus_y,
-                    speed: settings.speed,
-                })?
-            } catch {
-                std.NotFound => {},
+            edit.zoom_scenes[i] = ZoomScene {
+                id: s.id,
+                start_s: s.start_s,
+                end_s: s.end_s,
+                scale: clamped,
+                focus_x: s.focus_x,
+                focus_y: s.focus_y,
+                speed: settings.speed,
             }
             return
         }
@@ -865,18 +825,14 @@ pub fn TimelineEdit.resize_zoom_scene(
     let .Some(i) = idx else { fail .SceneNotFound }
     zoom_validate_span(edit.zoom_scenes.view_of(), start_s, end_s, edit.source_duration_s, .Some(id))?
     let s = edit.zoom_scenes[i]
-    let _ = try {
-        edit.zoom_scenes.set(i, ZoomScene {
-            id: s.id,
-            start_s,
-            end_s,
-            scale: s.scale,
-            focus_x: s.focus_x,
-            focus_y: s.focus_y,
-            speed: s.speed,
-        })?
-    } catch {
-        std.NotFound => {},
+    edit.zoom_scenes[i] = ZoomScene {
+        id: s.id,
+        start_s,
+        end_s,
+        scale: s.scale,
+        focus_x: s.focus_x,
+        focus_y: s.focus_y,
+        speed: s.speed,
     }
     edit.zoom_scenes.sort_by { (a: ZoomScene, b: ZoomScene) -> std.Ordering =>
         if a.start_s < b.start_s {
@@ -1775,7 +1731,7 @@ pub fn EditHistory.revert_all(
 ) -> TimelineEdit {
     let reverted = current.reverted_to_original()
     if current.has_meaningful_changes() || current.clips.len() > 1u64 {
-        h.record(current, reverted.clone(), .Some("Revert to Original"), timestamp_s)
+        h.record(current, reverted, .Some("Revert to Original"), timestamp_s)
     }
     reverted
 }
@@ -1796,14 +1752,14 @@ pub fn EditHistory.redo(mut h: EditHistory, current: TimelineEdit) -> Option<Tim
 
 // --- Persistent edit codec (`com.rselbach.reel.edits` xattr JSON schema) ---
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 priv struct StoredClipJson {
     start: f64,
     end: f64,
     isDeleted: bool,
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 priv struct StoredZoomJson {
     start: f64,
     end: f64,

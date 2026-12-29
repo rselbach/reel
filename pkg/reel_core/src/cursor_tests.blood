@@ -184,7 +184,10 @@ test "cursor timed metadata json payload round-trips and skips future versions" 
         false
     } catch {
         CursorCodecError.InvalidJson => true,
-        _ => false,
+        CursorCodecError.UnsupportedVersion
+        | CursorCodecError.InvalidBinaryHeader
+        | CursorCodecError.TruncatedBinary
+        | CursorCodecError.InvalidSample => false,
     }
     assert bad_ok
 }
@@ -211,7 +214,10 @@ test "cursor track json and binary codecs round-trip and reject corruption" {
         false
     } catch {
         CursorCodecError.InvalidBinaryHeader => true,
-        _ => false,
+        CursorCodecError.InvalidJson
+        | CursorCodecError.UnsupportedVersion
+        | CursorCodecError.TruncatedBinary
+        | CursorCodecError.InvalidSample => false,
     }
     assert rejected_magic
 
@@ -222,7 +228,10 @@ test "cursor track json and binary codecs round-trip and reject corruption" {
         false
     } catch {
         CursorCodecError.TruncatedBinary => true,
-        _ => false,
+        CursorCodecError.InvalidJson
+        | CursorCodecError.UnsupportedVersion
+        | CursorCodecError.InvalidBinaryHeader
+        | CursorCodecError.InvalidSample => false,
     }
     assert rejected_trunc
 }

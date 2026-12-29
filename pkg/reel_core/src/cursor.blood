@@ -407,19 +407,19 @@ pub enum CursorCodecError {
     InvalidSample,
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 priv struct CursorPayloadEnvelope {
     version: u64,
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 priv struct CursorPayloadJson {
     version: u64,
     position: Option<CursorPoint>,
     pressedButtons: u64,
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 priv struct CursorTrackSampleJson {
     time: f64,
     position: Option<CursorPoint>,

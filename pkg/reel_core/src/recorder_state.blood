@@ -890,7 +890,7 @@ pub fn BackdropPreset.label(p: BackdropPreset) -> str {
 }
 
 /// Geometry plan for window-only framing (padding, even canvas, rounded corners, shadow, backdrop).
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct WindowFramePlan {
     pub canvas_w: f64,
     pub canvas_h: f64,
@@ -904,15 +904,21 @@ pub struct WindowFramePlan {
     pub fill: CompositorFill,
 }
 
+/// Framing eligibility flags for `plan_window_frame`.
+@derive(Copy, Eq, Show)
+pub struct WindowFrameOptions {
+    pub is_window_mode: bool,
+    pub framing_enabled: bool,
+}
+
 /// Computes window framing geometry. Returns `.None` for non-window captures or disabled framing.
 pub fn plan_window_frame(
-    is_window_mode: bool,
-    framing_enabled: bool,
+    options: WindowFrameOptions,
     content_w: f64,
     content_h: f64,
     backdrop: BackdropPreset,
 ) -> Option<WindowFramePlan> {
-    if !is_window_mode || !framing_enabled {
+    if !options.is_window_mode || !options.framing_enabled {
         return .None
     }
     if !std.f64.is_finite(content_w)
@@ -1011,7 +1017,7 @@ pub fn CameraPipSize.next_fraction(current: f64) -> f64 {
     0.15
 }
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct CameraPipPlan {
     pub rect: CompositorRect,
     pub corner_radius: f64,
@@ -1151,7 +1157,7 @@ pub fn reposition_camera_pip_for_window_move(
 }
 
 /// Geometry of the soft click-highlight disc drawn while a pointer button is pressed.
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct ClickRingPlan {
     pub center_x: f64,
     pub center_y: f64,
