@@ -2,6 +2,57 @@ namespace reel_mac
 
 pub extern service MacBridge {
     fn version() -> u32 = "reel_mac_version"
+    fn wake_fd() -> i32 = "reel_mac_wake_fd"
+    fn poll_event(mut out: [u8]) -> u64 = "reel_mac_poll_event"
+
+    fn status_init() -> i32 = "reel_mac_status_init"
+    fn status_set_state(state: u32, title: [u8]) -> i32 = "reel_mac_status_set_state"
+    fn status_set_menu(wire: [u8]) -> i32 = "reel_mac_status_set_menu"
+    fn app_set_menu(wire: [u8]) -> i32 = "reel_mac_app_set_menu"
+    fn play_sound(kind: u32) -> i32 = "reel_mac_play_sound"
+
+    fn perm_screen_preflight() -> u32 = "reel_mac_perm_screen_preflight"
+    fn perm_mic_status() -> u32 = "reel_mac_perm_mic_status"
+    fn perm_cam_status() -> u32 = "reel_mac_perm_cam_status"
+    fn perm_request_mic() -> i32 = "reel_mac_perm_request_mic"
+    fn perm_request_cam() -> i32 = "reel_mac_perm_request_cam"
+    fn probe_screen_sck() -> u32 = "reel_mac_probe_screen_sck"
+    fn relaunch_self() -> u32 = "reel_mac_relaunch_self"
+    fn trash_file(path: [u8], mut err: [u8]) -> i32 = "reel_mac_trash_file"
+    fn xattr_get(path: [u8], name: [u8], mut out: [u8]) -> i64 = "reel_mac_xattr_get"
+    fn xattr_set(path: [u8], name: [u8], val: [u8]) -> i32 = "reel_mac_xattr_set"
+    fn xattr_remove(path: [u8], name: [u8]) -> i32 = "reel_mac_xattr_remove"
+    fn disk_free_bytes(path: [u8], mut out_bytes: u64) -> i32 = "reel_mac_disk_free_bytes"
+    fn launch_at_login_status() -> u32 = "reel_mac_launch_at_login_status"
+    fn launch_at_login_set(enabled: u32, mut err: [u8]) -> i32 = "reel_mac_launch_at_login_set"
+    fn share_file(nswindow_ptr: u64, path: [u8]) -> i32 = "reel_mac_share_file"
+    fn check_updates() -> i32 = "reel_mac_check_updates"
+    fn bundle_info(mut out: [u8]) -> u64 = "reel_mac_bundle_info"
+
+    fn enum_sources(mut out: [u8]) -> u64 = "reel_mac_enum_sources"
+    fn capture_thumbnail(is_display: u32, target_id: u32, max_w: u32, max_h: u32, mut out_rgba: [u8], mut out_w: u32, mut out_h: u32) -> i32 = "reel_mac_capture_thumbnail"
+
+    fn meter_start(device_uid: [u8]) -> u64 = "reel_mac_meter_start"
+    fn meter_stop(handle: u64) -> i32 = "reel_mac_meter_stop"
+    fn camera_start(device_uid: [u8]) -> u64 = "reel_mac_camera_start"
+    fn camera_copy_frame(handle: u64, mut out_bgra: [u8], mut out_w: u32, mut out_h: u32) -> i32 = "reel_mac_camera_copy_frame"
+    fn camera_stop(handle: u64) -> i32 = "reel_mac_camera_stop"
+
+    fn recorder_start(config_json: [u8]) -> u64 = "reel_mac_recorder_start"
+    fn recorder_set_paused(handle: u64, paused: u32) -> i32 = "reel_mac_recorder_set_paused"
+    fn recorder_update_camera(handle: u64, norm_x: f64, norm_y: f64, size_px: f64, shape: u32, visible: u32) -> i32 = "reel_mac_recorder_update_camera"
+    fn recorder_push_cursor(handle: u64, t_s: f64, norm_x: f64, norm_y: f64, in_bounds: u32, buttons: u64) -> i32 = "reel_mac_recorder_push_cursor"
+    fn recorder_stop(handle: u64, discard: u32, mut out_path: [u8]) -> i32 = "reel_mac_recorder_stop"
+    fn mix_audio(in_path: [u8], out_path: [u8], mic_gain: f32, sys_gain: f32, mut err: [u8]) -> i32 = "reel_mac_mix_audio"
+
+    fn player_open(path: [u8], mut out_meta: [u8], mut out_meta_len: u64) -> u64 = "reel_mac_player_open"
+    fn player_seek_and_frame(handle: u64, t_s: f64, zoom_x: f64, zoom_y: f64, zoom_w: f64, zoom_h: f64, mut out_bgra: [u8], mut out_w: u32, mut out_h: u32) -> i32 = "reel_mac_player_seek_and_frame"
+    fn player_set_audio(handle: u64, playing: u32, rate: f32, volume: f32, muted: u32, seek_t_s: f64) -> i32 = "reel_mac_player_set_audio"
+    fn player_close(handle: u64) -> i32 = "reel_mac_player_close"
+
+    fn export_start(plan_json: [u8]) -> u64 = "reel_mac_export_start"
+    fn export_cancel(handle: u64) -> i32 = "reel_mac_export_cancel"
+    fn export_close(handle: u64) -> i32 = "reel_mac_export_close"
 }
 
 pub fn bridge_version() -> u32 needs { MacBridge } {
