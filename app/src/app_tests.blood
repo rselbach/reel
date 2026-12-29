@@ -697,3 +697,43 @@ test "camera preview center-crops 16:9 BGRA frames to 1:1 square with optional h
     assert mirrored.bytes[8u64] == 31u8
     assert mirrored.bytes[12u64] == 21u8
 }
+
+test "newly opened preview uploads first frame after window reconciliation and fits stage inside chrome" {
+    provide { std.sys.Host, ui.WindowHost, reel_mac.Platform.Fake } {
+        let home = make_test_home("preview-first-frame")
+        defer cleanup_test_home(home)
+
+        reel_mac.FakePlatformCtrl.set_bundle_info(greendale_bundle())
+        reel_mac.FakePlatformCtrl.set_permissions(true, true, .Authorized, .Authorized)
+
+        let model = init_app_model_in(home)
+        let r = ui.app.Runner.open_headless<HostWin, AppMsg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let _ = step_runner(mut r, mut model, 10.0)
+
+        let path = "${home}/Movies/Reel/Greendale tour.mp4"
+        execute_effects(mut model, [.LoadAndOpenPreview { file_path: path }], 11.0)
+        // Before the Preview window reconciles, the first frame is queued and retained on flush.
+        assert !model.rt.pending_preview_frames.is_empty()
+        flush_runner_ops(mut r, mut model)
+        assert !model.rt.pending_preview_frames.is_empty()
+
+        // Once Runner reconciles and opens the Preview window, flush uploads the first frame.
+        let _ = step_runner(mut r, mut model, 11.1)
+        assert model.core.previews.len() == 1u64
+        let pid = model.core.previews[0u64].id
+        assert r.is_open(.Core(.Preview(pid)))
+        assert model.rt.pending_preview_frames.is_empty()
+        let img = model.ui.preview_frames.lookup(pid) ?? ui.ImageId.none()
+        assert !img.is_none()
+
+        // Projected video stage height leaves at least 460pt for header, transport, tools, timeline, and footer.
+        let .Some(vm) = project_editor(model.core, model.ui, pid) else {
+            assert false
+            return
+        }
+        assert vm.video_stage_h <= reel_ui.EDITOR_WINDOW_H - 460.0 + 0.5
+        assert !vm.video_frame.is_none()
+    }
+}

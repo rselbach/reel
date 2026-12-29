@@ -819,6 +819,13 @@ static CGImageRef rm_gen_frame(AVAssetImageGenerator *g, double t_s) {
     RM_WAIT(5, [g generateCGImageAsynchronouslyForTime:CMTimeMakeWithSeconds(fmax(0.0, t_s), 600) completionHandler:^(CGImageRef im, CMTime at, NSError *e) {
         (void)at; (void)e; if (im) cgi = CGImageRetain(im); dispatch_semaphore_signal(_sem);
     }]);
+    if (!cgi && t_s <= 0.05) {
+        g.requestedTimeToleranceAfter = CMTimeMakeWithSeconds(0.5, 600);
+        RM_WAIT(5, [g generateCGImageAsynchronouslyForTime:kCMTimeZero completionHandler:^(CGImageRef im, CMTime at, NSError *e) {
+            (void)at; (void)e; if (im) cgi = CGImageRetain(im); dispatch_semaphore_signal(_sem);
+        }]);
+        g.requestedTimeToleranceAfter = kCMTimeZero;
+    }
     return cgi;
 }
 

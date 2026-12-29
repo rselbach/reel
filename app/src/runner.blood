@@ -1903,11 +1903,15 @@ pub fn flush_runner_ops(
         if uploaded {
             m.ui.camera_image = next_id
             r.invalidate(.Core(.CameraOverlay))
+        } else if m.core.camera_overlay_visible {
+            m.rt.pending_camera_frame = .Some(move frame)
+            r.wake_now()
         }
     }
 
-    // 4. Preview editor video frame uploads.
+    // 4. Preview editor video frame uploads (re-queue until newly opened preview window reconciles).
     let pframes = std.mem.take(mut m.rt.pending_preview_frames)
+    let retry_pframes: Vec<(u64, reel_mac.ImageFrame)> = []
     for (pid, frame) in move pframes {
         let prev = m.ui.preview_frames.lookup(pid) ?? ui.ImageId.none()
         let next_id = prev
@@ -1917,14 +1921,20 @@ pub fn flush_runner_ops(
         if uploaded {
             m.ui.preview_frames.insert(pid, next_id)
             r.invalidate(.Core(.Preview(pid)))
+        } else if m.core.preview_index(pid).is_some() {
+            retry_pframes.push((pid, move frame))
         }
     }
+    if !retry_pframes.is_empty() {
+        m.rt.pending_preview_frames = move retry_pframes
+        r.wake_now()
+    }
 
-    // 5. Picker display & window RGBA thumbnail uploads.
+    // 5. Picker display & window RGBA thumbnail uploads (re-queue until Picker window reconciles).
     let dthumbs = std.mem.take(mut m.rt.pending_display_thumbs)
     if !dthumbs.is_empty() {
-        let _ = r.with_window(.Core(.Picker), |mut sh| {
-            for (did, frame) in move dthumbs {
+        let uploaded = r.with_window(.Core(.Picker), |mut sh| {
+            for (did, frame) in dthumbs {
                 if frame.width > 0u32 && frame.height > 0u32 && !frame.bytes.is_empty() {
                     let prev = m.ui.picker_display_thumbs.lookup(did) ?? ui.ImageId.none()
                     let img = sh.replace_image(prev, frame.bytes.view_of(), frame.width.to_u64(), frame.height.to_u64())
@@ -1932,13 +1942,18 @@ pub fn flush_runner_ops(
                 }
             }
         })
-        r.invalidate(.Core(.Picker))
+        if uploaded {
+            r.invalidate(.Core(.Picker))
+        } else if m.core.open_picker {
+            m.rt.pending_display_thumbs = move dthumbs
+            r.wake_now()
+        }
     }
 
     let wthumbs = std.mem.take(mut m.rt.pending_window_thumbs)
     if !wthumbs.is_empty() {
-        let _ = r.with_window(.Core(.Picker), |mut sh| {
-            for (wid, frame) in move wthumbs {
+        let uploaded = r.with_window(.Core(.Picker), |mut sh| {
+            for (wid, frame) in wthumbs {
                 if frame.width > 0u32 && frame.height > 0u32 && !frame.bytes.is_empty() {
                     let prev = m.ui.picker_window_thumbs.lookup(wid) ?? ui.ImageId.none()
                     let img = sh.replace_image(prev, frame.bytes.view_of(), frame.width.to_u64(), frame.height.to_u64())
@@ -1946,7 +1961,12 @@ pub fn flush_runner_ops(
                 }
             }
         })
-        r.invalidate(.Core(.Picker))
+        if uploaded {
+            r.invalidate(.Core(.Picker))
+        } else if m.core.open_picker {
+            m.rt.pending_window_thumbs = move wthumbs
+            r.wake_now()
+        }
     }
 
     // 6. Pending focus request.

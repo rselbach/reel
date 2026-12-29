@@ -624,10 +624,19 @@ pub fn project_editor(
         })
     }
 
+    let open_popover = ui_st.preview_popovers.lookup(preview_id) ?? .None
+    let zoom_selected = match p.selection {
+        .ZoomScene(_) => true
+        _ => false
+    }
+    let chrome_h: f32 = 460.0
+        + (if zoom_selected { 42.0 } else { 0.0 })
+        + (if open_popover == .ZoomSettings { 180.0 } else { 0.0 })
+
     let vp_w = ui_st.preview_viewport_w.lookup(preview_id) ?? reel_ui.EDITOR_WINDOW_W
     let vp_h = ui_st.preview_viewport_h.lookup(preview_id) ?? reel_ui.EDITOR_WINDOW_H
-    let stage_avail_w = std.num.max(320.0, vp_w - 48.0)
-    let stage_avail_h = std.num.max(180.0, vp_h - 370.0)
+    let stage_avail_w = std.num.max(160.0, vp_w - 48.0)
+    let stage_avail_h = std.num.max(90.0, vp_h - chrome_h)
     let aspect = if p.width > 0u32 && p.height > 0u32 {
         p.width.to_f32() / p.height.to_f32()
     } else {
@@ -686,7 +695,7 @@ pub fn project_editor(
         undo_label: p.history.undo_action_name()
         can_redo: p.history.can_redo()
         redo_label: p.history.redo_action_name()
-        open_popover: ui_st.preview_popovers.lookup(preview_id) ?? .None
+        open_popover
         active_modal
         export_state: p.export_state.clone()
         saved_export_name: saved_name

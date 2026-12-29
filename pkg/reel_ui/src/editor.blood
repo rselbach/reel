@@ -2,7 +2,7 @@ namespace reel_ui
 
 /// Preferred dimensions for the Post-Recording Editor window.
 pub const EDITOR_WINDOW_W: f32 = 1040.0
-pub const EDITOR_WINDOW_H: f32 = 760.0
+pub const EDITOR_WINDOW_H: f32 = 800.0
 
 /// Active popover menu in the Post-Recording Editor.
 @derive(Copy, Eq)
@@ -196,10 +196,11 @@ priv fn draw_video_stage(vm: EditorViewModel, mut v: ui.View<EditorMsg>, t: Them
     let stage_bg_st = v.style(ui.Style {
         bg: .Some(t.deep)
         pad: ui.Insets.xy(SPACE_4, SPACE_2)
+        clip_children: true
         ..ui.Style.plain()
     })
-    let frame_w = std.num.max(vm.video_stage_w, 320.0)
-    let frame_h = std.num.max(vm.video_stage_h, 180.0)
+    let frame_w = std.num.max(vm.video_stage_w, 160.0)
+    let frame_h = std.num.max(vm.video_stage_h, 90.0)
     let frame_wrap_st = v.style(ui.Style {
         bg: .Some(ui.Color.from_rgb(0x15161au32, 1.0))
         radius: RADIUS_MD
