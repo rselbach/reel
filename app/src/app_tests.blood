@@ -1,0 +1,658 @@
+namespace reel
+
+// ============================================================================
+// Headless End-to-End Test Harness (Community Fixtures)
+// ============================================================================
+
+priv fn make_test_home(tag: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let ts = std.sys.Clock.now()
+    let dir = "/tmp/reel-e2e-${tag}-${ts}"
+    let _ = match try std.sys.Fs.make_dir_all(dir) {
+        Ok(_) => true
+        Err(_) => false
+    }
+    dir
+}
+
+priv fn cleanup_test_home(dir: str) needs { std.sys.Fs } {
+    let _ = match try std.sys.Fs.remove_tree(dir) {
+        Ok(_) => true
+        Err(_) => false
+    }
+}
+
+priv fn greendale_sources() -> reel_mac.SourceCatalog {
+    reel_mac.SourceCatalog {
+        displays: [
+            reel_mac.DisplayDesc {
+                id: 101u32
+                name: "Greendale Studio Display"
+                width: 2880u32
+                height: 1800u32
+                x: 0.0
+                y: 0.0
+                frame_w: 1440.0
+                frame_h: 900.0
+                scale: 2.0
+            }
+        ]
+        windows: [
+            reel_mac.WindowDesc {
+                id: 201u32
+                title: "Study Room F Notes"
+                app_name: "Greendale Docs"
+                bundle_id: "edu.greendale.docs"
+                pid: 42i32
+                layer: 0i32
+                x: 120.0
+                y: 80.0
+                w: 960.0
+                h: 640.0
+                on_screen: true
+            }
+            reel_mac.WindowDesc {
+                id: 202u32
+                title: "Inspector Spacetime Marathon"
+                app_name: "Abed Player"
+                bundle_id: "edu.greendale.abedplayer"
+                pid: 43i32
+                layer: 0i32
+                x: 200.0
+                y: 120.0
+                w: 800.0
+                h: 500.0
+                on_screen: true
+            }
+            reel_mac.WindowDesc {
+                id: 299u32
+                title: "Reel"
+                app_name: "Reel"
+                bundle_id: "com.rselbach.reel"
+                pid: 44i32
+                layer: 0i32
+                x: 0.0
+                y: 0.0
+                w: 480.0
+                h: 590.0
+                on_screen: true
+            }
+        ]
+        audio_devices: [
+            reel_mac.AudioDeviceDesc {
+                uid: "mic.troy.usb"
+                name: "Troy Barnes Podcast Mic"
+                is_default: true
+            }
+        ]
+        cameras: [
+            reel_mac.CameraDeviceDesc {
+                uid: "cam.abed.hd"
+                name: "Abed Documentary Cam"
+                is_front: true
+                is_default: true
+            }
+        ]
+    }
+}
+
+priv fn greendale_bundle() -> reel_mac.BundleInfo {
+    reel_mac.BundleInfo {
+        version: "0.8.0"
+        git_commit: "abcdef1"
+        bundle_path: "/Applications/Reel.app"
+        bundle_id: "com.rselbach.reel"
+        uses_24h_clock: false
+        reduce_motion: false
+    }
+}
+
+priv fn step_runner(
+    mut r: ui.app.Runner<HostWin, AppMsg>,
+    mut m: AppModel,
+    now_s: f64,
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, ui.WindowHost, reel_mac.Platform } {
+    let cont = r.next(
+        mut m,
+        |s, mut sh| build_shell(s, mut sh),
+        |wid, s, mut v| draw_window(wid, s, mut v),
+        |mut s, move msg, mut cmds| {
+            handle_app_msg(mut s, move msg, mut cmds, now_s)
+        },
+    )
+    drain_platform_events(mut m, now_s)
+    flush_runner_ops(mut r, mut m)
+    cont
+}
+
+priv fn dispatch_msg(
+    mut r: ui.app.Runner<HostWin, AppMsg>,
+    mut m: AppModel,
+    move msg: AppMsg,
+    now_s: f64,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, ui.WindowHost, reel_mac.Platform } {
+    let cmds = ui.Cmds.new<AppMsg>()
+    handle_app_msg(mut m, move msg, mut cmds, now_s)
+    drain_platform_events(mut m, now_s)
+    flush_runner_ops(mut r, mut m)
+    if !r.should_exit() {
+        let _ = step_runner(mut r, mut m, now_s)
+    }
+}
+
+// ============================================================================
+// 1. CLI --probe-screen-recording Fast-Path
+// ============================================================================
+
+test "cli --probe-screen-recording exits 0 when granted and 1 when denied without UI" {
+    provide { std.sys.Host, ui.WindowHost, reel_mac.Platform.Fake } {
+        reel_mac.FakePlatformCtrl.set_permissions(false, true, .Authorized, .Authorized)
+        let args_probe: [str; 2] = ["Reel", "--probe-screen-recording"]
+        let code_ok = run_cli(args_probe)
+        assert code_ok == 0u8
+        let snap1 = reel_mac.FakePlatformCtrl.snapshot()
+        assert !snap1.status_inited
+
+        reel_mac.FakePlatformCtrl.set_permissions(false, false, .Authorized, .Authorized)
+        let code_denied = run_cli(args_probe)
+        assert code_denied == 1u8
+        let snap2 = reel_mac.FakePlatformCtrl.snapshot()
+        assert !snap2.status_inited
+    }
+}
+
+// ============================================================================
+// 2. First-Launch Welcome -> Permission Grant -> Picker -> Dock Policy
+// ============================================================================
+
+test "first launch gates SCK until screen granted then dismisses welcome to picker and hides dock on close" {
+    provide { std.sys.Host, ui.WindowHost, reel_mac.Platform.Fake } {
+        let home = make_test_home("welcome-picker")
+        defer cleanup_test_home(home)
+
+        reel_mac.FakePlatformCtrl.set_bundle_info(greendale_bundle())
+        reel_mac.FakePlatformCtrl.set_sources(greendale_sources())
+        reel_mac.FakePlatformCtrl.set_permissions(false, false, .NotDetermined, .NotDetermined)
+
+        let model = init_app_model_in(home)
+        let r = ui.app.Runner.open_headless<HostWin, AppMsg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+
+        let _ = step_runner(mut r, mut model, 10.0)
+
+        // Welcome is open, Dock visible, SCK sources NOT yet enumerated.
+        assert model.core.open_welcome
+        assert r.is_open(.Core(.Welcome))
+        assert !r.is_open(.Core(.Picker))
+        assert reel_core.should_show_dock_icon(model.core)
+        assert model.core.targets.displays.is_empty()
+
+        let snap0 = reel_mac.FakePlatformCtrl.snapshot()
+        assert snap0.status_inited
+        assert !snap0.status_menu.is_empty()
+
+        // Clicking Grant Screen Recording opens System Settings privacy pane.
+        dispatch_msg(mut r, mut model, .Welcome(.Grant(.ScreenRecording)), 11.0)
+        let snap1 = reel_mac.FakePlatformCtrl.snapshot()
+        assert snap1.opened_urls.len() == 1u64
+        assert snap1.opened_urls[0u64].contains("Privacy_ScreenCapture")
+
+        // User grants Screen Recording -> permission poll refreshes and enumerates SCK.
+        reel_mac.FakePlatformCtrl.set_permissions(true, true, .Authorized, .Authorized)
+        dispatch_msg(mut r, mut model, .TickPermissionPoll, 12.0)
+        assert model.core.permissions.screen_recording == .Granted
+        assert model.core.targets.displays.len() == 1u64
+        // Reel's own window (id 299) is filtered out by bundle ID.
+        assert model.core.targets.windows.len() == 2u64
+
+        // Dismissing Welcome opens Picker automatically.
+        dispatch_msg(mut r, mut model, .Welcome(.Dismiss), 13.0)
+        assert !model.core.open_welcome
+        assert !r.is_open(.Core(.Welcome))
+        assert model.core.open_picker
+        assert r.is_open(.Core(.Picker))
+        assert reel_core.should_show_dock_icon(model.core)
+
+        // Closing Picker drops Reel back to menu-bar accessory mode (0 user windows, dock hidden).
+        dispatch_msg(mut r, mut model, .WindowClosed(.Picker), 14.0)
+        assert !model.core.open_picker
+        assert !r.is_open(.Core(.Picker))
+        assert r.is_open(.Anchor)
+        assert !reel_core.should_show_dock_icon(model.core)
+        assert !r.should_exit()
+    }
+}
+
+// ============================================================================
+// 3. Full Capture Flow: Picker -> Region -> Countdown -> Record -> Pause -> Stop -> Preview
+// ============================================================================
+
+test "end-to-end region capture through countdown, pause, resume, stop, and preview" {
+    provide { std.sys.Host, ui.WindowHost, reel_mac.Platform.Fake } {
+        let home = make_test_home("capture-flow")
+        defer cleanup_test_home(home)
+
+        reel_mac.FakePlatformCtrl.set_bundle_info(greendale_bundle())
+        reel_mac.FakePlatformCtrl.set_sources(greendale_sources())
+        reel_mac.FakePlatformCtrl.set_permissions(true, true, .Authorized, .Authorized)
+        reel_mac.FakePlatformCtrl.set_player_meta(reel_mac.PlayerMeta {
+            duration_s: 16.0
+            width: 1280u32
+            height: 720u32
+            fps: 30.0
+            has_audio: true
+            cursor_samples: [
+                reel_mac.CursorSampleRecord { t_s: 1.0, x: 0.4, y: 0.6, in_bounds: true, buttons: 1u64 }
+            ]
+        })
+
+        let model = init_app_model_in(home)
+        let r = ui.app.Runner.open_headless<HostWin, AppMsg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let _ = step_runner(mut r, mut model, 100.0)
+
+        // Dismiss first-launch Welcome -> Picker opens.
+        dispatch_msg(mut r, mut model, .Welcome(.Dismiss), 101.0)
+        assert r.is_open(.Core(.Picker))
+
+        // Enable camera for this take, switch to Area tab, start region selection.
+        dispatch_msg(mut r, mut model, .Picker(.ToggleCamera), 102.0)
+        dispatch_msg(mut r, mut model, .Picker(.SelectTab(.Area)), 102.5)
+        dispatch_msg(mut r, mut model, .Picker(.StartRecording), 103.0)
+        assert model.core.is_selecting_region
+        assert r.is_open(.Core(.RegionOverlay))
+        assert !r.is_open(.Core(.Picker))
+
+        // Draw a region on the overlay, lock 16:9, nudge, then confirm.
+        dispatch_msg(mut r, mut model, .RegionOverlay(.DragSelection {
+            kind: .Start, x: 100.0, y: 100.0, start_x: 100.0, start_y: 100.0, dx: 0.0, dy: 0.0
+        }), 104.0)
+        dispatch_msg(mut r, mut model, .RegionOverlay(.DragSelection {
+            kind: .Move, x: 740.0, y: 460.0, start_x: 100.0, start_y: 100.0, dx: 640.0, dy: 360.0
+        }), 104.2)
+        dispatch_msg(mut r, mut model, .RegionOverlay(.DragSelection {
+            kind: .End, x: 740.0, y: 460.0, start_x: 100.0, start_y: 100.0, dx: 0.0, dy: 0.0
+        }), 104.4)
+        dispatch_msg(mut r, mut model, .RegionOverlay(.SelectAspect(.Ratio16x9)), 104.6)
+        dispatch_msg(mut r, mut model, .RegionOverlay(.Nudge { dx: 10, dy: 0 }), 104.8)
+        dispatch_msg(mut r, mut model, .RegionOverlay(.ConfirmRecord), 105.0)
+
+        // Entered 3-second countdown + camera overlay visible.
+        assert !model.core.is_selecting_region
+        assert model.core.recorder.phase == .Countdown
+        assert r.is_open(.Core(.Countdown))
+        assert r.is_open(.Core(.CameraOverlay))
+
+        // Tick countdown once, then hit Start Now.
+        dispatch_msg(mut r, mut model, .TickCountdown, 106.1)
+        assert model.core.countdown is .Some(_)
+        dispatch_msg(mut r, mut model, .Countdown(.StartNow), 106.5)
+
+        assert model.core.recorder.phase == .Recording
+        assert !r.is_open(.Core(.Countdown))
+        assert r.is_open(.Core(.CameraOverlay))
+
+        let snap_rec = reel_mac.FakePlatformCtrl.snapshot()
+        assert snap_rec.active_recorders.len() == 1u64
+        assert snap_rec.status_state == .Recording
+        assert snap_rec.played_sounds.contains(.Start)
+
+        // Advance clock, pause via menu action, then resume via hotkey.
+        dispatch_msg(mut r, mut model, .TickClock, 109.5)
+        let pause_id = "${reel_core.encode_menu_action_id(.PauseOrResume)}"
+        reel_mac.FakePlatformCtrl.push_event(.MenuAction { id: pause_id })
+        dispatch_msg(mut r, mut model, .NativeWake, 110.5)
+        assert model.core.recorder.phase == .Paused
+        assert reel_mac.FakePlatformCtrl.snapshot().status_state == .Paused
+
+        dispatch_msg(mut r, mut model, .Hotkey(.PauseRecording), 112.5)
+        assert model.core.recorder.phase == .Recording
+        assert reel_mac.FakePlatformCtrl.snapshot().status_state == .Recording
+
+        // Stop recording via status bar left-click.
+        reel_mac.FakePlatformCtrl.push_event(.StatusLeftClick)
+        dispatch_msg(mut r, mut model, .NativeWake, 115.5)
+
+        assert model.core.recorder.phase == .Idle
+        assert !r.is_open(.Core(.CameraOverlay))
+        assert model.core.previews.len() == 1u64
+        let pid = model.core.previews[0u64].id
+        assert r.is_open(.Core(.Preview(pid)))
+        assert model.core.recent_recordings.len() == 1u64
+        let snap_done = reel_mac.FakePlatformCtrl.snapshot()
+        assert snap_done.active_recorders.is_empty()
+        assert snap_done.played_sounds.contains(.Stop)
+    }
+}
+
+// ============================================================================
+// 4. Preview Editing: Split, Delete, Zoom, Undo/Redo, Xattr Round-Trip, Revert
+// ============================================================================
+
+test "preview editing splits, deletes, adds zoom, undoes, persists xattr, and reloads cleanly" {
+    provide { std.sys.Host, ui.WindowHost, reel_mac.Platform.Fake } {
+        let home = make_test_home("editor-xattr")
+        defer cleanup_test_home(home)
+
+        reel_mac.FakePlatformCtrl.set_bundle_info(greendale_bundle())
+        reel_mac.FakePlatformCtrl.set_permissions(true, true, .Authorized, .Authorized)
+        reel_mac.FakePlatformCtrl.set_player_meta(reel_mac.PlayerMeta {
+            duration_s: 20.0
+            width: 1920u32
+            height: 1080u32
+            fps: 30.0
+            has_audio: true
+            cursor_samples: [
+                reel_mac.CursorSampleRecord { t_s: 5.0, x: 0.72, y: 0.35, in_bounds: true, buttons: 0u64 }
+            ]
+        })
+
+        let model = init_app_model_in(home)
+        let r = ui.app.Runner.open_headless<HostWin, AppMsg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let _ = step_runner(mut r, mut model, 200.0)
+
+        let path = "${home}/Movies/Reel/Troy and Abed in the Morning.mp4"
+        execute_effects(mut model, [.LoadAndOpenPreview { file_path: path.clone() }], 201.0)
+        let _ = step_runner(mut r, mut model, 201.0)
+        assert model.core.previews.len() == 1u64
+        let pid = model.core.previews[0u64].id
+        assert r.is_open(.Core(.Preview(pid)))
+
+        // Seek to 10s, split, delete selected right clip (10..20s -> edited duration becomes 10s).
+        dispatch_msg(mut r, mut model, .Editor { preview_id: pid, msg: .Timeline(.ScrubTo(10.0)) }, 202.0)
+        dispatch_msg(mut r, mut model, .Editor { preview_id: pid, msg: .SplitAtPlayhead }, 202.5)
+        assert model.core.previews[0u64].timeline.clips.len() == 2u64
+
+        dispatch_msg(mut r, mut model, .Editor { preview_id: pid, msg: .DeleteSelection }, 203.0)
+        assert model.core.previews[0u64].timeline.edited_duration_s() < 10.5
+
+        // Add zoom at 4.0s and nudge its focal point.
+        dispatch_msg(mut r, mut model, .Editor { preview_id: pid, msg: .Timeline(.ScrubTo(4.0)) }, 203.5)
+        dispatch_msg(mut r, mut model, .Editor { preview_id: pid, msg: .AddZoomAtPlayhead }, 204.0)
+        assert model.core.previews[0u64].timeline.zoom_scenes.len() == 1u64
+        let zid = model.core.previews[0u64].timeline.zoom_scenes[0u64].id
+        dispatch_msg(mut r, mut model, .Editor { preview_id: pid, msg: .NudgeZoomFocalPoint { id: zid, dir: .Right } }, 204.5)
+
+        // Verify xattr was auto-persisted!
+        let saved_xattr = load_preview_edits_xattr(path)
+        assert saved_xattr.is_some()
+
+        // Undo removes the nudge; Redo restores it.
+        dispatch_msg(mut r, mut model, .Editor { preview_id: pid, msg: .Undo }, 205.0)
+        assert model.core.previews[0u64].history.can_redo()
+        dispatch_msg(mut r, mut model, .Editor { preview_id: pid, msg: .Redo }, 205.5)
+
+        // Close preview and re-open same recording -> xattr edits must restore verbatim!
+        dispatch_msg(mut r, mut model, .Editor { preview_id: pid, msg: .Done }, 206.0)
+        assert model.core.previews.is_empty()
+
+        execute_effects(mut model, [.LoadAndOpenPreview { file_path: path.clone() }], 207.0)
+        let _ = step_runner(mut r, mut model, 207.0)
+        assert model.core.previews.len() == 1u64
+        let pid2 = model.core.previews[0u64].id
+        assert model.core.previews[0u64].timeline.clips.len() == 2u64
+        assert model.core.previews[0u64].timeline.zoom_scenes.len() == 1u64
+        assert model.core.previews[0u64].timeline.edited_duration_s() < 10.5
+
+        // Revert All clears all edits and removes the xattr!
+        dispatch_msg(mut r, mut model, .Editor { preview_id: pid2, msg: .ConfirmRevertAll }, 208.0)
+        assert model.core.previews[0u64].timeline.clips.len() == 1u64
+        assert model.core.previews[0u64].timeline.zoom_scenes.is_empty()
+        assert load_preview_edits_xattr(path).is_none()
+    }
+}
+
+// ============================================================================
+// 5. Export Pipeline, Clipboard Delivery, and Close Confirmation During Export
+// ============================================================================
+
+test "export pipeline handles edited video, gif, copy fast-path, and close confirmation" {
+    provide { std.sys.Host, ui.WindowHost, reel_mac.Platform.Fake } {
+        let home = make_test_home("export-flow")
+        defer cleanup_test_home(home)
+
+        reel_mac.FakePlatformCtrl.set_bundle_info(greendale_bundle())
+        reel_mac.FakePlatformCtrl.set_permissions(true, true, .Authorized, .Authorized)
+        reel_mac.FakePlatformCtrl.set_player_meta(reel_mac.PlayerMeta {
+            duration_s: 12.0, width: 1920u32, height: 1080u32, fps: 30.0, has_audio: true
+        })
+
+        let model = init_app_model_in(home)
+        let r = ui.app.Runner.open_headless<HostWin, AppMsg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let _ = step_runner(mut r, mut model, 300.0)
+
+        let path = "${home}/Movies/Reel/Greendale Commercial.mp4"
+        execute_effects(mut model, [.LoadAndOpenPreview { file_path: path.clone() }], 301.0)
+        let _ = step_runner(mut r, mut model, 301.0)
+        let pid = model.core.previews[0u64].id
+
+        // Unedited CopyVideo delivers original file directly to clipboard without launching exporter.
+        dispatch_msg(mut r, mut model, .Editor { preview_id: pid, msg: .CopyVideo }, 302.0)
+        let snap_copy = reel_mac.FakePlatformCtrl.snapshot()
+        assert snap_copy.active_exports.is_empty()
+        assert snap_copy.clipboard_files.len() == 1u64
+        assert snap_copy.clipboard_files[0u64][0u64] == path
+
+        // Start Animated GIF export via Save panel reply.
+        let gif_out = "${home}/Movies/Reel/Greendale Commercial.gif"
+        reel_mac.FakePlatformCtrl.set_next_save_reply(.Some(gif_out.clone()))
+        dispatch_msg(mut r, mut model, .Editor { preview_id: pid, msg: .Export(.AnimatedGif) }, 303.0)
+        assert model.core.previews[0u64].export_state.status == .Running
+        let eh_opt = model.rt.exports.lookup(pid)
+        assert eh_opt is .Some(_)
+        let eh_raw = match eh_opt { .Some(h) => h.raw, .None => 0u64 }
+
+        // Progress + Done events complete export and record last_saved_path.
+        reel_mac.FakePlatformCtrl.push_event(.ExportProgress { handle: eh_raw, fraction: 0.5 })
+        reel_mac.FakePlatformCtrl.push_event(.ExportDone { handle: eh_raw, path: gif_out.clone() })
+        dispatch_msg(mut r, mut model, .NativeWake, 304.0)
+        assert model.core.previews[0u64].export_state.status == .Completed
+        assert model.core.previews[0u64].last_saved_path == .Some(gif_out)
+
+        // Start a 1080p export and request window close while running -> must prompt!
+        let mp4_out = "${home}/Movies/Reel/Greendale 1080p.mp4"
+        reel_mac.FakePlatformCtrl.set_next_save_reply(.Some(mp4_out))
+        dispatch_msg(mut r, mut model, .Editor { preview_id: pid, msg: .Export(.Copy1080p) }, 305.0)
+        assert model.core.previews[0u64].export_state.is_in_flight()
+
+        dispatch_msg(mut r, mut model, .WindowClosed(.Preview(pid)), 306.0)
+        assert model.core.previews.len() == 1u64
+        assert model.ui.preview_modals.lookup(pid) == .Some(.ConfirmCloseDuringExport)
+
+        // Confirming close cancels the in-flight export and closes the preview window.
+        dispatch_msg(mut r, mut model, .Editor { preview_id: pid, msg: .ConfirmCloseAndCancelExport }, 307.0)
+        assert model.core.previews.is_empty()
+        assert !reel_mac.FakePlatformCtrl.snapshot().cancelled_exports.is_empty()
+    }
+}
+
+// ============================================================================
+// 6. Quit Deferral While Recording & Quit Confirmation During Export
+// ============================================================================
+
+test "quit defers during active recording until finalized and prompts during export" {
+    provide { std.sys.Host, ui.WindowHost, reel_mac.Platform.Fake } {
+        let home = make_test_home("quit-defer")
+        defer cleanup_test_home(home)
+
+        reel_mac.FakePlatformCtrl.set_bundle_info(greendale_bundle())
+        reel_mac.FakePlatformCtrl.set_sources(greendale_sources())
+        reel_mac.FakePlatformCtrl.set_permissions(true, true, .Authorized, .Authorized)
+
+        let model = init_app_model_in(home)
+        let r = ui.app.Runner.open_headless<HostWin, AppMsg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let _ = step_runner(mut r, mut model, 400.0)
+
+        // Set 0s countdown so capture begins immediately.
+        dispatch_msg(mut r, mut model, .Settings(.SetCountdown(.Off)), 401.0)
+        let disp = model.core.targets.displays[0u64].clone()
+        let start_effs = model.core.apply_intent(.StartTarget {
+            target: .Display(disp)
+            overrides: reel_core.TakeOverrides.none()
+            now_s: 402.0
+        })
+        execute_effects(mut model, move start_effs, 402.0)
+        assert model.core.recorder.phase == .Recording
+
+        // Request quit while recording -> stops, finalizes, adds recent, and terminates runner!
+        dispatch_msg(mut r, mut model, .QuitRequested, 405.0)
+        assert model.core.recorder.phase == .Idle
+        assert model.core.recent_recordings.len() == 1u64
+        assert r.should_exit()
+    }
+}
+
+test "quit during active export prompts confirmation and cancels export on confirm" {
+    provide { std.sys.Host, ui.WindowHost, reel_mac.Platform.Fake } {
+        let home = make_test_home("quit-export")
+        defer cleanup_test_home(home)
+
+        reel_mac.FakePlatformCtrl.set_bundle_info(greendale_bundle())
+        reel_mac.FakePlatformCtrl.set_permissions(true, true, .Authorized, .Authorized)
+        reel_mac.FakePlatformCtrl.set_player_meta(reel_mac.PlayerMeta {
+            duration_s: 10.0, width: 1280u32, height: 720u32, fps: 30.0, has_audio: true
+        })
+
+        let model = init_app_model_in(home)
+        let r = ui.app.Runner.open_headless<HostWin, AppMsg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let _ = step_runner(mut r, mut model, 450.0)
+
+        let path = "${home}/Movies/Reel/Dean Pelton Announcement.mp4"
+        execute_effects(mut model, [.LoadAndOpenPreview { file_path: path }], 451.0)
+        let _ = step_runner(mut r, mut model, 451.0)
+        let pid = model.core.previews[0u64].id
+
+        reel_mac.FakePlatformCtrl.set_next_save_reply(.Some("${home}/Movies/Reel/Dean-720p.mp4"))
+        dispatch_msg(mut r, mut model, .Editor { preview_id: pid, msg: .Export(.Copy720p) }, 452.0)
+        assert model.core.previews[0u64].export_state.is_in_flight()
+
+        // Requesting quit prompts instead of exiting immediately.
+        dispatch_msg(mut r, mut model, .QuitRequested, 453.0)
+        assert model.core.pending_quit
+        assert !r.should_exit()
+        assert model.ui.preview_modals.lookup(pid) == .Some(.ConfirmCloseDuringExport)
+
+        // Dismissing modal cancels quit and keeps export running.
+        dispatch_msg(mut r, mut model, .Editor { preview_id: pid, msg: .DismissModal }, 454.0)
+        assert !model.core.pending_quit
+        assert !r.should_exit()
+
+        // Requesting quit again and confirming cancels export and terminates!
+        dispatch_msg(mut r, mut model, .QuitRequested, 455.0)
+        dispatch_msg(mut r, mut model, .Editor { preview_id: pid, msg: .ConfirmCloseAndCancelExport }, 456.0)
+        assert r.should_exit()
+        assert !reel_mac.FakePlatformCtrl.snapshot().cancelled_exports.is_empty()
+    }
+}
+
+// ============================================================================
+// 7. Settings Persistence, Profiles, Menu Diffing, Discard & Stream Loss
+// ============================================================================
+
+test "settings persistence, menu diffing, discard, disk-low stop, and stream loss recovery" {
+    provide { std.sys.Host, ui.WindowHost, reel_mac.Platform.Fake } {
+        let home = make_test_home("settings-recovery")
+        defer cleanup_test_home(home)
+
+        reel_mac.FakePlatformCtrl.set_bundle_info(greendale_bundle())
+        reel_mac.FakePlatformCtrl.set_sources(greendale_sources())
+        reel_mac.FakePlatformCtrl.set_permissions(true, true, .Authorized, .Authorized)
+
+        let model = init_app_model_in(home)
+        let r = ui.app.Runner.open_headless<HostWin, AppMsg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let _ = step_runner(mut r, mut model, 500.0)
+
+        // Verify menu wire diffing caches encoded wire string.
+        let wire_before = model.rt.last_status_menu_wire.clone()
+        assert !wire_before.is_empty()
+        sync_menus_diffed(mut model)
+        assert model.rt.last_status_menu_wire == wire_before
+
+        // Verify shortcut parser & menu action round-trip.
+        let (k, mods) = parse_menu_shortcut("⇧⌘R")
+        assert k == "r"
+        assert mods == (131072u64 | 1048576u64)
+        let quit_id = "${reel_core.encode_menu_action_id(.QuitReel)}"
+        assert parse_menu_action_id(quit_id) == .Some(.QuitReel)
+
+        // Update settings + save custom profile -> persists to settings.json and reloads cleanly.
+        dispatch_msg(mut r, mut model, .Settings(.SetCountdown(.Off)), 501.0)
+        dispatch_msg(mut r, mut model, .Settings(.SetFrameRate(.Fps60)), 501.5)
+        dispatch_msg(mut r, mut model, .Settings(.BeginSaveProfile), 502.0)
+        dispatch_msg(mut r, mut model, .Settings(.UpdateNewProfileName("Greendale Lecture")), 502.2)
+        dispatch_msg(mut r, mut model, .Settings(.ConfirmSaveProfile), 502.5)
+        assert model.core.settings.custom_profiles.len() == 1u64
+
+        let reloaded = load_app_settings(home)
+        assert reloaded.frame_rate == 60u64
+        assert reloaded.countdown_duration == 0u64
+        assert reloaded.custom_profiles.len() == 1u64
+        assert reloaded.custom_profiles[0u64].name == "Greendale Lecture"
+
+        // Hotkey recording suspends hotkeys; cancelling resumes them.
+        dispatch_msg(mut r, mut model, .Settings(.StartRecordingHotkey(.OpenPicker)), 503.0)
+        assert model.core.hotkeys.is_suspended()
+        dispatch_msg(mut r, mut model, .Settings(.CancelRecordingHotkey), 503.5)
+        assert !model.core.hotkeys.is_suspended()
+
+        // Start capture and discard immediately (<10s via shortcut) -> not added to recents.
+        let disp = model.core.targets.displays[0u64].clone()
+        let effs1 = model.core.apply_intent(.StartTarget {
+            target: .Display(disp.clone())
+            overrides: reel_core.TakeOverrides.none()
+            now_s: 510.0
+        })
+        execute_effects(mut model, move effs1, 510.0)
+        assert model.core.recorder.phase == .Recording
+
+        dispatch_msg(mut r, mut model, .Hotkey(.DiscardRecording), 512.0)
+        assert model.core.recorder.phase == .Idle
+        assert model.core.recent_recordings.is_empty()
+        assert reel_mac.FakePlatformCtrl.snapshot().played_sounds.contains(.Discard)
+
+        // Start capture again, simulate unexpected stream loss -> preserves partial & opens Preview!
+        let effs2 = model.core.apply_intent(.StartTarget {
+            target: .Display(disp.clone())
+            overrides: reel_core.TakeOverrides.none()
+            now_s: 520.0
+        })
+        execute_effects(mut model, move effs2, 520.0)
+        let rec_raw = match model.rt.recorder { .Some(h) => h.raw, .None => 0u64 }
+        assert rec_raw != 0u64
+
+        reel_mac.FakePlatformCtrl.push_event(.StreamStopped {
+            handle: rec_raw
+            error: "Study Room F display disconnected"
+        })
+        dispatch_msg(mut r, mut model, .NativeWake, 523.0)
+        assert model.core.recorder.phase == .Idle
+        assert model.core.banner_error is .Some(_)
+        assert model.core.recent_recordings.len() == 1u64
+        assert model.core.previews.len() == 1u64
+
+        // Start capture a third time, drop free disk space below 30s -> TickDiskPoll stops cleanly.
+        let effs3 = model.core.apply_intent(.StartTarget {
+            target: .Display(disp)
+            overrides: reel_core.TakeOverrides.none()
+            now_s: 530.0
+        })
+        execute_effects(mut model, move effs3, 530.0)
+        assert model.core.recorder.phase == .Recording
+
+        reel_mac.FakePlatformCtrl.set_disk_free(.Some(5_000_000u64))
+        dispatch_msg(mut r, mut model, .TickDiskPoll, 540.0)
+        assert model.core.recorder.phase == .Idle
+        assert model.core.banner_error is .Some(_)
+    }
+}

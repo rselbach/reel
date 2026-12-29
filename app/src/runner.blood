@@ -1,0 +1,1900 @@
+namespace reel
+
+// ============================================================================
+// Runner Window Identity (Invisible Host Anchor + Every reel_core.WinId)
+// ============================================================================
+
+/// Identifies every `ui.app.Runner` slot: `Anchor` is an always-hidden,
+/// non-activating panel that keeps macOS global hotkeys, wake-pipe FD watching,
+/// and Dock icon activation policy alive even when zero user windows are open.
+@derive(Copy, Eq, Hash, Show)
+pub enum HostWin {
+    Anchor
+    Core(reel_core.WinId)
+}
+
+// ============================================================================
+// Declarative Shell Projection (AppModel -> ui.app.Shell)
+// ============================================================================
+
+priv fn has_playing_preview(m: AppModel) -> bool {
+    for p in m.core.previews {
+        if p.playing {
+            return true
+        }
+    }
+    false
+}
+
+priv fn camera_overlay_origin(core: reel_core.AppState, diam: f32) -> ui.app.Point {
+    let margin = 24.0
+    let (nx, ny) = core.camera_placement.effective_origin()
+    let avail_w = std.f64.max(0.0, core.screen_visible_frame.width - diam.to_f64() - margin * 2.0)
+    let avail_h = std.f64.max(0.0, core.screen_visible_frame.height - diam.to_f64() - margin * 2.0)
+    let x = core.screen_visible_frame.x + margin + nx * avail_w
+    let y = core.screen_visible_frame.y + margin + ny * avail_h
+    ui.app.Point { x: x.to_f32(), y: y.to_f32() }
+}
+
+priv fn motion_pref(m: AppModel) -> ui.MotionPref {
+    if m.ui.theme.reduced_motion { ui.MotionPref.Reduced } else { ui.MotionPref.Full }
+}
+
+/// Declares every open window, overlay, wake-pipe FD, and conditional timer.
+pub fn build_shell(m: AppModel, mut sh: ui.app.Shell<HostWin, AppMsg>) {
+    let motion = motion_pref(m)
+
+    // Hidden anchor panel keeps hotkeys, Dock policy, and wake_fd alive in accessory mode.
+    sh.window_with(
+        .Anchor,
+        "Reel",
+        ui.app.WindowSpec {
+            kind: .FloatingPanel {
+                size: ui.Size.new(16.0, 16.0)
+                focus: .NonActivating
+                ignores_mouse: true
+                close: .Hide
+                visible: false
+            }
+            theme: .Dark
+            motion
+            screen_share_private: true
+            capacity: 32u64
+        },
+    )
+
+    sh.on_quit(.QuitRequested)
+
+    if m.rt.wake_fd >= 0i32 {
+        sh.fd(m.rt.wake_fd, .NativeWake)
+    }
+
+    // Conditional timers (zero unnecessary idle wakeups).
+    if m.core.countdown.is_some() {
+        sh.every("countdown", std.time.millis(100i64), .TickCountdown)
+    }
+    if m.core.recorder.phase == .Recording || m.core.recorder.phase == .Paused {
+        sh.every("recording-clock", std.time.millis(500i64), .TickClock)
+        sh.every("disk-poll", std.time.seconds(10i64), .TickDiskPoll)
+    }
+    if m.core.open_welcome || m.core.permissions.guiding.is_some() {
+        sh.every("perm-poll", std.time.millis(750i64), .TickPermissionPoll)
+    }
+    if has_playing_preview(m) {
+        sh.every("playback", std.time.millis(33i64), .TickPlayback)
+    }
+    if m.core.camera_overlay_visible {
+        sh.every("camera-frame", std.time.millis(33i64), .TickCameraFrame)
+    }
+    if !m.rt.pending_edit_saves.is_empty() {
+        sh.every("edit-save-debounce", std.time.millis(250i64), .TickEditSaveDebounce)
+    }
+
+    // 1. Welcome & Permission Gate (Standard)
+    if m.core.open_welcome {
+        sh.window_with(
+            .Core(.Welcome),
+            reel_core.WELCOME_TITLE,
+            ui.app.WindowSpec {
+                kind: .Standard {
+                    initial_size: ui.Size.new(reel_ui.WELCOME_WINDOW_W, reel_ui.WELCOME_WINDOW_H)
+                    min: .Some(ui.Size.new(440.0, 520.0))
+                    close: .Ask
+                }
+                theme: .Dark
+                motion
+                screen_share_private: false
+            },
+        )
+        sh.on_close(.WindowClosed(.Welcome))
+        sh.on_change { info =>
+            AppMsg.WindowChanged { win: .Welcome, width: info.w, height: info.h, focused: info.focused }
+        }
+    }
+
+    // 2. New Recording Picker (Standard)
+    if m.core.open_picker {
+        sh.window_with(
+            .Core(.Picker),
+            "New Recording",
+            ui.app.WindowSpec {
+                kind: .Standard {
+                    initial_size: ui.Size.new(reel_ui.PICKER_WINDOW_W, reel_ui.PICKER_WINDOW_H)
+                    min: .Some(ui.Size.new(640.0, 500.0))
+                    close: .Ask
+                }
+                theme: .Dark
+                motion
+                screen_share_private: false
+            },
+        )
+        sh.on_close(.WindowClosed(.Picker))
+        sh.on_change { info =>
+            AppMsg.WindowChanged { win: .Picker, width: info.w, height: info.h, focused: info.focused }
+        }
+    }
+
+    // 3. Settings (Standard)
+    if m.core.open_settings {
+        sh.window_with(
+            .Core(.Settings),
+            "Reel Settings",
+            ui.app.WindowSpec {
+                kind: .Standard {
+                    initial_size: ui.Size.new(reel_ui.SETTINGS_WINDOW_W, reel_ui.SETTINGS_WINDOW_H)
+                    min: .Some(ui.Size.new(600.0, 520.0))
+                    close: .Ask
+                }
+                theme: .Dark
+                motion
+                screen_share_private: false
+            },
+        )
+        sh.on_close(.WindowClosed(.Settings))
+        sh.on_change { info =>
+            AppMsg.WindowChanged { win: .Settings, width: info.w, height: info.h, focused: info.focused }
+        }
+    }
+
+    // 4. About Reel (Standard)
+    if m.core.open_about {
+        sh.window_with(
+            .Core(.About),
+            "About Reel",
+            ui.app.WindowSpec {
+                kind: .Standard {
+                    initial_size: ui.Size.new(reel_ui.ABOUT_WINDOW_W, reel_ui.ABOUT_WINDOW_H)
+                    min: .Some(ui.Size.new(320.0, 380.0))
+                    close: .Ask
+                }
+                theme: .Dark
+                motion
+                screen_share_private: false
+            },
+        )
+        sh.on_close(.WindowClosed(.About))
+        sh.on_change { info =>
+            AppMsg.WindowChanged { win: .About, width: info.w, height: info.h, focused: info.focused }
+        }
+    }
+
+    // 5. Countdown HUD (FloatingPanel: NonActivating, screen_share_private)
+    if m.core.countdown.is_some() {
+        let hud_side = reel_ui.COUNTDOWN_HUD_SIZE + 24.0
+        sh.window_with(
+            .Core(.Countdown),
+            "Countdown",
+            ui.app.WindowSpec {
+                kind: .FloatingPanel {
+                    size: ui.Size.new(hud_side, hud_side)
+                    focus: .NonActivating
+                    ignores_mouse: false
+                    close: .Hide
+                    visible: true
+                }
+                theme: .Dark
+                motion
+                screen_share_private: true
+            },
+        )
+    }
+
+    // 6. Camera Overlay (FloatingPanel: NonActivating, screen_share_private)
+    if m.core.camera_overlay_visible {
+        let diam = camera_diameter_pt(m.core)
+        let panel_side = diam + 16.0
+        let origin = camera_overlay_origin(m.core, panel_side)
+        sh.window_with(
+            .Core(.CameraOverlay),
+            "Camera Preview",
+            ui.app.WindowSpec {
+                kind: .FloatingPanel {
+                    size: ui.Size.new(panel_side, panel_side)
+                    origin: .Some(origin)
+                    focus: .NonActivating
+                    ignores_mouse: false
+                    close: .Hide
+                    visible: true
+                }
+                theme: .Dark
+                motion
+                screen_share_private: true
+            },
+        )
+    }
+
+    // 7. Region Selection Overlay (OverlayHud: screen_share_private)
+    if m.core.is_selecting_region {
+        let b = m.core.region_state.bounds
+        let w = if b.width > 0.0 { b.width.to_f32() } else { 1440.0 }
+        let h = if b.height > 0.0 { b.height.to_f32() } else { 900.0 }
+        sh.window_with(
+            .Core(.RegionOverlay),
+            "Select Area",
+            ui.app.WindowSpec {
+                kind: .OverlayHud {
+                    size: ui.Size.new(w, h)
+                    origin: .Some(ui.app.Point { x: b.x.to_f32(), y: b.y.to_f32() })
+                    ignores_mouse: false
+                    level: ui.WindowLevel.Status
+                    close: .Hide
+                    visible: true
+                }
+                theme: .Dark
+                motion
+                screen_share_private: true
+            },
+        )
+        sh.on_change { info =>
+            AppMsg.WindowChanged { win: .RegionOverlay, width: info.w, height: info.h, focused: info.focused }
+        }
+    }
+
+    // 8. Post-Recording Preview & Editor Windows (Standard, multi-window)
+    for p in m.core.previews {
+        let pid = p.id
+        let origin: Option<ui.app.Point> = match p.window_frame {
+            .Some(fr) => .Some(ui.app.Point { x: fr.x.to_f32(), y: fr.y.to_f32() })
+            .None => .None
+        }
+        sh.window_with(
+            .Core(.Preview(pid)),
+            p.file_name.clone(),
+            ui.app.WindowSpec {
+                kind: .Standard {
+                    initial_size: ui.Size.new(reel_ui.EDITOR_WINDOW_W, reel_ui.EDITOR_WINDOW_H)
+                    initial_origin: origin
+                    min: .Some(ui.Size.new(760.0, 560.0))
+                    close: .Ask
+                }
+                theme: .Dark
+                motion
+                screen_share_private: false
+                capacity: 512u64
+            },
+        )
+        sh.on_close(.WindowClosed(.Preview(pid)))
+        sh.on_change { info =>
+            AppMsg.WindowChanged { win: .Preview(pid), width: info.w, height: info.h, focused: info.focused }
+        }
+    }
+}
+
+// ============================================================================
+// Multi-Window View Drawing
+// ============================================================================
+
+priv fn wrap_welcome(move msg: reel_ui.WelcomeMsg) -> AppMsg { .Welcome(move msg) }
+priv fn wrap_about(move msg: reel_ui.AboutMsg) -> AppMsg { .About(move msg) }
+priv fn wrap_picker(move msg: reel_ui.PickerMsg) -> AppMsg { .Picker(move msg) }
+priv fn wrap_settings(move msg: reel_ui.SettingsMsg) -> AppMsg { .Settings(move msg) }
+priv fn wrap_countdown(move msg: reel_ui.CountdownMsg) -> AppMsg { .Countdown(move msg) }
+priv fn wrap_camera(move msg: reel_ui.CameraOverlayMsg) -> AppMsg { .CameraOverlay(move msg) }
+priv fn wrap_region(move msg: reel_ui.RegionOverlayMsg) -> AppMsg { .RegionOverlay(move msg) }
+
+pub fn draw_window(win: HostWin, m: AppModel, mut v: ui.View<AppMsg>) {
+    match win {
+        .Anchor => {
+            v.col("reel-anchor", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                for action in reel_core.HotkeyAction.all() {
+                    v.key(ui.KeyIn.Hotkey { id: action.action_id() }, ui.Mods {}, .Hotkey(action))
+                }
+            }
+        }
+        .Core(.Welcome) => {
+            v.scope("welcome", wrap_welcome) { mut cv =>
+                reel_ui.draw_welcome(project_welcome(m.core, m.ui), mut cv)
+            }
+        }
+        .Core(.About) => {
+            v.scope("about", wrap_about) { mut cv =>
+                reel_ui.draw_about(project_about(m.core, m.ui), mut cv)
+            }
+        }
+        .Core(.Picker) => {
+            v.scope("picker", wrap_picker) { mut cv =>
+                reel_ui.draw_picker(project_picker(m.core, m.ui), mut cv)
+            }
+        }
+        .Core(.Settings) => {
+            v.scope("settings", wrap_settings) { mut cv =>
+                reel_ui.draw_settings(project_settings(m.core, m.ui, m.rt.home_dir), mut cv)
+            }
+        }
+        .Core(.Countdown) => {
+            v.scope("countdown", wrap_countdown) { mut cv =>
+                reel_ui.draw_countdown_overlay(project_countdown(m.core, m.ui), mut cv)
+            }
+        }
+        .Core(.CameraOverlay) => {
+            v.scope("camera", wrap_camera) { mut cv =>
+                reel_ui.draw_camera_overlay(project_camera_overlay(m.core, m.ui), mut cv)
+            }
+        }
+        .Core(.RegionOverlay) => {
+            v.scope("region", wrap_region) { mut cv =>
+                reel_ui.draw_region_overlay(project_region_overlay(m.core, m.ui), mut cv)
+            }
+        }
+        .Core(.Preview(pid)) => {
+            if project_editor(m.core, m.ui, pid) is .Some(vm) {
+                v.scope("editor", |move em: reel_ui.EditorMsg| -> AppMsg {
+                    AppMsg.Editor { preview_id: pid, msg: move em }
+                }) { mut cv =>
+                    reel_ui.draw_editor(vm, mut cv)
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Message Dispatch (Every Screen Msg -> reel_core + execute_effects)
+// ============================================================================
+
+priv fn handle_welcome_msg(
+    mut m: AppModel,
+    move msg: reel_ui.WelcomeMsg,
+    now_s: f64,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, reel_mac.Platform } {
+    match move msg {
+        .Grant(kind) => {
+            let perm = map_welcome_perm_to_core(kind)
+            match perm {
+                .Microphone => {
+                    if m.core.permissions.microphone == .Denied {
+                        m.core.permissions.begin_guide(.Microphone)
+                        execute_effects(mut m, [.OpenSystemSettings { url: perm.settings_url() }], now_s)
+                    } else {
+                        execute_effects(mut m, [.RequestPermission { permission: .Microphone }], now_s)
+                    }
+                }
+                .Camera => {
+                    if m.core.permissions.camera == .Denied {
+                        m.core.permissions.begin_guide(.Camera)
+                        execute_effects(mut m, [.OpenSystemSettings { url: perm.settings_url() }], now_s)
+                    } else {
+                        execute_effects(mut m, [.RequestPermission { permission: .Camera }], now_s)
+                    }
+                }
+                .ScreenRecording => {
+                    m.core.permissions.begin_guide(.ScreenRecording)
+                    execute_effects(mut m, [.OpenSystemSettings { url: perm.settings_url() }], now_s)
+                }
+            }
+        }
+        .Relaunch => {
+            execute_effects(mut m, [.RelaunchApp], now_s)
+        }
+        .OpenShortcutsSettings => {
+            let effs = m.core.apply_intent(.OpenSettingsPane(.Shortcuts))
+            execute_effects(mut m, move effs, now_s)
+        }
+        .Dismiss => {
+            let effs = m.core.apply_intent(.DismissWelcome)
+            execute_effects(mut m, move effs, now_s)
+        }
+    }
+}
+
+priv fn handle_about_msg(
+    mut m: AppModel,
+    move msg: reel_ui.AboutMsg,
+    now_s: f64,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, reel_mac.Platform } {
+    match move msg {
+        .OpenGitHub => {
+            let _ = match try reel_mac.Platform.open_url(m.core.about.repository_url) {
+                Ok(_) => true
+                Err(_) => false
+            }
+        }
+        .OpenCommit => {
+            if m.core.about.commit_url is .Some(url) {
+                let _ = match try reel_mac.Platform.open_url(url) {
+                    Ok(_) => true
+                    Err(_) => false
+                }
+            }
+        }
+        .CheckForUpdates => {
+            execute_effects(mut m, [.CheckForUpdates], now_s)
+        }
+        .Close => {
+            let effs = m.core.apply_intent(.CloseWindow(.About))
+            execute_effects(mut m, move effs, now_s)
+        }
+    }
+}
+
+priv fn picker_selected_display(core: reel_core.AppState) -> Option<reel_core.DisplayTarget> {
+    if core.targets.displays.is_empty() {
+        return .None
+    }
+    if core.targets.selected_display_id is .Some(sid) {
+        for d in core.targets.displays {
+            if d.display_id == sid {
+                return .Some(d.clone())
+            }
+        }
+    }
+    .Some(core.targets.displays[0u64].clone())
+}
+
+priv fn picker_selected_window(core: reel_core.AppState) -> Option<reel_core.WindowTarget> {
+    let .Some(wid) = core.targets.selected_window_id else { return .None }
+    for w in core.targets.windows {
+        if w.window_id == wid {
+            return .Some(w.clone())
+        }
+    }
+    .None
+}
+
+priv fn start_from_picker(
+    mut m: AppModel,
+    now_s: f64,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, reel_mac.Platform } {
+    let overrides = m.core.targets.overrides
+    match m.core.targets.active_tab {
+        .Display => {
+            if picker_selected_display(m.core) is .Some(d) {
+                let effs = m.core.apply_intent(.StartTarget { target: .Display(d), overrides, now_s })
+                execute_effects(mut m, move effs, now_s)
+            }
+        }
+        .Window => {
+            if picker_selected_window(m.core) is .Some(w) {
+                let effs = m.core.apply_intent(.StartTarget { target: .Window(w), overrides, now_s })
+                execute_effects(mut m, move effs, now_s)
+            }
+        }
+        .Area => {
+            if m.ui.picker_area_choice == .LastArea {
+                let area_opt: Option<reel_core.AreaTarget> = match m.core.targets.selected_area {
+                    .Some(a) => .Some(a)
+                    .None => match m.core.settings.remembered_target {
+                        .Some(.Area { display_id, rect }) => .Some(reel_core.AreaTarget { display_id, rect })
+                        _ => .None
+                    }
+                }
+                if area_opt is .Some(area) {
+                    let effs = m.core.apply_intent(.StartTarget { target: .Area(area), overrides, now_s })
+                    execute_effects(mut m, move effs, now_s)
+                    return
+                }
+            }
+            let (disp_id, bounds, scale): (u32, reel_core.ScreenRect, f64) = match picker_selected_display(m.core) {
+                .Some(d) => (d.display_id, d.frame, d.backing_scale)
+                .None => (0u32, m.core.screen_visible_frame, 2.0)
+            }
+            let effs = m.core.apply_intent(.BeginRegionSelection {
+                display_id: disp_id
+                bounds
+                backing_scale: scale
+            })
+            execute_effects(mut m, move effs, now_s)
+        }
+    }
+}
+
+priv fn handle_picker_msg(
+    mut m: AppModel,
+    move msg: reel_ui.PickerMsg,
+    now_s: f64,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, reel_mac.Platform } {
+    match move msg {
+        .SelectTab(tab) => {
+            m.core.targets.active_tab = map_picker_tab_to_core(tab)
+            m.ui.picker_audio_menu_open = false
+            m.ui.picker_camera_menu_open = false
+        }
+        .SearchChanged(q) => {
+            m.core.targets.search_query = q.clone()
+            let filtered = reel_core.filter_windows_by_search(m.core.targets.windows.view_of(), q)
+            let ids: Vec<u32> = []
+            for w in filtered {
+                ids.push(w.window_id)
+            }
+            m.core.targets.selected_window_id = reel_core.selection_after_search(
+                m.core.targets.selected_window_id,
+                ids.view_of(),
+                q,
+            )
+        }
+        .ClearSearch => {
+            m.core.targets.search_query = ""
+        }
+        .FocusSearch => {}
+        .Refresh => {
+            execute_effects(mut m, [.RefreshSources], now_s)
+        }
+        .GrantScreenPermission => {
+            m.core.permissions.begin_guide(.ScreenRecording)
+            let effs = m.core.apply_intent(.OpenWindow(.Welcome))
+            effs.push(.OpenSystemSettings { url: reel_core.PrivacyPermission.ScreenRecording.settings_url() })
+            execute_effects(mut m, move effs, now_s)
+        }
+        .SelectDisplay(id) => {
+            m.core.targets.selected_display_id = .Some(id.to_u32())
+        }
+        .ActivateDisplay(id) => {
+            m.core.targets.active_tab = .Display
+            m.core.targets.selected_display_id = .Some(id.to_u32())
+            start_from_picker(mut m, now_s)
+        }
+        .SelectWindow(id) => {
+            m.core.targets.selected_window_id = .Some(id.to_u32())
+        }
+        .ActivateWindow(id) => {
+            m.core.targets.active_tab = .Window
+            m.core.targets.selected_window_id = .Some(id.to_u32())
+            start_from_picker(mut m, now_s)
+        }
+        .SelectArea(choice) => {
+            m.ui.picker_area_choice = choice
+        }
+        .ActivateArea(choice) => {
+            m.core.targets.active_tab = .Area
+            m.ui.picker_area_choice = choice
+            start_from_picker(mut m, now_s)
+        }
+        .MoveSelection(delta) => {
+            match m.core.targets.active_tab {
+                .Display => {
+                    let n = m.core.targets.displays.len()
+                    if n > 0u64 {
+                        let cur: u64 = 0u64
+                        for i in 0u64..n {
+                            if m.core.targets.selected_display_id == .Some(m.core.targets.displays[i].display_id) {
+                                cur = i
+                                break
+                            }
+                        }
+                        let next = ((cur.to_i64() + delta.to_i64() + n.to_i64()) % n.to_i64()).to_u64()
+                        m.core.targets.selected_display_id = .Some(m.core.targets.displays[next].display_id)
+                    }
+                }
+                .Window => {
+                    let filtered = reel_core.filter_windows_by_search(
+                        m.core.targets.windows.view_of(),
+                        m.core.targets.search_query,
+                    )
+                    let n = filtered.len()
+                    if n > 0u64 {
+                        let cur: u64 = 0u64
+                        for i in 0u64..n {
+                            if m.core.targets.selected_window_id == .Some(filtered[i].window_id) {
+                                cur = i
+                                break
+                            }
+                        }
+                        let next = ((cur.to_i64() + delta.to_i64() + n.to_i64()) % n.to_i64()).to_u64()
+                        m.core.targets.selected_window_id = .Some(filtered[next].window_id)
+                    }
+                }
+                .Area => {
+                    m.ui.picker_area_choice = if m.ui.picker_area_choice == .NewArea {
+                        .LastArea
+                    } else {
+                        .NewArea
+                    }
+                }
+            }
+        }
+        .ToggleAudio => {
+            let cur = m.core.targets.overrides.record_audio ?? m.core.settings.record_audio
+            let next = !cur
+            m.core.targets.overrides.record_audio = .Some(next)
+            if next && m.core.settings.audio_source.captures_microphone() {
+                m.core.audio_meter.start(now_s)
+                execute_effects(mut m, [.StartAudioMeter { device_uid: m.core.settings.audio_device_id.clone() }], now_s)
+            } else {
+                m.core.audio_meter.stop()
+                execute_effects(mut m, [.StopAudioMeter], now_s)
+            }
+        }
+        .CycleAudioSource => {
+            let next_src: reel_core.AudioSource = match m.core.settings.audio_source {
+                .Off | .Mic => .System
+                .System => .Both
+                .Both => .Mic
+            }
+            let s = m.core.settings.clone()
+            s.audio_source = next_src
+            let effs = m.core.apply_intent(.UpdateSettings(s))
+            execute_effects(mut m, move effs, now_s)
+        }
+        .ToggleAudioDeviceMenu => {
+            m.ui.picker_audio_menu_open = !m.ui.picker_audio_menu_open
+            m.ui.picker_camera_menu_open = false
+        }
+        .SelectAudioDevice(uid) => {
+            m.ui.picker_audio_menu_open = false
+            let s = m.core.settings.clone()
+            s.audio_device_id = uid.clone()
+            s.audio_device_name = match uid {
+                .Some(id) => {
+                    let found: Option<str> = .None
+                    for d in m.core.targets.audio_devices {
+                        if d.uid == id { found = .Some(d.name.clone()); break }
+                    }
+                    found
+                }
+                .None => .None
+            }
+            let effs = m.core.apply_intent(.UpdateSettings(s))
+            if m.core.audio_meter.is_running {
+                effs.push(.StartAudioMeter { device_uid: uid })
+            }
+            execute_effects(mut m, move effs, now_s)
+        }
+        .ToggleCamera => {
+            let cur = m.core.targets.overrides.record_camera ?? m.core.settings.record_camera
+            m.core.targets.overrides.record_camera = .Some(!cur)
+        }
+        .ToggleCameraDeviceMenu => {
+            m.ui.picker_camera_menu_open = !m.ui.picker_camera_menu_open
+            m.ui.picker_audio_menu_open = false
+        }
+        .SelectCameraDevice(uid) => {
+            m.ui.picker_camera_menu_open = false
+            let s = m.core.settings.clone()
+            s.camera_device_id = uid.clone()
+            s.camera_device_name = match uid {
+                .Some(id) => {
+                    let found: Option<str> = .None
+                    for d in m.core.targets.camera_devices {
+                        if d.uid == id { found = .Some(d.name.clone()); break }
+                    }
+                    found
+                }
+                .None => .None
+            }
+            let effs = m.core.apply_intent(.UpdateSettings(s))
+            execute_effects(mut m, move effs, now_s)
+        }
+        .OpenVideoSettings => {
+            let effs = m.core.apply_intent(.OpenSettingsPane(.Video))
+            execute_effects(mut m, move effs, now_s)
+        }
+        .OpenSettings => {
+            let effs = m.core.apply_intent(.OpenWindow(.Settings))
+            execute_effects(mut m, move effs, now_s)
+        }
+        .StartRecording => {
+            start_from_picker(mut m, now_s)
+        }
+        .Cancel => {
+            if reel_core.should_clear_search_on_escape(
+                m.core.targets.active_tab == .Window,
+                m.core.targets.search_query,
+            ) {
+                m.core.targets.search_query = ""
+            } else {
+                let effs = m.core.apply_intent(.CloseWindow(.Picker))
+                execute_effects(mut m, move effs, now_s)
+            }
+        }
+    }
+}
+
+priv fn handle_settings_msg(
+    mut m: AppModel,
+    move msg: reel_ui.SettingsMsg,
+    now_s: f64,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, reel_mac.Platform } {
+    match move msg {
+        .SelectTab(tab) => {
+            m.core.settings_pane = map_settings_tab_to_core(tab)
+            if m.ui.settings_recording_hotkey.is_some() {
+                m.ui.settings_recording_hotkey = .None
+                let effs = m.core.apply_intent(.ResumeHotkeys)
+                execute_effects(mut m, move effs, now_s)
+            }
+        }
+        .Close => {
+            if m.ui.settings_recording_hotkey.is_some() {
+                m.ui.settings_recording_hotkey = .None
+                let effs = m.core.apply_intent(.ResumeHotkeys)
+                execute_effects(mut m, move effs, now_s)
+            }
+            let effs = m.core.apply_intent(.CloseWindow(.Settings))
+            execute_effects(mut m, move effs, now_s)
+        }
+        .ToggleLaunchAtLogin => {
+            let next = !m.core.settings.launch_at_login
+            match try reel_mac.Platform.launch_at_login_set(next) {
+                Ok(_) => {
+                    m.ui.settings_launch_at_login_error = .None
+                    let s = m.core.settings.clone()
+                    s.launch_at_login = next
+                    let effs = m.core.apply_intent(.UpdateSettings(s))
+                    execute_effects(mut m, move effs, now_s)
+                }
+                Err(e) => {
+                    let msg_txt = match e {
+                        .Failed { message } => message
+                        _ => "Could not update Launch at Login."
+                    }
+                    m.ui.settings_launch_at_login_error = .Some(msg_txt)
+                }
+            }
+        }
+        .ToggleSoundCues => {
+            let s = m.core.settings.clone()
+            s.play_sound_cues = !s.play_sound_cues
+            let effs = m.core.apply_intent(.UpdateSettings(s))
+            execute_effects(mut m, move effs, now_s)
+        }
+        .SetAskWhereToSave(v) => {
+            let s = m.core.settings.clone()
+            s.ask_where_to_save = v
+            let effs = m.core.apply_intent(.UpdateSettings(s))
+            execute_effects(mut m, move effs, now_s)
+        }
+        .ChooseOutputFolder => {
+            let opts = ui.desktop.OpenFileOptions {
+                title: .Some("Choose Recordings Folder")
+                prompt: .Some("Choose")
+                directory: .Some(m.core.settings.output_directory.clone())
+                can_choose_files: false
+                can_choose_directories: true
+                allows_multiple: false
+            }
+            if (try reel_mac.Platform.open_files(opts)) is Ok(.Some(paths)) {
+                if !paths.is_empty() {
+                    let dir = paths[0u64].clone()
+                    let s = m.core.settings.clone()
+                    s.output_directory = dir.clone()
+                    m.ui.settings_output_dir_error = .None
+                    m.ui.settings_output_dir_warning = .None
+                    m.ui.available_disk_bytes = reel_mac.Platform.disk_free_bytes(dir)
+                    let effs = m.core.apply_intent(.UpdateSettings(s))
+                    execute_effects(mut m, move effs, now_s)
+                }
+            }
+        }
+        .ResetOutputFolder => {
+            let dir = reel_core.default_recordings_dir(m.rt.home_dir)
+            let s = m.core.settings.clone()
+            s.output_directory = dir.clone()
+            m.ui.settings_output_dir_error = .None
+            m.ui.settings_output_dir_warning = .None
+            m.ui.available_disk_bytes = reel_mac.Platform.disk_free_bytes(dir)
+            let effs = m.core.apply_intent(.UpdateSettings(s))
+            execute_effects(mut m, move effs, now_s)
+        }
+        .SetPostRecordingAction(act) => {
+            let s = m.core.settings.clone()
+            s.post_recording_action = act
+            let effs = m.core.apply_intent(.UpdateSettings(s))
+            execute_effects(mut m, move effs, now_s)
+        }
+        .ApplyProfile(id) => {
+            let found: Option<reel_core.CaptureProfile> = .None
+            for p in m.core.settings.all_profiles() {
+                if p.id == id {
+                    found = .Some(p.clone())
+                    break
+                }
+            }
+            if found is .Some(prof) {
+                let effs = m.core.apply_intent(.ApplyProfile(prof))
+                execute_effects(mut m, move effs, now_s)
+            }
+        }
+        .BeginSaveProfile => {
+            m.ui.settings_saving_profile = true
+            m.ui.settings_new_profile_name = ""
+        }
+        .UpdateNewProfileName(name) => {
+            m.ui.settings_new_profile_name = name
+        }
+        .ConfirmSaveProfile => {
+            let name = m.ui.settings_new_profile_name.trim()
+            if !name.is_empty() {
+                let id = "custom.${m.rt.custom_profile_seq}"
+                m.rt.custom_profile_seq += 1u64
+                let effs = m.core.apply_intent(.SaveCustomProfile { name, new_id: id })
+                execute_effects(mut m, move effs, now_s)
+            }
+            m.ui.settings_saving_profile = false
+            m.ui.settings_new_profile_name = ""
+        }
+        .CancelSaveProfile => {
+            m.ui.settings_saving_profile = false
+            m.ui.settings_new_profile_name = ""
+        }
+        .DeleteCustomProfile(id) => {
+            let effs = m.core.apply_intent(.DeleteCustomProfile { id })
+            execute_effects(mut m, move effs, now_s)
+        }
+        .SetCountdown(c) => {
+            let s = m.core.settings.clone()
+            s.countdown_duration = c.seconds()
+            let effs = m.core.apply_intent(.UpdateSettings(s))
+            execute_effects(mut m, move effs, now_s)
+        }
+        .ToggleShowCursor => {
+            let s = m.core.settings.clone()
+            s.show_cursor = !s.show_cursor
+            let effs = m.core.apply_intent(.UpdateSettings(s))
+            execute_effects(mut m, move effs, now_s)
+        }
+        .ToggleHighlightClicks => {
+            let s = m.core.settings.clone()
+            s.highlight_clicks = !s.highlight_clicks
+            let effs = m.core.apply_intent(.UpdateSettings(s))
+            execute_effects(mut m, move effs, now_s)
+        }
+        .SetResolution(r) => {
+            let s = m.core.settings.clone()
+            s.video_resolution = r
+            let effs = m.core.apply_intent(.UpdateSettings(s))
+            execute_effects(mut m, move effs, now_s)
+        }
+        .SetFrameRate(fr) => {
+            let s = m.core.settings.clone()
+            s.frame_rate = fr.fps()
+            let effs = m.core.apply_intent(.UpdateSettings(s))
+            execute_effects(mut m, move effs, now_s)
+        }
+        .SetCodec(c) => {
+            let s = m.core.settings.clone()
+            s.video_codec = c
+            let effs = m.core.apply_intent(.UpdateSettings(s))
+            execute_effects(mut m, move effs, now_s)
+        }
+        .SetQuality(q) => {
+            let s = m.core.settings.clone()
+            s.video_quality = q
+            let effs = m.core.apply_intent(.UpdateSettings(s))
+            execute_effects(mut m, move effs, now_s)
+        }
+        .SetAudioSource(src) => {
+            let s = m.core.settings.clone()
+            s.audio_source = src
+            s.record_audio = src.is_enabled()
+            let effs = m.core.apply_intent(.UpdateSettings(s))
+            execute_effects(mut m, move effs, now_s)
+        }
+        .ToggleRecordAudio => {
+            let s = m.core.settings.clone()
+            s.record_audio = !s.record_audio
+            let effs = m.core.apply_intent(.UpdateSettings(s))
+            execute_effects(mut m, move effs, now_s)
+        }
+        .SelectAudioDevice(uid) => {
+            let s = m.core.settings.clone()
+            s.audio_device_id = uid.clone()
+            s.audio_device_name = match uid {
+                .Some(id) => {
+                    let found: Option<str> = .None
+                    for d in m.core.targets.audio_devices {
+                        if d.uid == id { found = .Some(d.name.clone()); break }
+                    }
+                    found
+                }
+                .None => .None
+            }
+            let effs = m.core.apply_intent(.UpdateSettings(s))
+            execute_effects(mut m, move effs, now_s)
+        }
+        .SetMicVolume(v) => {
+            let s = m.core.settings.clone()
+            s.mic_volume = reel_core.sanitize_audio_volume(v.to_f64())
+            let effs = m.core.apply_intent(.UpdateSettings(s))
+            execute_effects(mut m, move effs, now_s)
+        }
+        .SetSystemVolume(v) => {
+            let s = m.core.settings.clone()
+            s.system_audio_volume = reel_core.sanitize_audio_volume(v.to_f64())
+            let effs = m.core.apply_intent(.UpdateSettings(s))
+            execute_effects(mut m, move effs, now_s)
+        }
+        .ToggleSeparateAudioTracks => {
+            let s = m.core.settings.clone()
+            s.keep_separate_audio_tracks = !s.keep_separate_audio_tracks
+            let effs = m.core.apply_intent(.UpdateSettings(s))
+            execute_effects(mut m, move effs, now_s)
+        }
+        .ToggleRecordCamera => {
+            let s = m.core.settings.clone()
+            s.record_camera = !s.record_camera
+            let effs = m.core.apply_intent(.UpdateSettings(s))
+            execute_effects(mut m, move effs, now_s)
+        }
+        .SelectCameraDevice(uid) => {
+            let s = m.core.settings.clone()
+            s.camera_device_id = uid.clone()
+            s.camera_device_name = match uid {
+                .Some(id) => {
+                    let found: Option<str> = .None
+                    for d in m.core.targets.camera_devices {
+                        if d.uid == id { found = .Some(d.name.clone()); break }
+                    }
+                    found
+                }
+                .None => .None
+            }
+            let effs = m.core.apply_intent(.UpdateSettings(s))
+            execute_effects(mut m, move effs, now_s)
+        }
+        .SetCameraShape(sh) => {
+            let effs = m.core.apply_intent(.UpdateCameraShape(sh))
+            execute_effects(mut m, move effs, now_s)
+        }
+        .SetCameraSize(sz) => {
+            let next_p = m.core.camera_placement.with_size_fraction(sz.fraction())
+            let effs = m.core.apply_intent(.UpdateCameraPlacement(next_p))
+            execute_effects(mut m, move effs, now_s)
+        }
+        .SetCameraCorner(corner) => {
+            let next_p = m.core.camera_placement.with_corner(corner)
+            let effs = m.core.apply_intent(.UpdateCameraPlacement(next_p))
+            execute_effects(mut m, move effs, now_s)
+        }
+        .ToggleMirrorFrontCamera => {
+            m.ui.settings_mirror_front_camera = !m.ui.settings_mirror_front_camera
+        }
+        .ToggleWindowFraming => {
+            let s = m.core.settings.clone()
+            s.frame_window_recordings = !s.frame_window_recordings
+            let effs = m.core.apply_intent(.UpdateSettings(s))
+            execute_effects(mut m, move effs, now_s)
+        }
+        .SetWindowFramePadding(pt) => {
+            m.ui.settings_frame_padding_pt = pt
+        }
+        .SetWindowFrameCornerRadius(pt) => {
+            m.ui.settings_frame_corner_radius_pt = pt
+        }
+        .ToggleWindowFrameShadow => {
+            m.ui.settings_frame_shadow = !m.ui.settings_frame_shadow
+        }
+        .SetWindowBackdrop(b) => {
+            let s = m.core.settings.clone()
+            s.window_backdrop = b
+            let effs = m.core.apply_intent(.UpdateSettings(s))
+            execute_effects(mut m, move effs, now_s)
+        }
+        .ToggleWatermark => {
+            let s = m.core.settings.clone()
+            s.watermark_enabled = !s.watermark_enabled
+            let effs = m.core.apply_intent(.UpdateSettings(s))
+            execute_effects(mut m, move effs, now_s)
+        }
+        .SetWatermarkText(txt) => {
+            let s = m.core.settings.clone()
+            s.watermark_text = txt
+            let effs = m.core.apply_intent(.UpdateSettings(s))
+            execute_effects(mut m, move effs, now_s)
+        }
+        .SetWatermarkPosition(pos) => {
+            let s = m.core.settings.clone()
+            s.watermark_position = pos
+            let effs = m.core.apply_intent(.UpdateSettings(s))
+            execute_effects(mut m, move effs, now_s)
+        }
+        .StartRecordingHotkey(action) => {
+            let was_recording = m.ui.settings_recording_hotkey.is_some()
+            m.ui.settings_recording_hotkey = .Some(action)
+            if !was_recording {
+                let effs = m.core.apply_intent(.SuspendHotkeys)
+                execute_effects(mut m, move effs, now_s)
+            }
+        }
+        .CancelRecordingHotkey => {
+            if m.ui.settings_recording_hotkey.is_some() {
+                m.ui.settings_recording_hotkey = .None
+                let effs = m.core.apply_intent(.ResumeHotkeys)
+                execute_effects(mut m, move effs, now_s)
+            }
+        }
+        .ClearHotkey(action) => {
+            let s = m.core.settings.clone()
+            s.hotkeys.set(action, .None)
+            m.core.hotkeys.mark_failed(action, false)
+            m.core.hotkeys.last_error = .None
+            let effs = m.core.apply_intent(.UpdateSettings(s))
+            execute_effects(mut m, move effs, now_s)
+        }
+        .RestoreDefaultHotkeys => {
+            let s = m.core.settings.clone()
+            s.hotkeys = reel_core.HotkeySet.defaults()
+            m.core.hotkeys.failed_actions.clear()
+            m.core.hotkeys.last_error = .None
+            let effs = m.core.apply_intent(.UpdateSettings(s))
+            execute_effects(mut m, move effs, now_s)
+        }
+    }
+}
+
+priv fn push_camera_update_to_recorder(m: AppModel) needs { reel_mac.Platform } {
+    let .Some(rh) = m.rt.recorder else { return }
+    let (nx, ny) = m.core.camera_placement.effective_origin()
+    let diam = camera_diameter_pt(m.core).to_f64()
+    let update = reel_mac.CameraOverlayUpdate {
+        norm_x: nx
+        norm_y: ny
+        size_px: diam * 2.0
+        shape: camera_shape_u32(m.core.settings.camera_shape)
+        visible: m.core.camera_overlay_visible
+    }
+    let _ = match try reel_mac.Platform.recorder_update_camera(rh, update) {
+        Ok(_) => true
+        Err(_) => false
+    }
+}
+
+priv fn handle_camera_msg(
+    mut m: AppModel,
+    move msg: reel_ui.CameraOverlayMsg,
+    now_s: f64,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, reel_mac.Platform } {
+    match move msg {
+        .ToggleShape => {
+            let next: reel_core.CameraShape = if m.core.settings.camera_shape == .Circle {
+                .RoundedSquare
+            } else {
+                .Circle
+            }
+            let effs = m.core.apply_intent(.UpdateCameraShape(next))
+            execute_effects(mut m, move effs, now_s)
+            push_camera_update_to_recorder(m)
+        }
+        .SetSize(preset) => {
+            let next_p = m.core.camera_placement.with_size_fraction(map_camera_size_to_core(preset).fraction())
+            let effs = m.core.apply_intent(.UpdateCameraPlacement(next_p))
+            execute_effects(mut m, move effs, now_s)
+            push_camera_update_to_recorder(m)
+        }
+        .CycleSize => {
+            let cur = project_camera_overlay(m.core, m.ui).size_preset
+            let next = cur.next()
+            let next_p = m.core.camera_placement.with_size_fraction(map_camera_size_to_core(next).fraction())
+            let effs = m.core.apply_intent(.UpdateCameraPlacement(next_p))
+            execute_effects(mut m, move effs, now_s)
+            push_camera_update_to_recorder(m)
+        }
+        .Hide => {
+            let effs = m.core.apply_intent(.CloseWindow(.CameraOverlay))
+            execute_effects(mut m, move effs, now_s)
+            push_camera_update_to_recorder(m)
+        }
+    }
+}
+
+priv fn handle_region_msg(
+    mut m: AppModel,
+    move msg: reel_ui.RegionOverlayMsg,
+    now_s: f64,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, reel_mac.Platform } {
+    match move msg {
+        .SelectAspect(aspect) => {
+            m.core.region_state.select_preset(map_region_aspect_to_core(aspect))
+        }
+        .Nudge { dx, dy } => {
+            let coarse = dx >= 10i32 || dx <= -10i32 || dy >= 10i32 || dy <= -10i32
+            if dx < 0i32 { let _ = m.core.region_state.nudge(.Left, coarse) }
+            if dx > 0i32 { let _ = m.core.region_state.nudge(.Right, coarse) }
+            // UI Y-down to Cocoa Y-up
+            if dy < 0i32 { let _ = m.core.region_state.nudge(.Up, coarse) }
+            if dy > 0i32 { let _ = m.core.region_state.nudge(.Down, coarse) }
+        }
+        .DragSelection { kind, x, y, .. } => {
+            let b = m.core.region_state.bounds
+            // Convert top-left UI coordinates into Cocoa bottom-left screen coordinates.
+            let pt = reel_core.ScreenPoint {
+                x: b.x + x.to_f64()
+                y: b.max_y() - y.to_f64()
+            }
+            match kind {
+                .Start => m.core.region_state.pointer_down(pt, 1u32, false)
+                .Move => m.core.region_state.pointer_drag(pt, false)
+                .End | .Cancel => m.core.region_state.pointer_up()
+            }
+        }
+        .ConfirmRecord => {
+            let effs = m.core.apply_intent(.CommitRegionSelection { now_s })
+            execute_effects(mut m, move effs, now_s)
+        }
+        .Cancel => {
+            let effs = m.core.apply_intent(.CancelPendingStart)
+            execute_effects(mut m, move effs, now_s)
+        }
+    }
+}
+
+priv fn persist_after_preview_edit(
+    mut m: AppModel,
+    preview_id: u64,
+    res: reel_core.PreviewEditResult,
+    now_s: f64,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, reel_mac.Platform } {
+    if !res.changed {
+        return
+    }
+    let .Some(idx) = m.core.preview_index(preview_id) else { return }
+    let path = m.core.previews[idx].file_path.clone()
+    let xattr = m.core.previews[idx].encoded_edits_xattr()
+    execute_effects(
+        mut m,
+        [
+            .PersistPreviewEdits { preview_id, file_path: path, xattr_json: xattr, debounce: res.debounce_save },
+            .SyncMenus,
+        ],
+        now_s,
+    )
+    refresh_preview_frame(mut m, preview_id)
+}
+
+priv fn handle_editor_timeline_msg(
+    mut m: AppModel,
+    preview_id: u64,
+    move tmsg: reel_ui.EditorTimelineMsg,
+    now_s: f64,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, reel_mac.Platform } {
+    let .Some(idx) = m.core.preview_index(preview_id) else { return }
+    match move tmsg {
+        .ScrubTo(source_t) => {
+            m.core.previews[idx].seek(source_t)
+            sync_preview_audio(m, preview_id, true)
+            refresh_preview_frame(mut m, preview_id)
+        }
+        .SelectClip(clip_id) => {
+            m.core.previews[idx].select(.Clip(clip_id))
+            m.ui.preview_popovers.insert(preview_id, .None)
+        }
+        .RestoreClip(clip_id) => {
+            let res = m.core.previews[idx].restore_clip(clip_id, now_s)
+            persist_after_preview_edit(mut m, preview_id, res, now_s)
+        }
+        .TrimDrag { edge, source_time_s, finished } => {
+            let res = m.core.previews[idx].trim(edge, source_time_s, now_s)
+            if finished {
+                let forced = reel_core.PreviewEditResult {
+                    changed: res.changed
+                    debounce_save: false
+                    cache_invalidated: res.cache_invalidated
+                }
+                persist_after_preview_edit(mut m, preview_id, forced, now_s)
+            } else {
+                persist_after_preview_edit(mut m, preview_id, res, now_s)
+            }
+        }
+        .SelectZoom(zid) => {
+            m.core.previews[idx].select(.ZoomScene(zid))
+            if m.core.previews[idx].timeline.zoom_scene(zid) is .Some(sc) {
+                let lead = reel_core.zoom_preview_lead_in_source_time(sc, m.core.previews[idx].timeline)
+                m.core.previews[idx].seek(lead)
+                refresh_preview_frame(mut m, preview_id)
+            }
+        }
+        .OpenZoomPopover(zid) => {
+            m.core.previews[idx].select(.ZoomScene(zid))
+            m.ui.preview_popovers.insert(preview_id, .ZoomSettings)
+        }
+        .CloseZoomPopover => {
+            m.ui.preview_popovers.insert(preview_id, .None)
+        }
+        .CreateZoomSpan { start_s, end_s } => {
+            let _ = m.ui.preview_draft_zoom.remove(preview_id)
+            if m.core.previews[idx].add_zoom(start_s, end_s, .None, reel_core.ZoomSettings.standard(), now_s) is .Some(_) {
+                let res = reel_core.PreviewEditResult { changed: true, debounce_save: false, cache_invalidated: true }
+                persist_after_preview_edit(mut m, preview_id, res, now_s)
+            }
+        }
+        .PreviewDraftZoom { start_s, end_s } => {
+            m.ui.preview_draft_zoom.insert(preview_id, (start_s, end_s))
+        }
+        .MoveZoomScene { id, offset_s } => {
+            let res = m.core.previews[idx].move_zoom(id, offset_s, now_s)
+            persist_after_preview_edit(mut m, preview_id, res, now_s)
+        }
+        .ResizeZoomScene { id, start_s, end_s } => {
+            let res = m.core.previews[idx].resize_zoom(id, start_s, end_s, now_s)
+            persist_after_preview_edit(mut m, preview_id, res, now_s)
+        }
+        .SetZoomScale(scale) => {
+            if m.core.previews[idx].selection is .ZoomScene(zid) {
+                if m.core.previews[idx].timeline.zoom_scene(zid) is .Some(sc) {
+                    let next_s = reel_core.ZoomSettings.new(scale, sc.speed)
+                    let res = m.core.previews[idx].set_zoom_settings(zid, next_s, now_s)
+                    persist_after_preview_edit(mut m, preview_id, res, now_s)
+                }
+            }
+        }
+        .SetZoomSpeed(speed) => {
+            if m.core.previews[idx].selection is .ZoomScene(zid) {
+                if m.core.previews[idx].timeline.zoom_scene(zid) is .Some(sc) {
+                    let next_s = reel_core.ZoomSettings.new(sc.scale, speed)
+                    let res = m.core.previews[idx].set_zoom_settings(zid, next_s, now_s)
+                    persist_after_preview_edit(mut m, preview_id, res, now_s)
+                }
+            }
+        }
+        .DeleteZoomScene(zid) => {
+            let res = m.core.previews[idx].remove_zoom(zid, now_s)
+            m.ui.preview_popovers.insert(preview_id, .None)
+            persist_after_preview_edit(mut m, preview_id, res, now_s)
+        }
+    }
+}
+
+priv fn handle_editor_msg(
+    mut m: AppModel,
+    preview_id: u64,
+    move msg: reel_ui.EditorMsg,
+    now_s: f64,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, reel_mac.Platform } {
+    let .Some(idx) = m.core.preview_index(preview_id) else { return }
+    match move msg {
+        .TogglePopover(pop) => {
+            let cur = m.ui.preview_popovers.lookup(preview_id) ?? .None
+            let next: reel_ui.EditorPopover = if cur == pop { .None } else { pop }
+            m.ui.preview_popovers.insert(preview_id, next)
+        }
+        .DismissOverlay => {
+            m.ui.preview_popovers.insert(preview_id, .None)
+            m.ui.preview_modals.insert(preview_id, .None)
+            m.core.previews[idx].confirm_trash = false
+        }
+        .OpenRecent(path) => {
+            m.ui.preview_popovers.insert(preview_id, .None)
+            if m.core.find_preview_by_path(path) is .Some(existing) {
+                let effs = m.core.apply_intent(.FocusWindow(.Preview(existing)))
+                execute_effects(mut m, move effs, now_s)
+            } else {
+                execute_effects(mut m, [.LoadAndOpenPreview { file_path: path }], now_s)
+            }
+        }
+        .OpenRecordingsFolder => {
+            m.ui.preview_popovers.insert(preview_id, .None)
+            let effs = m.core.apply_intent(.MenuCommand { action: .OpenRecordingsFolder, now_s })
+            execute_effects(mut m, move effs, now_s)
+        }
+        .ClearRecents => {
+            m.ui.preview_popovers.insert(preview_id, .None)
+            let effs = m.core.apply_intent(.MenuCommand { action: .ClearRecents, now_s })
+            execute_effects(mut m, move effs, now_s)
+        }
+        .CopyVideo => {
+            m.ui.preview_popovers.insert(preview_id, .None)
+            start_export_for_preview(mut m, preview_id, .EditedVideo, .PrepareCopy)
+        }
+        .CopyAsGif => {
+            m.ui.preview_popovers.insert(preview_id, .None)
+            start_export_for_preview(mut m, preview_id, .AnimatedGif, .PrepareGif)
+        }
+        .Share => {
+            m.ui.preview_popovers.insert(preview_id, .None)
+            start_export_for_preview(mut m, preview_id, .EditedVideo, .PrepareShare)
+        }
+        .Export(preset) => {
+            m.ui.preview_popovers.insert(preview_id, .None)
+            start_export_for_preview(mut m, preview_id, preset, .ExportFile)
+        }
+        .CancelExport => {
+            let _ = m.core.previews[idx].export_state.request_cancel()
+            execute_effects(mut m, [.CancelExport { preview_id }], now_s)
+        }
+        .ShowExportInFinder => {
+            if m.core.previews[idx].last_saved_path is .Some(sp) {
+                execute_effects(mut m, [.RevealInFinder { path: sp.clone() }], now_s)
+            }
+        }
+        .RevealOriginal => {
+            m.ui.preview_popovers.insert(preview_id, .None)
+            let path = m.core.previews[idx].file_path.clone()
+            execute_effects(mut m, [.RevealInFinder { path }], now_s)
+        }
+        .RequestMoveToTrash => {
+            m.ui.preview_popovers.insert(preview_id, .None)
+            m.core.previews[idx].confirm_trash = true
+            m.ui.preview_modals.insert(preview_id, .ConfirmTrash)
+        }
+        .ConfirmMoveToTrash => {
+            m.ui.preview_modals.insert(preview_id, .None)
+            let effs = m.core.apply_intent(.RequestTrashPreview { preview_id })
+            execute_effects(mut m, move effs, now_s)
+        }
+        .RequestRevertAll => {
+            m.ui.preview_popovers.insert(preview_id, .None)
+            m.ui.preview_modals.insert(preview_id, .ConfirmRevert)
+        }
+        .ConfirmRevertAll => {
+            m.ui.preview_modals.insert(preview_id, .None)
+            let res = m.core.previews[idx].revert_all(now_s)
+            persist_after_preview_edit(mut m, preview_id, res, now_s)
+        }
+        .ConfirmCloseAndCancelExport => {
+            m.ui.preview_modals.insert(preview_id, .None)
+            if m.core.pending_quit {
+                let effs = m.core.apply_intent(.ConfirmQuitExport { confirmed: true })
+                execute_effects(mut m, move effs, now_s)
+            } else {
+                let effs = m.core.apply_intent(.ConfirmClosePreviewExport { preview_id, confirmed: true })
+                execute_effects(mut m, move effs, now_s)
+            }
+        }
+        .DismissModal => {
+            m.ui.preview_modals.insert(preview_id, .None)
+            m.core.previews[idx].confirm_trash = false
+            if m.core.pending_export_close_preview_id == .Some(preview_id) {
+                let effs = m.core.apply_intent(.ConfirmClosePreviewExport { preview_id, confirmed: false })
+                execute_effects(mut m, move effs, now_s)
+            }
+            if m.core.pending_quit {
+                let effs = m.core.apply_intent(.ConfirmQuitExport { confirmed: false })
+                execute_effects(mut m, move effs, now_s)
+            }
+        }
+        .TogglePlayPause => {
+            m.core.previews[idx].toggle_play()
+            m.rt.last_playback_tick_s = now_s
+            sync_preview_audio(m, preview_id, true)
+            refresh_preview_frame(mut m, preview_id)
+        }
+        .ShuttleReverse => {
+            m.core.previews[idx].press_j()
+            m.rt.last_playback_tick_s = now_s
+            sync_preview_audio(m, preview_id, true)
+        }
+        .ShuttlePause => {
+            m.core.previews[idx].press_k()
+            sync_preview_audio(m, preview_id, false)
+        }
+        .ShuttleForward => {
+            m.core.previews[idx].press_l()
+            m.rt.last_playback_tick_s = now_s
+            sync_preview_audio(m, preview_id, true)
+        }
+        .SkipSeconds(sec) => {
+            m.core.previews[idx].skip_seconds(sec.to_f64())
+            sync_preview_audio(m, preview_id, true)
+            refresh_preview_frame(mut m, preview_id)
+        }
+        .StepFrame(frames) => {
+            m.core.previews[idx].step_frames(frames.to_i64())
+            sync_preview_audio(m, preview_id, true)
+            refresh_preview_frame(mut m, preview_id)
+        }
+        .SeekHome => {
+            m.core.previews[idx].jump_start()
+            sync_preview_audio(m, preview_id, true)
+            refresh_preview_frame(mut m, preview_id)
+        }
+        .SeekEnd => {
+            m.core.previews[idx].jump_end()
+            sync_preview_audio(m, preview_id, true)
+            refresh_preview_frame(mut m, preview_id)
+        }
+        .ToggleMute => {
+            let next = !m.core.previews[idx].muted
+            m.core.previews[idx].set_muted(next)
+            sync_preview_audio(m, preview_id, false)
+        }
+        .SetVolume(vol) => {
+            m.core.previews[idx].set_volume(vol.to_f64())
+            sync_preview_audio(m, preview_id, false)
+        }
+        .SplitAtPlayhead => {
+            let t = m.core.previews[idx].playhead_s
+            let res = m.core.previews[idx].split_at(t, now_s)
+            persist_after_preview_edit(mut m, preview_id, res, now_s)
+        }
+        .DeleteSelection => {
+            let sel = m.core.previews[idx].selection
+            let res = match sel {
+                .Clip(cid) => m.core.previews[idx].delete_clip(cid, now_s)
+                .ZoomScene(zid) => m.core.previews[idx].remove_zoom(zid, now_s)
+                .None => reel_core.PreviewEditResult { changed: false, debounce_save: false, cache_invalidated: false }
+            }
+            persist_after_preview_edit(mut m, preview_id, res, now_s)
+        }
+        .RestoreSelectedClip => {
+            if m.core.previews[idx].selection is .Clip(cid) {
+                let res = m.core.previews[idx].restore_clip(cid, now_s)
+                persist_after_preview_edit(mut m, preview_id, res, now_s)
+            }
+        }
+        .AddZoomAtPlayhead => {
+            let t = m.core.previews[idx].playhead_s
+            let tl = m.core.previews[idx].timeline
+            let gap_opt = reel_core.zoom_available_span(tl.zoom_scenes.view_of(), t, tl.source_duration_s)
+            if gap_opt is .Some((g0, g1)) {
+                let s0 = std.f64.max(g0, t)
+                let s1 = std.f64.min(g1, s0 + 2.0)
+                let start_s = if s1 - s0 < reel_core.ZOOM_MIN_DURATION_S {
+                    std.f64.max(g0, g1 - 2.0)
+                } else {
+                    s0
+                }
+                let end_s = std.f64.min(g1, start_s + 2.0)
+                if m.core.previews[idx].add_zoom(start_s, end_s, .None, reel_core.ZoomSettings.standard(), now_s) is .Some(_) {
+                    let res = reel_core.PreviewEditResult { changed: true, debounce_save: false, cache_invalidated: true }
+                    persist_after_preview_edit(mut m, preview_id, res, now_s)
+                }
+            }
+        }
+        .CleanOverlappingZooms => {
+            let res = m.core.previews[idx].clean_up_overlapping_zooms(now_s)
+            persist_after_preview_edit(mut m, preview_id, res, now_s)
+        }
+        .Undo => {
+            let res = m.core.previews[idx].undo()
+            persist_after_preview_edit(mut m, preview_id, res, now_s)
+        }
+        .Redo => {
+            let res = m.core.previews[idx].redo()
+            persist_after_preview_edit(mut m, preview_id, res, now_s)
+        }
+        .TrimInToPlayhead => {
+            let t = m.core.previews[idx].playhead_s
+            let res = m.core.previews[idx].trim(.Start, t, now_s)
+            persist_after_preview_edit(mut m, preview_id, res, now_s)
+        }
+        .TrimOutToPlayhead => {
+            let t = m.core.previews[idx].playhead_s
+            let res = m.core.previews[idx].trim(.End, t, now_s)
+            persist_after_preview_edit(mut m, preview_id, res, now_s)
+        }
+        .SetTimelineZoom(z) => {
+            m.core.previews[idx].set_timeline_zoom(z.to_f64())
+        }
+        .StepTimelineZoom(step) => {
+            let cur = m.core.previews[idx].timeline_zoom
+            let next = if step > 0i32 { cur * 1.25 } else { cur / 1.25 }
+            m.core.previews[idx].set_timeline_zoom(next)
+        }
+        .ResetTimelineZoom => {
+            m.core.previews[idx].set_timeline_zoom(reel_core.TIMELINE_MIN_MAGNIFICATION)
+        }
+        .SetZoomFocalPoint { id, x, y } => {
+            let res = m.core.previews[idx].set_zoom_focus(id, reel_core.UnitPoint2D.clamped(x, y), now_s)
+            persist_after_preview_edit(mut m, preview_id, res, now_s)
+        }
+        .NudgeZoomFocalPoint { id, dir } => {
+            if m.core.previews[idx].timeline.zoom_scene(id) is .Some(sc) {
+                let next_pt = reel_core.zoom_nudge_focal_point(sc.focal_point(), dir, reel_core.ZOOM_NUDGE_STEP)
+                let res = m.core.previews[idx].set_zoom_focus(id, next_pt, now_s)
+                persist_after_preview_edit(mut m, preview_id, res, now_s)
+            }
+        }
+        .Timeline(tmsg) => {
+            handle_editor_timeline_msg(mut m, preview_id, move tmsg, now_s)
+        }
+        .NewRecording => {
+            let effs = m.core.apply_intent(.OpenWindow(.Picker))
+            execute_effects(mut m, move effs, now_s)
+        }
+        .RecordAgainRepeat => {
+            m.ui.preview_popovers.insert(preview_id, .None)
+            let overrides = m.core.last_take_overrides
+            let effs = m.core.start_quick_record(overrides, now_s)
+            execute_effects(mut m, move effs, now_s)
+        }
+        .RecordAgainChangeTarget => {
+            m.ui.preview_popovers.insert(preview_id, .None)
+            let effs = m.core.apply_intent(.OpenWindow(.Picker))
+            execute_effects(mut m, move effs, now_s)
+        }
+        .DiscardAndRecordAgain => {
+            m.ui.preview_popovers.insert(preview_id, .None)
+            let effs = m.core.apply_intent(.RequestTrashPreview { preview_id })
+            execute_effects(mut m, move effs, now_s)
+            let overrides = m.core.last_take_overrides
+            let effs2 = m.core.start_quick_record(overrides, now_s)
+            execute_effects(mut m, move effs2, now_s)
+        }
+        .OpenSettings => {
+            let effs = m.core.apply_intent(.OpenWindow(.Settings))
+            execute_effects(mut m, move effs, now_s)
+        }
+        .Done => {
+            let effs = m.core.apply_intent(.RequestClosePreview { preview_id })
+            execute_effects(mut m, move effs, now_s)
+        }
+        .DismissToast => {
+            let _ = m.ui.preview_toasts.remove(preview_id)
+            m.core.previews[idx].status_error = .None
+        }
+    }
+}
+
+/// Unified message handler called by `ui.app.Runner` on every UI event, timer, or wake.
+pub fn handle_app_msg(
+    mut m: AppModel,
+    move msg: AppMsg,
+    mut cmds: ui.Cmds<AppMsg>,
+    now_s: f64,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, reel_mac.Platform } {
+    m.core.last_clock_s = now_s
+    match move msg {
+        .Welcome(wm) => handle_welcome_msg(mut m, move wm, now_s)
+        .About(am) => handle_about_msg(mut m, move am, now_s)
+        .Picker(pm) => handle_picker_msg(mut m, move pm, now_s)
+        .Settings(sm) => handle_settings_msg(mut m, move sm, now_s)
+        .Countdown(cm) => {
+            let effs = match cm {
+                .StartNow => m.core.apply_intent(.CountdownStartNow { now_s })
+                .Cancel => m.core.apply_intent(.CancelPendingStart)
+            }
+            execute_effects(mut m, move effs, now_s)
+        }
+        .CameraOverlay(cm) => handle_camera_msg(mut m, move cm, now_s)
+        .RegionOverlay(rm) => handle_region_msg(mut m, move rm, now_s)
+        .Editor { preview_id, msg: em } => handle_editor_msg(mut m, preview_id, move em, now_s)
+        .WindowClosed(win) => {
+            let effs = match win {
+                .Preview(pid) => m.core.apply_intent(.RequestClosePreview { preview_id: pid })
+                _ => m.core.apply_intent(.CloseWindow(win))
+            }
+            execute_effects(mut m, move effs, now_s)
+        }
+        .WindowChanged { win, width, height, focused } => {
+            if focused && m.core.is_window_open(win) && m.core.focused_window != .Some(win) {
+                let effs = m.core.apply_intent(.FocusWindow(win))
+                execute_effects(mut m, move effs, now_s)
+            }
+            match win {
+                .Preview(pid) => {
+                    m.ui.preview_viewport_w.insert(pid, width)
+                    m.ui.preview_viewport_h.insert(pid, height)
+                }
+                .RegionOverlay => {
+                    m.ui.region_viewport_w = width
+                    m.ui.region_viewport_h = height
+                }
+                _ => {}
+            }
+        }
+        .Hotkey(action) => {
+            let effs = m.core.apply_intent(.HotkeyTriggered { action, now_s })
+            execute_effects(mut m, move effs, now_s)
+        }
+        .RecordHotkeyKey { action, key_code, modifiers } => {
+            match reel_core.decide_hotkey_press(key_code, modifiers) {
+                .Cancel => {
+                    m.ui.settings_recording_hotkey = .None
+                    let effs = m.core.apply_intent(.ResumeHotkeys)
+                    execute_effects(mut m, move effs, now_s)
+                }
+                .PassThrough => {}
+                .Reject { reason } => {
+                    m.core.hotkeys.last_error = .Some(reason)
+                }
+                .Record(binding) => {
+                    let conflict = m.core.settings.hotkeys.find_conflict(action, binding)
+                    if conflict is .Some(other) {
+                        m.core.hotkeys.last_error = .Some(reel_core.hotkey_conflict_message(binding.display_string(), other))
+                    } else {
+                        let s = m.core.settings.clone()
+                        s.hotkeys.set(action, .Some(binding))
+                        m.core.hotkeys.last_error = .None
+                        m.ui.settings_recording_hotkey = .None
+                        let effs = m.core.apply_intent(.UpdateSettings(s))
+                        for e in move m.core.apply_intent(.ResumeHotkeys) {
+                            effs.push(move e)
+                        }
+                        execute_effects(mut m, move effs, now_s)
+                    }
+                }
+            }
+        }
+        .NativeWake => {
+            drain_platform_events(mut m, now_s)
+        }
+        .TickCountdown => {
+            if m.core.countdown is .Some(cm) {
+                let elapsed = std.f64.max(0.0, now_s - m.rt.countdown_tick_started_s)
+                if elapsed >= 1.0 {
+                    m.rt.countdown_tick_started_s = now_s
+                    let effs = m.core.apply_intent(.CountdownTick { now_s })
+                    execute_effects(mut m, move effs, now_s)
+                } else {
+                    let updated = cm.clone()
+                    updated.set_tick_elapsed(elapsed)
+                    m.core.countdown = .Some(updated)
+                }
+            }
+        }
+        .TickClock => {
+            if m.core.recorder.phase == .Recording || m.core.recorder.phase == .Paused {
+                let disp = m.core.status_item_display_state()
+                sync_status_item_diffed(mut m, disp, m.core.formatted_recording_elapsed())
+                sync_menus_diffed(mut m)
+            }
+        }
+        .TickDiskPoll => {
+            if m.core.recorder.phase == .Recording || m.core.recorder.phase == .Paused {
+                let dir = match m.core.active_take {
+                    .Some(t) => t.output_directory.clone()
+                    .None => m.core.settings.output_directory.clone()
+                }
+                let free_bytes = reel_mac.Platform.disk_free_bytes(dir)
+                m.ui.available_disk_bytes = free_bytes
+                if reel_core.check_disk_poll(free_bytes, m.rt.active_recording_bitrate) is .StopCleanly { reason } {
+                    m.core.banner_error = .Some("Recording stopped because ${reason}.")
+                    let effs = m.core.apply_intent(.RequestStopRecording { now_s })
+                    execute_effects(mut m, move effs, now_s)
+                }
+            }
+        }
+        .TickPermissionPoll => {
+            let screen_ok = reel_mac.Platform.perm_screen_preflight()
+            let mic = map_auth_status(reel_mac.Platform.perm_mic_status())
+            let cam = map_auth_status(reel_mac.Platform.perm_cam_status())
+            let allowed_in_settings = screen_ok || m.core.permissions.screen_allowed_in_settings
+            let outcome = m.core.permissions.refresh(
+                reel_core.ScreenAccessCheck { in_effect: screen_ok, allowed_in_settings },
+                mic,
+                cam,
+            )
+            if outcome.changed {
+                sync_menus_diffed(mut m)
+                if m.core.permissions.screen_recording == .Granted {
+                    execute_effects(mut m, [.RefreshSources], now_s)
+                }
+            }
+        }
+        .TickPlayback => {
+            let dt = if m.rt.last_playback_tick_s > 0.0 {
+                std.f64.clamp(now_s - m.rt.last_playback_tick_s, 0.001, 0.25)
+            } else {
+                0.033
+            }
+            m.rt.last_playback_tick_s = now_s
+            let to_refresh: Vec<u64> = []
+            for i in 0u64..m.core.previews.len() {
+                if m.core.previews[i].playing {
+                    let step = m.core.previews[i].step_playback(dt)
+                    let pid = m.core.previews[i].id
+                    to_refresh.push(pid)
+                    if step.did_skip_deleted || step.should_pause {
+                        sync_preview_audio(m, pid, step.did_skip_deleted)
+                    }
+                }
+            }
+            for pid in to_refresh {
+                refresh_preview_frame(mut m, pid)
+            }
+        }
+        .TickCameraFrame => {
+            if m.rt.camera is .Some(ch) {
+                if (try reel_mac.Platform.camera_copy_frame(ch)) is Ok(.Some(frame)) {
+                    m.rt.pending_camera_frame = .Some(move frame)
+                }
+            }
+        }
+        .TickEditSaveDebounce => {
+            flush_due_edit_saves(mut m, now_s)
+        }
+        .QuitRequested => {
+            let effs = m.core.apply_intent(.RequestQuit { now_s })
+            execute_effects(mut m, move effs, now_s)
+        }
+    }
+
+    if m.rt.pending_quit_runner {
+        cmds.quit()
+    }
+}
+
+// ============================================================================
+// Runner Host-Side Operations (Dock Policy, Hotkeys, Texture Uploads)
+// ============================================================================
+
+priv fn bgra_to_rgba(src: [u8]) -> Vec<u8> {
+    let n = src.len()
+    let out = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i + 3u64 < n {
+        out.push(src[i + 2u64])
+        out.push(src[i + 1u64])
+        out.push(src[i])
+        out.push(src[i + 3u64])
+        i += 4u64
+    }
+    out
+}
+
+priv fn upload_bgra_frame(
+    mut sh: ui.Window,
+    slot_raw: u32,
+    prev_id: ui.ImageId,
+    frame: reel_mac.ImageFrame,
+) -> ui.ImageId needs { ui.WindowHost } {
+    if frame.width == 0u32 || frame.height == 0u32 || frame.bytes.is_empty() {
+        return prev_id
+    }
+    let slot = ui.ExternalSlot { raw: slot_raw }
+    if sh.upload_external(slot, frame.bytes.view_of(), frame.width.to_u64(), frame.height.to_u64(), .Bgra8) {
+        return ui.ImageId.external(slot)
+    }
+    let rgba = bgra_to_rgba(frame.bytes.view_of())
+    let base_id = if prev_id.is_external() { ui.ImageId.none() } else { prev_id }
+    sh.replace_image(base_id, rgba.view_of(), frame.width.to_u64(), frame.height.to_u64())
+}
+
+/// Applies queued Runner / `ui.Window` side effects (Dock visibility, global hotkeys,
+/// camera/preview/thumbnail texture uploads, and quit) after a turn.
+pub fn flush_runner_ops(
+    mut r: ui.app.Runner<HostWin, AppMsg>,
+    mut m: AppModel,
+) needs { ui.WindowHost, reel_mac.Platform } {
+    // 1. Dock icon activation policy (Regular vs Accessory).
+    if std.mem.take(mut m.rt.pending_dock_visible) is .Some(visible) {
+        let _ = r.with_window(.Anchor, |mut sh| {
+            let _ = sh.set_dock_icon_visible(visible)
+        })
+    }
+
+    // 2. Global hotkey registration / suspension on the always-alive Anchor window.
+    if m.rt.pending_hotkeys_suspend {
+        m.rt.pending_hotkeys_suspend = false
+        let prev = std.mem.take(mut m.rt.registered_hotkeys)
+        let _ = r.with_window(.Anchor, |mut sh| {
+            for action in prev {
+                let _ = sh.unregister_hotkey(action.action_id())
+            }
+        })
+    } else if m.rt.pending_hotkeys_sync {
+        m.rt.pending_hotkeys_sync = false
+        let failed: Vec<reel_core.HotkeyAction> = []
+        let registered: Vec<reel_core.HotkeyAction> = []
+        let bindings = m.core.hotkeys.bindings
+        let prev = std.mem.take(mut m.rt.registered_hotkeys)
+        let did_run = r.with_window(.Anchor, |mut sh| {
+            for old_a in prev {
+                let _ = sh.unregister_hotkey(old_a.action_id())
+            }
+            for action in reel_core.HotkeyAction.all() {
+                if bindings.get(action) is .Some(b) {
+                    let ok = sh.register_hotkey(
+                        action.action_id(),
+                        b.key_code.to_u32(),
+                        hotkey_mods_to_ui_mods(b.modifiers),
+                    )
+                    if ok {
+                        registered.push(action)
+                    } else {
+                        failed.push(action)
+                    }
+                }
+            }
+        })
+        if did_run {
+            m.rt.registered_hotkeys = move registered
+            let changed = false
+            for action in reel_core.HotkeyAction.all() {
+                let is_fail = failed.contains(action)
+                if m.core.hotkeys.is_failed(action) != is_fail {
+                    m.core.hotkeys.mark_failed(action, is_fail)
+                    changed = true
+                }
+            }
+            if changed {
+                sync_menus_diffed(mut m)
+            }
+        }
+    }
+
+    // 3. Camera preview frame upload.
+    if std.mem.take(mut m.rt.pending_camera_frame) is .Some(frame) {
+        let prev = m.ui.camera_image
+        let next_id = prev
+        let uploaded = r.with_window(.Core(.CameraOverlay), |mut sh| {
+            next_id = upload_bgra_frame(mut sh, CAMERA_EXTERNAL_SLOT_RAW, prev, frame)
+        })
+        if uploaded {
+            m.ui.camera_image = next_id
+            r.invalidate(.Core(.CameraOverlay))
+        }
+    }
+
+    // 4. Preview editor video frame uploads.
+    let pframes = std.mem.take(mut m.rt.pending_preview_frames)
+    for (pid, frame) in move pframes {
+        let prev = m.ui.preview_frames.lookup(pid) ?? ui.ImageId.none()
+        let next_id = prev
+        let uploaded = r.with_window(.Core(.Preview(pid)), |mut sh| {
+            next_id = upload_bgra_frame(mut sh, PREVIEW_EXTERNAL_SLOT_RAW, prev, frame)
+        })
+        if uploaded {
+            m.ui.preview_frames.insert(pid, next_id)
+            r.invalidate(.Core(.Preview(pid)))
+        }
+    }
+
+    // 5. Picker display & window RGBA thumbnail uploads.
+    let dthumbs = std.mem.take(mut m.rt.pending_display_thumbs)
+    if !dthumbs.is_empty() {
+        let _ = r.with_window(.Core(.Picker), |mut sh| {
+            for (did, frame) in move dthumbs {
+                if frame.width > 0u32 && frame.height > 0u32 && !frame.bytes.is_empty() {
+                    let prev = m.ui.picker_display_thumbs.lookup(did) ?? ui.ImageId.none()
+                    let img = sh.replace_image(prev, frame.bytes.view_of(), frame.width.to_u64(), frame.height.to_u64())
+                    m.ui.picker_display_thumbs.insert(did, img)
+                }
+            }
+        })
+        r.invalidate(.Core(.Picker))
+    }
+
+    let wthumbs = std.mem.take(mut m.rt.pending_window_thumbs)
+    if !wthumbs.is_empty() {
+        let _ = r.with_window(.Core(.Picker), |mut sh| {
+            for (wid, frame) in move wthumbs {
+                if frame.width > 0u32 && frame.height > 0u32 && !frame.bytes.is_empty() {
+                    let prev = m.ui.picker_window_thumbs.lookup(wid) ?? ui.ImageId.none()
+                    let img = sh.replace_image(prev, frame.bytes.view_of(), frame.width.to_u64(), frame.height.to_u64())
+                    m.ui.picker_window_thumbs.insert(wid, img)
+                }
+            }
+        })
+        r.invalidate(.Core(.Picker))
+    }
+
+    // 6. Pending focus request.
+    let _ = std.mem.take(mut m.rt.pending_focus_window)
+
+    // 7. Runner quit request.
+    if m.rt.pending_quit_runner {
+        r.request_quit()
+    }
+}
+
+// ============================================================================
+// Live Event Loop Entry Point
+// ============================================================================
+
+/// Runs Reel's live multi-window macOS desktop event loop until explicit quit.
+pub fn run_reel_app() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, ui.WindowHost, reel_mac.Platform } {
+    let model = init_app_model()
+    let r = ui.app.Runner.open<HostWin, AppMsg>()
+    defer r.close()
+    r.set_quit_policy(.Explicit)
+    // Modest idle wait keeps NSStatusBar AppKit events responsive even with 0 visible windows.
+    r.set_idle_wait_ms(100u64)
+
+    while r.next(
+        mut model,
+        |s, mut sh| build_shell(s, mut sh),
+        |wid, s, mut v| draw_window(wid, s, mut v),
+        |mut s, move msg, mut cmds| {
+            let now_s = monotonic_now_s()
+            handle_app_msg(mut s, move msg, mut cmds, now_s)
+        },
+    ) {
+        let now_s = monotonic_now_s()
+        drain_platform_events(mut model, now_s)
+        flush_runner_ops(mut r, mut model)
+    }
+
+    flush_all_pending_edit_saves(mut model)
+    shutdown_runtime_handles(mut model)
+    0u8
+}
