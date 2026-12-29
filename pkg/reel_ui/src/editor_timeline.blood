@@ -1,0 +1,702 @@
+namespace reel_ui
+
+/// Per-clip thumbnail texture supplied to the post-recording filmstrip track.
+@derive(Copy, Eq)
+pub struct TimelineThumbItem {
+    pub clip_id: u64
+    pub image: ui.ImageId
+}
+
+/// View properties for the interactive Post-Recording timeline deck.
+pub struct EditorTimelineProps {
+    pub edit: reel_core.TimelineEdit
+    pub playhead_s: f64 = 0.0
+    pub selection: reel_core.TimelineSelection = .None
+    pub magnification: f64 = 1.0
+    pub viewport_w: f32 = 820.0
+    pub zoom_popover_open: bool = false
+    pub clip_thumbs: Vec<TimelineThumbItem> = []
+    pub draft_zoom_start_s: Option<f64> = .None
+    pub draft_zoom_end_s: Option<f64> = .None
+    pub hover_trim_edge: Option<reel_core.TrimEdge> = .None
+    pub theme: ThemePrefs = ThemePrefs {}
+}
+
+/// Interactive events emitted by the Post-Recording timeline deck.
+@derive(Copy, Eq)
+pub enum EditorTimelineMsg {
+    ScrubTo(f64)
+    SelectClip(u64)
+    RestoreClip(u64)
+    TrimDrag {
+        edge: reel_core.TrimEdge
+        source_time_s: f64
+        finished: bool
+    }
+    SelectZoom(u64)
+    OpenZoomPopover(u64)
+    CloseZoomPopover
+    CreateZoomSpan {
+        start_s: f64
+        end_s: f64
+    }
+    PreviewDraftZoom {
+        start_s: Option<f64>
+        end_s: Option<f64>
+    }
+    MoveZoomScene {
+        id: u64
+        offset_s: f64
+    }
+    ResizeZoomScene {
+        id: u64
+        start_s: f64
+        end_s: f64
+    }
+    SetZoomScale(f64)
+    SetZoomSpeed(reel_core.ZoomSpeed)
+    DeleteZoomScene(u64)
+}
+
+priv const RULER_H: f32 = 26.0
+priv const STRIP_H: f32 = 58.0
+priv const ZOOM_LANE_H: f32 = 32.0
+priv const TRIM_HIT_SLOP: f32 = 12.0
+priv const ZOOM_EDGE_HIT_SLOP: f32 = 8.0
+
+priv fn timeline_clip_at_x(scale: reel_core.TimelineScale, x: f64) -> Option<reel_core.TimelineScaleSegment> {
+    for seg in scale.segments {
+        if x >= seg.x && x <= seg.x + seg.width {
+            return .Some(seg)
+        }
+    }
+    .None
+}
+
+priv fn timeline_zoom_at_x(
+    scenes: [reel_core.ZoomScene],
+    scale: reel_core.TimelineScale,
+    x: f64,
+) -> Option<reel_core.ZoomScene> {
+    for s in scenes {
+        let sx = scale.time_to_x(s.start_s)
+        let ex = scale.time_to_x(s.end_s)
+        if x >= sx - 2.0 && x <= ex + 2.0 {
+            return .Some(s)
+        }
+    }
+    .None
+}
+
+priv fn canvas_stroke_rect(
+    mut c: ui.canvas.Ctx,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    stroke_w: f32,
+    ink: ui.Color,
+) {
+    if w <= 0.0 || h <= 0.0 { return }
+    let st = ui.canvas.StrokeStyle {
+        width: stroke_w
+        ink: ink
+        ..ui.canvas.StrokeStyle.plain(ink)
+    }
+    let tl = ui.canvas.Pt.new(x, y)
+    let tr = ui.canvas.Pt.new(x + w, y)
+    let br = ui.canvas.Pt.new(x + w, y + h)
+    let bl = ui.canvas.Pt.new(x, y + h)
+    c.line(tl, tr, st)
+    c.line(tr, br, st)
+    c.line(br, bl, st)
+    c.line(bl, tl, st)
+}
+
+priv fn draw_playhead_line(mut c: ui.canvas.Ctx, px: f32, top_y: f32, bottom_y: f32, coral: ui.Color) {
+    let shadow = ui.Color.srgb(12u8, 13u8, 18u8, 0.55)
+    let shadow_st = ui.canvas.StrokeStyle {
+        width: 4.0
+        ink: shadow
+        ..ui.canvas.StrokeStyle.plain(shadow)
+    }
+    let line_st = ui.canvas.StrokeStyle {
+        width: 2.0
+        ink: coral
+        ..ui.canvas.StrokeStyle.plain(coral)
+    }
+    c.line(ui.canvas.Pt.new(px, top_y), ui.canvas.Pt.new(px, bottom_y), shadow_st)
+    c.line(ui.canvas.Pt.new(px, top_y), ui.canvas.Pt.new(px, bottom_y), line_st)
+}
+
+priv fn draw_playhead_knob(mut c: ui.canvas.Ctx, px: f32, y_top: f32, coral: ui.Color) {
+    // Penthouse/shield knob matching docs/blood/reel.html `.needle:before`
+    let half_w: f32 = 6.5
+    let mid_y = y_top + 8.0
+    let tip_y = y_top + 14.0
+    canvas_fill_rect(mut c, px - half_w, y_top, half_w * 2.0, 8.0, coral)
+    c.tri_solid(
+        ui.canvas.Pt.new(px - half_w, mid_y),
+        ui.canvas.Pt.new(px + half_w, mid_y),
+        ui.canvas.Pt.new(px, tip_y),
+        coral,
+        0u32,
+    )
+}
+
+priv fn draw_trim_handle(
+    mut c: ui.canvas.Ctx,
+    x: f32,
+    h: f32,
+    highlighted: bool,
+    amber: ui.Color,
+    coral: ui.Color,
+    grip_ink: ui.Color,
+) {
+    let fill = if highlighted { coral } else { amber }
+    let w: f32 = 10.0
+    canvas_fill_rect(mut c, x - w * 0.5, 0.0, w, h, fill)
+    canvas_fill_rect(mut c, x - 1.5, h * 0.5 - 9.0, 3.0, 18.0, grip_ink)
+}
+
+priv fn zoom_speed_index(speed: reel_core.ZoomSpeed) -> u64 {
+    match speed {
+        .Fast => 0u64
+        .Normal => 1u64
+        .Slow => 2u64
+    }
+}
+
+priv fn zoom_speed_from_index(ix: u64) -> reel_core.ZoomSpeed {
+    match ix {
+        0u64 => .Fast
+        2u64 => .Slow
+        _ => .Normal
+    }
+}
+
+/// Draws the interactive Post-Recording timeline deck:
+/// ruler with ticks, filmstrip track (`TimelineScale` with compressed hatched deleted clips,
+/// yellow trim frame/handles, coral selection border, optional thumbnails),
+/// lavender zoom lane (drag empty space to add, click to select, second click opens popover),
+/// coral playhead needle with draggable knob, and Zoom Settings popover.
+pub fn draw_editor_timeline<Msg: std.Clone>(
+    props: EditorTimelineProps,
+    mut v: ui.View<Msg>,
+    wrap: EditorTimelineMsg -> Msg,
+) {
+    let t = Theme.from_prefs(props.theme)
+    let vw = std.num.max(props.viewport_w, 280.0)
+    let scale = reel_core.TimelineScale.new(props.edit, vw.to_f64(), props.magnification)
+    let content_w = std.num.max(scale.content_width.to_f32(), vw)
+    let playhead_x = std.num.clamp(scale.time_to_x(props.playhead_s).to_f32(), 0.0, content_w)
+
+    let first_kept_s = props.edit.first_kept_time_s() ?? 0.0
+    let last_kept_s = props.edit.last_kept_time_s() ?? props.edit.source_duration_s
+    let first_kept_x = scale.time_to_x(first_kept_s).to_f32()
+    let last_kept_x = scale.time_to_x(last_kept_s).to_f32()
+
+    let ruler_tick_s = reel_core.timeline_ruler_tick_interval(
+        props.edit.source_duration_s,
+        scale.content_width,
+    )
+    let dur_s = props.edit.source_duration_s
+
+    let deck_st = v.style(ui.Style {
+        bg: .Some(t.bar)
+        border_w: t.border_w
+        border: .Some(t.line)
+        radius: RADIUS_LG
+        pad: ui.Insets.xy(SPACE_3, SPACE_2)
+        ..ui.Style.plain()
+    })
+    let tick_txt_st = v.style(ui.Style.plain().with_color(t.dim).with_font(t.font_mono(10.0)))
+    let hint_txt_st = v.style(t.text_caption())
+
+    // Colors captured for canvas drawing closures
+    let ruler_bg = t.bar
+    let tick_major_ink = ui.Color.from_rgb(0x636574u32, 1.0)
+    let tick_minor_ink = ui.Color.from_rgb(0x41424eu32, 1.0)
+    let strip_bg = ui.Color.from_rgb(0x131419u32, 1.0)
+    let clip_kept_bg = ui.Color.from_rgb(0x23252eu32, 1.0)
+    let clip_kept_border = ui.Color.from_rgb(0xe8e7efu32, 1.0)
+    let clip_del_bg = ui.Color.from_rgb(0x181920u32, 1.0)
+    let clip_del_border = ui.Color.from_rgb(0x565760u32, 1.0)
+    let hatch_ink = ui.Color.from_rgb(0x090a0eu32, 0.72)
+    let frame_tick_ink = ui.Color.srgb(255u8, 255u8, 255u8, 0.08)
+    let trim_yellow = ui.Color.from_rgb(0xffd466u32, 1.0)
+    let trim_grip = ui.Color.from_rgb(0x2a2410u32, 1.0)
+    let coral = t.coral
+    let zoom_lane_bg = ui.Color.from_rgb(0x282732u32, 1.0)
+    let lav_fill = t.lavender_fill
+    let lav_border = t.lavender_border
+    let lav_grip = t.lavender
+    let amber = t.amber
+
+    let hover_start = props.hover_trim_edge == .Some(.Start)
+    let hover_end = props.hover_trim_edge == .Some(.End)
+    let segments = scale.segments.clone()
+    let zoom_scenes = props.edit.zoom_scenes.clone()
+    let deleted_clips = props.edit.deleted_clips()
+    let selection = props.selection
+    let draft_a = props.draft_zoom_start_s
+    let draft_b = props.draft_zoom_end_s
+
+    // Precompute scene visual positions & deleted overlap flags for canvas rendering
+    let scene_xs: Vec<f32> = []
+    let scene_ws: Vec<f32> = []
+    let scene_ids: Vec<u64> = []
+    let scene_overlaps: Vec<bool> = []
+    for s in zoom_scenes {
+        let sx = scale.time_to_x(s.start_s).to_f32()
+        let ex = scale.time_to_x(s.end_s).to_f32()
+        scene_xs.push(sx)
+        scene_ws.push(std.num.max(8.0, ex - sx))
+        scene_ids.push(s.id)
+        let ov = reel_core.zoom_deleted_overlap(s, deleted_clips.view_of()) != .None
+        scene_overlaps.push(ov)
+    }
+
+    let draft_rect_opt: Option<(f32, f32)> = match (draft_a, draft_b) {
+        (.Some(a), .Some(b)) => {
+            let lo = std.f64.min(a, b)
+            let hi = std.f64.max(a, b)
+            let x0 = scale.time_to_x(lo).to_f32()
+            let x1 = scale.time_to_x(hi).to_f32()
+            .Some((x0, std.num.max(2.0, x1 - x0)))
+        }
+        _ => .None
+    }
+
+    let pop_zoom_scene: Option<reel_core.ZoomScene> = if props.zoom_popover_open {
+        match props.selection {
+            .ZoomScene(id) => props.edit.zoom_scene(id)
+            _ => .None
+        }
+    } else {
+        .None
+    }
+    let pop_zoom_id: u64 = match pop_zoom_scene {
+        .Some(sc) => sc.id
+        .None => 0u64
+    }
+
+    v.col("timeline-deck", ui.Box { w: .Fill, h: .Hug, gap: SPACE_2, style: deck_st }) { mut v =>
+        v.scroll("timeline-scroll", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+            v.col("timeline-lanes", ui.Box { w: .Fixed { pt: content_w }, h: .Hug, gap: 5.0 }) { mut v =>
+                // 1. Ruler labels + tick canvas + playhead knob
+                v.col("timeline-ruler-wrap", ui.Box { w: .Fixed { pt: content_w }, h: .Hug, gap: 0.0 }) { mut v =>
+                    let tick_count_raw = if ruler_tick_s > 0.0 {
+                        std.f64.floor(dur_s / ruler_tick_s).to_u64()
+                    } else {
+                        0u64
+                    }
+                    let tick_count = if tick_count_raw > 24u64 { 24u64 } else { tick_count_raw }
+                    v.row(
+                        "ruler-labels",
+                        ui.Box { w: .Fixed { pt: content_w }, h: .Fixed { pt: 14.0 }, justify: .SpaceBetween, align: .Center },
+                    ) { mut v =>
+                        let label_steps = if tick_count > 8u64 { 8u64 } else if tick_count < 2u64 { 2u64 } else { tick_count }
+                        for i in 0u64..(label_steps + 1u64) {
+                            let t_s = dur_s * (i.to_f64() / label_steps.to_f64())
+                            let stamp = reel_core.format_timeline_time(t_s, false)
+                            v.text("tick-${i}", stamp, tick_txt_st)
+                        }
+                    }
+
+                    let scale_for_ruler_draw = scale.clone()
+                    let scale_for_ruler_drag = scale.clone()
+                    v.canvas_static("ruler-canvas", ui.Size.new(content_w, RULER_H - 10.0)) { mut c =>
+                        let rh = RULER_H - 10.0
+                        canvas_fill_rect(mut c, 0.0, 0.0, content_w, rh, ruler_bg)
+                        let major_st = ui.canvas.StrokeStyle {
+                            width: 1.0
+                            ink: tick_major_ink
+                            ..ui.canvas.StrokeStyle.plain(tick_major_ink)
+                        }
+                        let minor_st = ui.canvas.StrokeStyle {
+                            width: 1.0
+                            ink: tick_minor_ink
+                            ..ui.canvas.StrokeStyle.plain(tick_minor_ink)
+                        }
+                        let step = if ruler_tick_s > 0.0 { ruler_tick_s } else { 1.0 }
+                        let minor_step = step * 0.25
+                        let cur = 0.0
+                        let guard: u64 = 0u64
+                        while cur <= dur_s + 0.0001 && guard < 400u64 {
+                            let tx = scale_for_ruler_draw.time_to_x(cur).to_f32()
+                            let is_major = (guard % 4u64) == 0u64
+                            if is_major {
+                                c.line(ui.canvas.Pt.new(tx, rh - 8.0), ui.canvas.Pt.new(tx, rh), major_st)
+                            } else {
+                                c.line(ui.canvas.Pt.new(tx, rh - 4.0), ui.canvas.Pt.new(tx, rh), minor_st)
+                            }
+                            cur = cur + minor_step
+                            guard = guard + 1u64
+                        }
+                        // Draggable playhead knob + top stem
+                        draw_playhead_knob(mut c, playhead_x, 0.0, coral)
+                        draw_playhead_line(mut c, playhead_x, 10.0, rh, coral)
+                    }
+                    v.on_drag { ev =>
+                        let t_s = scale_for_ruler_drag.x_to_time(ev.x.to_f64())
+                        .Some(wrap(.ScrubTo(t_s)))
+                    }
+                    v.describe_label("Timeline ruler and playhead")
+                }
+
+                // 2. Filmstrip track with clips, optional thumbnails, yellow trim handles, playhead
+                let scale_for_strip_drag = scale.clone()
+                v.stack("timeline-strip-stack", ui.Box { w: .Fixed { pt: content_w }, h: .Fixed { pt: STRIP_H } }) { mut v =>
+                    // Optional per-clip thumbnail strip behind canvas chrome
+                    if !props.clip_thumbs.is_empty() {
+                        v.row("strip-thumbs", ui.Box { w: .Fixed { pt: content_w }, h: .Fixed { pt: STRIP_H }, gap: 0.0 }) { mut v =>
+                            for i in 0..segments.len() {
+                                let seg = segments[i]
+                                let seg_w = std.num.max(2.0, seg.width.to_f32())
+                                let matched_img: Option<ui.ImageId> = .None
+                                for th in props.clip_thumbs {
+                                    if th.clip_id == seg.clip_id && !th.image.is_none() {
+                                        matched_img = .Some(th.image)
+                                        break
+                                    }
+                                }
+                                if matched_img is .Some(img) {
+                                    v.image("clip-thumb-${seg.clip_id}", ui.Size.new(seg_w, STRIP_H), img)
+                                    v.decorative()
+                                } else {
+                                    v.spacer("clip-thumb-gap-${i}", .Fixed { pt: seg_w }, .Fixed { pt: STRIP_H })
+                                }
+                            }
+                        }
+                    }
+
+                    v.canvas_static("timeline-strip-canvas", ui.Size.new(content_w, STRIP_H)) { mut c =>
+                        canvas_fill_rect(mut c, 0.0, 0.0, content_w, STRIP_H, strip_bg)
+
+                        for seg in segments {
+                            let sx = seg.x.to_f32()
+                            let sw = std.num.max(1.0, seg.width.to_f32() - 1.0)
+                            let is_sel = selection == .Clip(seg.clip_id)
+
+                            if seg.deleted {
+                                // Compressed deleted clip with diagonal hatch pattern
+                                canvas_fill_rect(mut c, sx, 2.0, sw, STRIP_H - 4.0, clip_del_bg)
+                                let h_st = ui.canvas.StrokeStyle {
+                                    width: 2.0
+                                    ink: hatch_ink
+                                    ..ui.canvas.StrokeStyle.plain(hatch_ink)
+                                }
+                                let hx = sx - STRIP_H
+                                while hx < sx + sw + STRIP_H {
+                                    let x0 = std.num.clamp(hx, sx, sx + sw)
+                                    let x1 = std.num.clamp(hx + STRIP_H * 0.65, sx, sx + sw)
+                                    if x1 > x0 {
+                                        let t0 = (x0 - hx) / (STRIP_H * 0.65)
+                                        let t1 = (x1 - hx) / (STRIP_H * 0.65)
+                                        let y0 = 2.0 + t0 * (STRIP_H - 4.0)
+                                        let y1 = 2.0 + t1 * (STRIP_H - 4.0)
+                                        c.line(ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y1), h_st)
+                                    }
+                                    hx = hx + 9.0
+                                }
+                                let b_col = if is_sel { coral } else { clip_del_border }
+                                let b_w = if is_sel { 2.5 } else { 1.5 }
+                                canvas_stroke_rect(mut c, sx + 1.0, 2.0, sw - 2.0, STRIP_H - 4.0, b_w, b_col)
+                            } else {
+                                // Kept clip filmstrip frame cells
+                                canvas_fill_rect(mut c, sx, 2.0, sw, STRIP_H - 4.0, clip_kept_bg)
+                                let cell_st = ui.canvas.StrokeStyle {
+                                    width: 1.0
+                                    ink: frame_tick_ink
+                                    ..ui.canvas.StrokeStyle.plain(frame_tick_ink)
+                                }
+                                let fx = sx + 48.0
+                                while fx < sx + sw - 8.0 {
+                                    c.line(ui.canvas.Pt.new(fx, 4.0), ui.canvas.Pt.new(fx, STRIP_H - 4.0), cell_st)
+                                    fx = fx + 48.0
+                                }
+                                let b_col = if is_sel { coral } else { clip_kept_border }
+                                let b_w = if is_sel { 2.5 } else { 1.5 }
+                                canvas_stroke_rect(mut c, sx + 1.0, 2.0, sw - 2.0, STRIP_H - 4.0, b_w, b_col)
+                            }
+                        }
+
+                        // Yellow trim frame rails connecting left & right trim handles
+                        if last_kept_x > first_kept_x {
+                            let rail_st = ui.canvas.StrokeStyle {
+                                width: 2.0
+                                ink: trim_yellow
+                                ..ui.canvas.StrokeStyle.plain(trim_yellow)
+                            }
+                            c.line(ui.canvas.Pt.new(first_kept_x, 1.0), ui.canvas.Pt.new(last_kept_x, 1.0), rail_st)
+                            c.line(
+                                ui.canvas.Pt.new(first_kept_x, STRIP_H - 1.0),
+                                ui.canvas.Pt.new(last_kept_x, STRIP_H - 1.0),
+                                rail_st,
+                            )
+                        }
+                        draw_trim_handle(mut c, first_kept_x, STRIP_H, hover_start, trim_yellow, coral, trim_grip)
+                        draw_trim_handle(mut c, last_kept_x, STRIP_H, hover_end, trim_yellow, coral, trim_grip)
+
+                        // Coral playhead needle
+                        draw_playhead_line(mut c, playhead_x, 0.0, STRIP_H, coral)
+                    }
+                    v.on_drag { ev =>
+                        let dist_start = std.f32.abs(ev.start_x - first_kept_x)
+                        let dist_end = std.f32.abs(ev.start_x - last_kept_x)
+                        if dist_start <= TRIM_HIT_SLOP && dist_start <= dist_end {
+                            let t_s = scale_for_strip_drag.x_to_time(ev.x.to_f64())
+                            return .Some(wrap(.TrimDrag {
+                                edge: .Start
+                                source_time_s: t_s
+                                finished: ev.kind == .End
+                            }))
+                        }
+                        if dist_end <= TRIM_HIT_SLOP {
+                            let t_s = scale_for_strip_drag.x_to_time(ev.x.to_f64())
+                            return .Some(wrap(.TrimDrag {
+                                edge: .End
+                                source_time_s: t_s
+                                finished: ev.kind == .End
+                            }))
+                        }
+                        if ev.kind == .End && std.f32.abs(ev.dx) < 4.0 {
+                            if timeline_clip_at_x(scale_for_strip_drag, ev.x.to_f64()) is .Some(seg) {
+                                if seg.deleted {
+                                    return .Some(wrap(.RestoreClip(seg.clip_id)))
+                                }
+                                return .Some(wrap(.SelectClip(seg.clip_id)))
+                            }
+                        }
+                        let scrub_t = scale_for_strip_drag.x_to_time(ev.x.to_f64())
+                        .Some(wrap(.ScrubTo(scrub_t)))
+                    }
+                    v.describe_label("Filmstrip timeline track")
+                }
+
+                // 3. Lavender zoom lane
+                let scale_for_zoom_drag = scale.clone()
+                let scenes_for_zoom_drag = props.edit.zoom_scenes.clone()
+                let sel_for_zoom_drag = props.selection
+                v.canvas_static("timeline-zoom-canvas", ui.Size.new(content_w, ZOOM_LANE_H)) { mut c =>
+                    canvas_fill_rect(mut c, 0.0, 0.0, content_w, ZOOM_LANE_H, zoom_lane_bg)
+
+                    // Draft zoom preview while dragging empty space
+                    if draft_rect_opt is .Some((dx, dw)) {
+                        canvas_fill_rect(mut c, dx, 3.0, dw, ZOOM_LANE_H - 6.0, lav_fill.with_alpha(0.65))
+                        canvas_stroke_rect(mut c, dx, 3.0, dw, ZOOM_LANE_H - 6.0, 1.5, lav_grip)
+                    }
+
+                    // Existing lavender zoom spans
+                    for i in 0..scene_xs.len() {
+                        let sx = scene_xs[i]
+                        let sw = scene_ws[i]
+                        let sid = scene_ids[i]
+                        let is_sel = selection == .ZoomScene(sid)
+                        let overlaps = scene_overlaps[i]
+
+                        canvas_fill_rect(mut c, sx, 2.0, sw, ZOOM_LANE_H - 4.0, lav_fill)
+                        let border_col = if is_sel {
+                            coral
+                        } else if overlaps {
+                            amber
+                        } else {
+                            lav_border
+                        }
+                        let border_w = if is_sel { 2.0 } else { 1.0 }
+                        canvas_stroke_rect(mut c, sx + 0.5, 2.0, sw - 1.0, ZOOM_LANE_H - 4.0, border_w, border_col)
+
+                        // Left & right resize grip bars
+                        if sw >= 16.0 {
+                            canvas_fill_rect(mut c, sx + 4.0, 9.0, 2.0, ZOOM_LANE_H - 18.0, lav_grip)
+                            canvas_fill_rect(mut c, sx + sw - 6.0, 9.0, 2.0, ZOOM_LANE_H - 18.0, lav_grip)
+                        }
+                        // Overlap amber dot indicator
+                        if overlaps && sw >= 20.0 {
+                            canvas_fill_circle(mut c, sx + sw * 0.5, ZOOM_LANE_H * 0.5, 3.5, 10u32, amber)
+                        }
+                    }
+
+                    // Coral playhead needle continuation
+                    draw_playhead_line(mut c, playhead_x, 0.0, ZOOM_LANE_H, coral)
+                }
+                v.on_drag { ev =>
+                    if timeline_zoom_at_x(scenes_for_zoom_drag.view_of(), scale_for_zoom_drag, ev.start_x.to_f64()) is .Some(scene) {
+                        let sx = scale_for_zoom_drag.time_to_x(scene.start_s).to_f32()
+                        let ex = scale_for_zoom_drag.time_to_x(scene.end_s).to_f32()
+                        let near_left = std.f32.abs(ev.start_x - sx) <= ZOOM_EDGE_HIT_SLOP
+                        let near_right = std.f32.abs(ev.start_x - ex) <= ZOOM_EDGE_HIT_SLOP
+                        if ev.kind == .End && std.f32.abs(ev.dx) < 4.0 {
+                            if sel_for_zoom_drag == .ZoomScene(scene.id) {
+                                return .Some(wrap(.OpenZoomPopover(scene.id)))
+                            }
+                            return .Some(wrap(.SelectZoom(scene.id)))
+                        }
+                        if near_left {
+                            let new_start = scale_for_zoom_drag.x_to_time(ev.x.to_f64())
+                            return .Some(wrap(.ResizeZoomScene {
+                                id: scene.id
+                                start_s: new_start
+                                end_s: scene.end_s
+                            }))
+                        }
+                        if near_right {
+                            let new_end = scale_for_zoom_drag.x_to_time(ev.x.to_f64())
+                            return .Some(wrap(.ResizeZoomScene {
+                                id: scene.id
+                                start_s: scene.start_s
+                                end_s: new_end
+                            }))
+                        }
+                        let t0 = scale_for_zoom_drag.x_to_time(ev.start_x.to_f64())
+                        let t1 = scale_for_zoom_drag.x_to_time(ev.x.to_f64())
+                        return .Some(wrap(.MoveZoomScene {
+                            id: scene.id
+                            offset_s: t1 - t0
+                        }))
+                    }
+
+                    // Dragging empty space in the zoom lane adds a new zoom scene
+                    let a = scale_for_zoom_drag.x_to_time(ev.start_x.to_f64())
+                    let b = scale_for_zoom_drag.x_to_time(ev.x.to_f64())
+                    let lo = std.f64.min(a, b)
+                    let hi = std.f64.max(a, b)
+                    if ev.kind == .End {
+                        if hi - lo >= reel_core.ZOOM_MIN_DURATION_S {
+                            return .Some(wrap(.CreateZoomSpan { start_s: lo, end_s: hi }))
+                        }
+                        return .Some(wrap(.PreviewDraftZoom { start_s: .None, end_s: .None }))
+                    }
+                    .Some(wrap(.PreviewDraftZoom { start_s: .Some(lo), end_s: .Some(hi) }))
+                }
+                v.describe_label("Zoom lane — drag empty space to add a zoom scene")
+            }
+        }
+
+        // 4. Compact accessible chip strip for clips & zoom scenes (keyboard / VoiceOver access)
+        v.row("timeline-a11y-row", ui.Box { w: .Fill, h: .Hug, gap: SPACE_2, align: .Center }) { mut v =>
+            v.text("zoom-lane-hint", "Clips & Zooms:", hint_txt_st)
+            for i in 0..props.edit.clips.len() {
+                let c = props.edit.clips[i]
+                let is_sel = props.selection == .Clip(c.id)
+                let label = if c.deleted {
+                    "Restore clip ${i + 1}"
+                } else {
+                    "Clip ${i + 1}"
+                }
+                let chip_msg = if c.deleted {
+                    wrap(.RestoreClip(c.id))
+                } else {
+                    wrap(.SelectClip(c.id))
+                }
+                let chip_st = v.style(ui.Style {
+                    bg: .Some(if is_sel { t.coral_soft } else { t.control })
+                    hover_bg: .Some(t.control_hover)
+                    color: .Some(if c.deleted { t.amber } else if is_sel { t.coral } else { t.dim })
+                    border_w: 1.0
+                    border: .Some(if is_sel { t.coral } else { t.border_subtle })
+                    radius: RADIUS_SM
+                    pad: ui.Insets.xy(SPACE_2, 3.0)
+                    font: t.font_caption()
+                    ..ui.Style.plain()
+                })
+                v.button_box("clip-chip-${c.id}", label, .Hug, .Fixed { pt: 24.0 }, chip_st, move chip_msg)
+                v.describe_label(label)
+            }
+
+            for i in 0..props.edit.zoom_scenes.len() {
+                let z = props.edit.zoom_scenes[i]
+                let is_sel = props.selection == .ZoomScene(z.id)
+                let z_label = "Zoom ${i + 1} · ${z.settings().scale_label()}"
+                let z_msg = if is_sel {
+                    wrap(.OpenZoomPopover(z.id))
+                } else {
+                    wrap(.SelectZoom(z.id))
+                }
+                let z_st = v.style(ui.Style {
+                    bg: .Some(t.lavender_fill)
+                    hover_bg: .Some(t.lavender_border)
+                    color: .Some(t.lavender)
+                    border_w: if is_sel { 2.0 } else { 1.0 }
+                    border: .Some(if is_sel { t.coral } else { t.lavender_border })
+                    radius: RADIUS_SM
+                    pad: ui.Insets.xy(SPACE_2, 3.0)
+                    font: t.font_caption()
+                    ..ui.Style.plain()
+                })
+                v.button_box("zoom-chip-${z.id}", z_label, .Hug, .Fixed { pt: 24.0 }, z_st, move z_msg)
+                v.describe_label(z_label)
+            }
+        }
+
+        // 5. Zoom Settings popover (125–300% scale, Fast/Normal/Slow speed, Delete scene)
+        if pop_zoom_scene is .Some(scene) {
+            let pop_st = v.style(t.elevated_style().with_pad_all(SPACE_4))
+            let head_st = v.style(t.text_heading())
+            let mono_st = v.style(t.text_mono(13.0))
+            let body_st = v.style(t.text_body_semibold())
+            let dim_st = v.style(t.text_dim())
+            let scale_text = scene.settings().scale_label()
+
+            v.col("zoom-settings-popover", ui.Box { w: .Fixed { pt: 360.0 }, h: .Hug, gap: SPACE_3, style: pop_st }) { mut v =>
+                v.row("zpop-head", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.text("zpop-title", "Zoom Settings", head_st)
+                    v.describe_heading()
+                    v.text("zpop-scale-readout", scale_text, mono_st)
+                }
+
+                v.row("zpop-scale-row", ui.Box { w: .Fill, h: .Hug, gap: SPACE_3, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.text("zpop-scale-lbl", "Magnification", body_st)
+                    draw_slider(
+                        mut v,
+                        "zpop-scale-slider",
+                        "Zoom magnification",
+                        scene.scale.to_f32(),
+                        reel_core.ZOOM_MIN_SCALE.to_f32(),
+                        reel_core.ZOOM_MAX_SCALE.to_f32(),
+                        180.0,
+                        t,
+                    ) { val =>
+                        wrap(.SetZoomScale(val.to_f64()))
+                    }
+                }
+
+                v.row("zpop-speed-row", ui.Box { w: .Fill, h: .Hug, gap: SPACE_3, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.text("zpop-speed-lbl", "Transition speed", body_st)
+                    let sp_labels: [str; 3] = ["Fast", "Normal", "Slow"]
+                    draw_segmented_tabs(
+                        mut v,
+                        "zpop-speed-tabs",
+                        sp_labels,
+                        zoom_speed_index(scene.speed),
+                        t,
+                    ) { ix =>
+                        wrap(.SetZoomSpeed(zoom_speed_from_index(ix)))
+                    }
+                }
+
+                v.text("zpop-hint", "Drag the reticle on the preview frame to aim this zoom.", dim_st)
+
+                v.row("zpop-actions", ui.Box { w: .Fill, h: .Hug, gap: SPACE_2, justify: .SpaceBetween, align: .Center }) { mut v =>
+                    draw_danger_button(
+                        mut v,
+                        "zpop-delete",
+                        "Delete Zoom",
+                        false,
+                        t,
+                        wrap(.DeleteZoomScene(pop_zoom_id)),
+                    )
+                    draw_soft_button(
+                        mut v,
+                        "zpop-done",
+                        "Done",
+                        false,
+                        t,
+                        wrap(.CloseZoomPopover),
+                    )
+                }
+            }
+        }
+    }
+}
