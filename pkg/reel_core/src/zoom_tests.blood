@@ -1,0 +1,211 @@
+namespace reel_core
+
+priv fn zm_approx(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+test "zoom defaults, clamping, and UnitPoint2D validation" {
+    let std_cfg = ZoomSettings.standard()
+    assert zm_approx(std_cfg.scale, 1.5, 0.0001)
+    assert std_cfg.speed == .Normal
+    assert zm_approx(std_cfg.speed.duration_s(), 0.25, 0.0001)
+    assert std_cfg.scale_label() == "150%"
+
+    assert zm_approx(ZoomSettings.clamp_scale(0.5), 1.25, 0.0001)
+    assert zm_approx(ZoomSettings.clamp_scale(4.5), 3.0, 0.0001)
+    assert zm_approx(ZoomSettings.clamp_scale(std.f64.NAN), 1.5, 0.0001)
+
+    assert UnitPoint2D.new(-0.01, 0.5) is .None
+    assert UnitPoint2D.new(1.01, 0.5) is .None
+    assert UnitPoint2D.new(std.f64.NAN, 0.5) is .None
+    assert UnitPoint2D.new(0.0, 1.0) is .Some(_)
+}
+
+test "zoom non-overlapping invariants for add, resize, and move within neighbors" {
+    let .Some(edit) = TimelineEdit.new(10.0) else { assert false; return }
+    let first = edit.add_zoom_scene(0.5, 2.0, UnitPoint2D.center(), ZoomSettings.standard())?
+    let mid = edit.add_zoom_scene(4.0, 5.5, UnitPoint2D.center(), ZoomSettings.standard())?
+    let last = edit.add_zoom_scene(7.0, 8.5, UnitPoint2D.center(), ZoomSettings.standard())?
+
+    // Rejects < 0.25s
+    let too_short = try {
+        let _ = edit.add_zoom_scene(2.1, 2.3, UnitPoint2D.center(), ZoomSettings.standard())?
+        false
+    } catch {
+        ZoomEditError.InvalidSpan => true,
+        _ => false,
+    }
+    assert too_short
+
+    // Rejects overlap
+    let overlaps = try {
+        let _ = edit.add_zoom_scene(1.5, 3.0, UnitPoint2D.center(), ZoomSettings.standard())?
+        false
+    } catch {
+        ZoomEditError.OverlapsExistingScene => true,
+        _ => false,
+    }
+    assert overlaps
+
+    // Neighbor bounds
+    assert edit.zoom_scene_resize_bounds(first) == .Some((0.0, 4.0))
+    assert edit.zoom_scene_resize_bounds(mid) == .Some((2.0, 8.5 - 1.5))
+    assert edit.zoom_scene_resize_bounds(last) == .Some((5.5, 10.0))
+
+    // Clamped move keeps duration 1.5s and stops at neighbor edges
+    let .Some(right_span) = edit.clamped_moved_zoom_span(mid, 5.0) else { assert false; return }
+    assert zm_approx(right_span.0, 5.5, 0.0001)
+    assert zm_approx(right_span.1, 7.0, 0.0001)
+
+    let .Some(left_span) = edit.clamped_moved_zoom_span(mid, -5.0) else { assert false; return }
+    assert zm_approx(left_span.0, 2.0, 0.0001)
+    assert zm_approx(left_span.1, 3.5, 0.0001)
+    assert edit.move_zoom_scene(mid, -5.0)
+    let .Some(moved) = edit.zoom_scene(mid) else { assert false; return }
+    assert zm_approx(moved.start_s, 2.0, 0.0001)
+    assert zm_approx(moved.end_s, 3.5, 0.0001)
+}
+
+test "zoom easing curves for Fast, Normal, Slow and short-scene midpoint clamping" {
+    let focal = UnitPoint2D { x: 0.2, y: 0.8 }
+    let normal = ZoomScene.new(1u64, 1.0, 2.0, focal, ZoomSettings.standard())
+
+    assert zoom_transition_state(0.999, normal) is .None
+    let .Some(at_start) = zoom_transition_state(1.0, normal) else { assert false; return }
+    assert zm_approx(at_start.scale, 1.0, 0.0001)
+    let .Some(half_in) = zoom_transition_state(1.125, normal) else { assert false; return }
+    assert zm_approx(half_in.scale, 1.25, 0.0001)
+    let .Some(plateau) = zoom_transition_state(1.25, normal) else { assert false; return }
+    assert zm_approx(plateau.scale, 1.5, 0.0001)
+    let .Some(half_out) = zoom_transition_state(1.875, normal) else { assert false; return }
+    assert zm_approx(half_out.scale, 1.25, 0.0001)
+    assert zoom_transition_state(2.0, normal) is .None
+
+    // Fast 2.0x scene reaches 2.0x at +0.15s
+    let fast = ZoomScene.new(2u64, 1.0, 2.0, focal, ZoomSettings.new(2.0, .Fast))
+    let .Some(fast_mid) = zoom_transition_state(1.075, fast) else { assert false; return }
+    assert zm_approx(fast_mid.scale, 1.5, 0.0001)
+    let .Some(fast_full) = zoom_transition_state(1.15, fast) else { assert false; return }
+    assert zm_approx(fast_full.scale, 2.0, 0.0001)
+
+    // Short 0.25s Slow scene ramps up to full scale right at its midpoint (1.125s)
+    let short_slow = ZoomScene.new(3u64, 1.0, 1.25, focal, ZoomSettings.new(1.5, .Slow))
+    let .Some(peak) = zoom_transition_state(1.125, short_slow) else { assert false; return }
+    assert zm_approx(peak.scale, 1.5, 0.0001)
+}
+
+test "zoom crop rect clamps inside frame bounds and matches preview and export on kept footage" {
+    let .Some(center_crop) = zoom_crop_rect(300.0, 180.0, UnitPoint2D.center(), 1.5) else {
+        assert false
+        return
+    }
+    assert zm_approx(center_crop.x, 50.0, 0.0001)
+    assert zm_approx(center_crop.y, 30.0, 0.0001)
+    assert zm_approx(center_crop.width, 200.0, 0.0001)
+    assert zm_approx(center_crop.height, 120.0, 0.0001)
+
+    // Corner focal points pin crop inside [0, source]
+    let .Some(bl) = zoom_crop_rect(300.0, 180.0, UnitPoint2D { x: 0.0, y: 0.0 }, 1.5) else {
+        assert false
+        return
+    }
+    assert zm_approx(bl.x, 0.0, 0.0001)
+    assert zm_approx(bl.y, 0.0, 0.0001)
+
+    let .Some(tr) = zoom_crop_rect(300.0, 180.0, UnitPoint2D { x: 1.0, y: 1.0 }, 1.5) else {
+        assert false
+        return
+    }
+    assert zm_approx(tr.x, 100.0, 0.0001)
+    assert zm_approx(tr.y, 60.0, 0.0001)
+
+    // Preview vs Export match across a deleted middle cut [2..4]
+    let .Some(edit) = TimelineEdit.new(6.0) else { assert false; return }
+    let .Some(mid) = edit.split_clip(2.0) else { assert false; return }
+    assert edit.split_clip(4.0) is .Some(_)
+    assert edit.delete_clip(mid)
+    let _ = edit.add_zoom_scene(
+        1.0,
+        5.0,
+        UnitPoint2D { x: 0.2, y: 0.8 },
+        ZoomSettings.new(1.75, .Slow),
+    )?
+
+    let kept = edit.kept_ranges()
+    let schedule = zoom_compacted_schedule(kept.view_of(), edit.zoom_scenes.view_of())
+    assert schedule.len() == 2u64
+    // Render time 2.875 corresponds to source time 4.875
+    let .Some(preview_crop) = zoom_crop_at_source_time(edit.zoom_scenes.view_of(), 4.875, 1920.0, 1080.0) else {
+        assert false
+        return
+    }
+    let .Some(export_crop) = zoom_crop_at_render_time(schedule.view_of(), 2.875, 1920.0, 1080.0) else {
+        assert false
+        return
+    }
+    assert zm_approx(preview_crop.x, export_crop.x, 0.0001)
+    assert zm_approx(preview_crop.y, export_crop.y, 0.0001)
+    assert zm_approx(preview_crop.width, export_crop.width, 0.0001)
+    assert zm_approx(preview_crop.height, export_crop.height, 0.0001)
+}
+
+test "zoom lead-in preview start time steps 1.0s earlier on kept clock" {
+    let .Some(edit) = TimelineEdit.new(10.0) else { assert false; return }
+    let .Some(del_mid) = edit.split_clip(2.0) else { assert false; return }
+    assert edit.split_clip(5.0) is .Some(_)
+    assert edit.delete_clip(del_mid)
+    let zid = edit.add_zoom_scene(5.5, 7.0, UnitPoint2D.center(), ZoomSettings.standard())?
+    let .Some(scene) = edit.zoom_scene(zid) else { assert false; return }
+
+    // Scene starts at source 5.5 -> edited 2.5 -> minus 1.0s = edited 1.5 -> source 1.5!
+    let lead_in = zoom_preview_lead_in_source_time(scene, edit)
+    assert zm_approx(lead_in, 1.5, 0.0001)
+}
+
+test "zoom accessible directional focus nudge and drag mapping clamp cleanly" {
+    let start = UnitPoint2D { x: 0.98, y: 0.02 }
+    let nudged_right = zoom_nudge_focal_point(start, .Right, ZOOM_NUDGE_STEP)
+    assert zm_approx(nudged_right.x, 1.0, 0.0001)
+    let nudged_down = zoom_nudge_focal_point(start, .Down, ZOOM_NUDGE_STEP)
+    assert zm_approx(nudged_down.y, 0.0, 0.0001)
+    let nudged_up = zoom_nudge_focal_point(UnitPoint2D.center(), .Up, 0.1)
+    assert zm_approx(nudged_up.y, 0.6, 0.0001)
+    let nudged_left = zoom_nudge_focal_point(UnitPoint2D.center(), .Left, 0.1)
+    assert zm_approx(nudged_left.x, 0.4, 0.0001)
+
+    let rect = ZoomFocusRect { x: 100.0, y: 40.0, width: 400.0, height: 200.0 }
+    let .Some(dragged) = zoom_focal_point_from_drag(300.0, 90.0, rect) else {
+        assert false
+        return
+    }
+    assert zm_approx(dragged.x, 0.5, 0.0001)
+    assert zm_approx(dragged.y, 0.75, 0.0001)
+}
+
+test "zoom deleted-clip overlap detection and explicit cleanup helper" {
+    let .Some(edit) = TimelineEdit.new(10.0) else { assert false; return }
+    let kept_id = edit.add_zoom_scene(0.5, 1.5, UnitPoint2D.center(), ZoomSettings.standard())?
+    let partial_id = edit.add_zoom_scene(2.5, 5.0, UnitPoint2D.center(), ZoomSettings.standard())?
+    let full_id = edit.add_zoom_scene(5.5, 6.5, UnitPoint2D.center(), ZoomSettings.standard())?
+
+    let .Some(del_id) = edit.split_clip(4.0) else { assert false; return }
+    assert edit.split_clip(7.0) is .Some(_)
+    assert edit.delete_clip(del_id)
+
+    let .Some(ks) = edit.zoom_scene(kept_id) else { assert false; return }
+    let .Some(ps) = edit.zoom_scene(partial_id) else { assert false; return }
+    let .Some(fs) = edit.zoom_scene(full_id) else { assert false; return }
+
+    assert edit.deleted_clip_overlap(ks) == .None
+    assert edit.deleted_clip_overlap(ps) == .Partial
+    assert edit.deleted_clip_overlap(fs) == .Full
+    assert edit.zoom_scenes_overlapping_deleted().len() == 2u64
+
+    edit.clean_up_overlapping_zoom_scenes()
+    assert edit.zoom_scenes.len() == 2u64
+    let .Some(trimmed) = edit.zoom_scene(partial_id) else { assert false; return }
+    assert zm_approx(trimmed.start_s, 2.5, 0.0001)
+    assert zm_approx(trimmed.end_s, 4.0, 0.0001)
+    assert edit.zoom_scene(full_id) is .None
+    assert edit.zoom_scenes_overlapping_deleted().is_empty()
+}

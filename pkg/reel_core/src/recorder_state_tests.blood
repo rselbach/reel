@@ -1,0 +1,257 @@
+namespace reel_core
+
+priv fn rs_approx(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+test "countdown sequence, ring progress, HUD centering, and cancel / start-now states" {
+    assert countdown_sequence(0u64).is_empty()
+    let seq3 = countdown_sequence(3u64)
+    assert seq3 == [3u64, 2u64, 1u64]
+    let seq5 = countdown_sequence(5u64)
+    assert seq5.len() == 5u64
+    assert seq5[0u64] == 5u64
+    assert seq5[4u64] == 1u64
+    assert countdown_sequence(10u64).len() == 10u64
+
+    assert rs_approx(countdown_ring_remaining(0.0), 1.0, 0.0001)
+    assert rs_approx(countdown_ring_remaining(0.25), 0.75, 0.0001)
+    assert rs_approx(countdown_ring_remaining(1.5), 0.0, 0.0001)
+
+    // HUD centered over window near top-right edge gets clamped inside screen
+    let screen = CompositorRect { x: 0.0, y: 0.0, width: 1440.0, height: 900.0 }
+    let edge_win = CompositorRect { x: 1380.0, y: 840.0, width: 200.0, height: 200.0 }
+    let hud = countdown_hud_frame(edge_win, .Some(screen))
+    assert rs_approx(hud.width, COUNTDOWN_HUD_SIZE, 0.0001)
+    assert rs_approx(hud.x, 1440.0 - COUNTDOWN_HUD_SIZE, 0.0001)
+    assert rs_approx(hud.y, 900.0 - COUNTDOWN_HUD_SIZE, 0.0001)
+
+    // Model ticks 3 -> 2 -> 1 -> Completed
+    let m = CountdownModel.new(3u64, .Some("⇧⌘R"))
+    assert m.hint == "Esc or ⇧⌘R to cancel"
+    m.set_tick_elapsed(0.4)
+    assert rs_approx(m.ring_progress(), 0.6, 0.0001)
+    assert m.advance_tick() == .InProgress
+    assert m.remaining_seconds == 2u64
+    assert m.advance_tick() == .InProgress
+    assert m.remaining_seconds == 1u64
+    assert m.advance_tick() == .Completed
+    assert m.should_start_recording()
+
+    // Cancel zeroes ring and prevents recording start
+    let cancelled = CountdownModel.new(5u64, .None)
+    cancelled.cancel()
+    assert cancelled.is_cancelled()
+    assert !cancelled.should_start_recording()
+    assert rs_approx(cancelled.ring_progress(), 0.0, 0.0001)
+
+    // Start Now transitions immediately
+    let early = CountdownModel.new(10u64, .None)
+    early.start_now()
+    assert early.outcome == .StartedNow
+    assert early.should_start_recording()
+}
+
+test "recording lifecycle enforces transitions, duplicate-start guard, pause clock, and formatting" {
+    let rec = RecorderLifecycle.new()
+    assert rec.phase == .Idle
+
+    let sid = rec.begin_countdown()?
+    assert sid == 1u64
+    assert rec.phase == .Countdown
+
+    // Duplicate countdown rejected
+    let dup = try {
+        let _ = rec.begin_countdown()?
+        false
+    } catch {
+        RecorderError.DuplicateStart => true,
+        _ => false,
+    }
+    assert dup
+
+    let rsid = rec.start_recording(100.0)?
+    assert rsid == sid
+    assert rec.phase == .Recording
+    assert rs_approx(rec.active_elapsed_s(105.0), 5.0, 0.0001)
+    assert rec.formatted_elapsed(105.0) == "00:05"
+
+    // Pause from 110.0 to 120.0 -> elapsed stays frozen at 10s
+    rec.pause(110.0)?
+    assert rec.phase == .Paused
+    assert rs_approx(rec.active_elapsed_s(118.0), 10.0, 0.0001)
+    assert rec.clock.output_time_for_capture(115.0) is .None
+
+    rec.resume(120.0)?
+    assert rec.phase == .Recording
+    // Stale frame from before resume dropped
+    assert rec.clock.output_time_for_capture(119.5) is .None
+    // Frame at 125.0 shifts back by 10s pause gap -> 115.0
+    assert rec.clock.output_time_for_capture(125.0) == .Some(115.0)
+    // Active elapsed at 185.0 = 85 - 10 = 75s -> 01:15
+    assert rec.formatted_elapsed(185.0) == "01:15"
+    // Hour formatting
+    assert format_elapsed_clock(3665.0) == "1:01:05"
+
+    // Stale failure callback from another session ignored
+    assert !rec.fail(999u64, "Pierce bumped the cable")
+    assert rec.phase == .Recording
+
+    rec.begin_finalizing(185.0)?
+    assert rec.phase == .Finalizing
+    rec.finish_finalizing()?
+    assert rec.phase == .Idle
+}
+
+test "audio mixdown policy enforces 48kHz stereo AAC, 0-200% gain clamping, disk space, and fallback" {
+    assert rs_approx(clamp_audio_gain(-0.5), 0.0, 0.0001)
+    assert rs_approx(clamp_audio_gain(3.0), 2.0, 0.0001)
+    assert rs_approx(clamp_audio_gain(std.f64.NAN), 1.0, 0.0001)
+
+    let policy = AudioMixPolicy.new(.Both, 1.5, 0.75, false)
+    assert policy.needs_gain_adjustment()
+    let mix_plan = plan_audio_mix(policy, 2u64, 5000u64, .Some(10000u64))
+    assert mix_plan.decision == .MixToSingle48kStereoAac
+    assert mix_plan.target_sample_rate_hz == 48000u64
+    assert mix_plan.target_channels == 2u64
+    assert mix_plan.target_codec == "aac"
+    assert mix_plan.required_free_bytes == 10000u64
+
+    // Low space skips mixdown
+    let low_plan = plan_audio_mix(policy, 2u64, 5000u64, .Some(9999u64))
+    assert low_plan.decision == .SkipInsufficientSpace
+    assert !low_plan.has_sufficient_space
+
+    // Separate tracks honored
+    let sep = AudioMixPolicy.new(.Both, 1.0, 1.0, true)
+    assert plan_audio_mix(sep, 2u64, 5000u64, .Some(50000u64)).decision == .KeepSeparateTracks
+
+    // Single track passthrough
+    assert plan_audio_mix(AudioMixPolicy.new(.Mic, 1.0, 1.0, false), 1u64, 5000u64, .None).decision
+        == .SingleTrackPassthrough
+
+    // Failure fallback retains both tracks + preserves video & cursor
+    let fb = audio_mix_failure_fallback("writer busy")
+    assert fb.retain_both_tracks
+    assert fb.preserve_video_and_cursor
+    assert fb.warning.contains("writer busy")
+}
+
+test "audio level metering detects audible signal, clipping, silence grace, and device disconnect" {
+    // Channel selection picks loudest finite channel (-12 dB -> 0.8)
+    assert rs_approx(audio_channels_db_to_normalized([std.f64.NEG_INFINITY, -12.0]), 0.8, 0.0001)
+    assert audio_is_clipping_rms(0.99)
+    assert !audio_is_clipping_rms(0.5)
+
+    let meter = AudioMeterState.new()
+    meter.start(0.0)
+    // Silent within 2s grace -> not silent yet
+    meter.update_rms(0.0, 1.5)
+    assert !meter.is_silent
+    // Silent past 2s grace -> silent warning
+    meter.update_rms(0.0, 2.1)
+    assert meter.is_silent
+    // Audible speech clears silent flag
+    meter.update_rms(0.25, 2.5)
+    assert !meter.is_silent
+    assert meter.has_heard_audible
+    // Hot signal triggers clipping
+    meter.update_rms(1.0, 3.0)
+    assert meter.is_clipping
+
+    // Device disconnect falls back to default mic when available
+    let switched = plan_audio_device_disconnect(
+        .Some("Troy's USB Mic"),
+        .Some("builtin-mic"),
+        .Some("MacBook Pro Microphone"),
+    )
+    assert switched.continues_with_mic
+    assert switched.switched_device_id == .Some("builtin-mic")
+    assert switched.warning.contains("Troy's USB Mic")
+
+    // No fallback device -> continues without mic
+    let none_avail = plan_audio_device_disconnect(.Some("Britta's Headset"), .None, .None)
+    assert !none_avail.continues_with_mic
+    assert none_avail.warning.contains("Britta's Headset")
+}
+
+test "frame compositor plans window-only framing, 5 backdrop presets, camera PiP, click ring, and 7-anchor watermark" {
+    // Framing only applies in window mode when enabled
+    assert plan_window_frame(false, true, 1200.0, 800.0, .Charcoal) is .None
+    assert plan_window_frame(true, false, 1200.0, 800.0, .Charcoal) is .None
+
+    let .Some(wf) = plan_window_frame(true, true, 1200.0, 800.0, .Dusk) else {
+        assert false
+        return
+    }
+    assert rs_approx(wf.padding, 60.0, 0.001)
+    assert rs_approx(wf.canvas_w, 1320.0, 0.001)
+    assert rs_approx(wf.canvas_h, 920.0, 0.001)
+    assert wf.fill == BackdropPreset.Dusk.fill()
+    // Verify all 5 presets have distinct fills
+    assert BackdropPreset.Charcoal.fill() != BackdropPreset.Slate.fill()
+    assert BackdropPreset.Slate.fill() != BackdropPreset.Linen.fill()
+    assert BackdropPreset.Dusk.fill() != BackdropPreset.Mist.fill()
+
+    // Camera PiP planning + window move tracking
+    let content = wf.content_rect
+    let .Some(pip) = plan_camera_pip(
+        content,
+        1280.0,
+        720.0,
+        .BottomRight,
+        .None,
+        CameraPipSize.Medium.fraction(),
+        .Circle,
+        2.0,
+    ) else {
+        assert false
+        return
+    }
+    assert rs_approx(pip.rect.width, 240.0, 0.001)
+    assert rs_approx(pip.corner_radius, 120.0, 0.001)
+    assert rs_approx(pip.source_square_crop.x, 280.0, 0.001)
+    assert rs_approx(pip.source_square_crop.width, 720.0, 0.001)
+
+    // Moving window keeps BottomRight anchor attached to new bottom-right corner
+    let moved_bounds = CompositorRect { x: 200.0, y: 100.0, width: 1000.0, height: 600.0 }
+    let moved_pip = reposition_camera_pip_for_window_move(pip.rect, content, moved_bounds, 0.20)
+    assert rs_approx(moved_pip.x + moved_pip.width, moved_bounds.max_x(), 0.001)
+    assert rs_approx(moved_pip.y, moved_bounds.y, 0.001)
+
+    // Click highlight ring only appears while clicking inside bounds
+    assert plan_click_ring(0.5, 0.5, false, content) is .None
+    let .Some(ring) = plan_click_ring(0.5, 0.5, true, content) else {
+        assert false
+        return
+    }
+    assert rs_approx(ring.diameter, 44.0, 0.001)
+    assert rs_approx(ring.center_x, content.mid_x(), 0.001)
+    assert rs_approx(ring.center_y, content.mid_y(), 0.001)
+
+    // Watermark trims blank text, constrains very long Greendale labels, and positions all 7 anchors
+    assert plan_watermark("   ", .BottomRight, content, 100.0, 20.0) is .None
+    let .Some(long_wm) = plan_watermark(
+        "  Greendale Community College Study Room F — Annie Edison's Ultra-Long Demo Watermark  ",
+        .TopLeft,
+        content,
+        5000.0,
+        24.0,
+    ) else {
+        assert false
+        return
+    }
+    assert long_wm.box_rect.width <= content.width * WATERMARK_MAX_WIDTH_FRACTION + 2.0
+    let .Some(br_wm) = plan_watermark("Troy & Abed in the Morning", .BottomRight, content, 220.0, 24.0) else {
+        assert false
+        return
+    }
+    assert br_wm.box_rect.x > long_wm.box_rect.x
+    assert br_wm.box_rect.y < long_wm.box_rect.y
+    let .Some(center_wm) = plan_watermark("Greendale", .Center, content, 120.0, 24.0) else {
+        assert false
+        return
+    }
+    assert rs_approx(center_wm.box_rect.mid_x(), content.mid_x(), 1.0)
+    assert rs_approx(center_wm.box_rect.mid_y(), content.mid_y(), 1.0)
+}

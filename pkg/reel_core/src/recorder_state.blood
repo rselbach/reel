@@ -1,0 +1,1295 @@
+namespace reel_core
+
+// ============================================================================
+// 1. Countdown sequence & ring progress math
+// ============================================================================
+
+/// Side length (points) of the square non-activating countdown HUD.
+pub const COUNTDOWN_HUD_SIZE: f64 = 184.0
+
+/// A 2D rectangle (bottom-left origin) used for HUD, window, and compositor layout.
+@derive(Copy, Eq, Show)
+pub struct CompositorRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+pub fn CompositorRect.mid_x(r: CompositorRect) -> f64 {
+    r.x + r.width / 2.0
+}
+
+pub fn CompositorRect.mid_y(r: CompositorRect) -> f64 {
+    r.y + r.height / 2.0
+}
+
+pub fn CompositorRect.max_x(r: CompositorRect) -> f64 {
+    r.x + r.width
+}
+
+pub fn CompositorRect.max_y(r: CompositorRect) -> f64 {
+    r.y + r.height
+}
+
+pub fn CompositorRect.contains_point(r: CompositorRect, px: f64, py: f64) -> bool {
+    px >= r.x && px <= r.max_x() && py >= r.y && py <= r.max_y()
+}
+
+pub fn CompositorRect.overlap_area(a: CompositorRect, b: CompositorRect) -> f64 {
+    let ox = std.f64.min(a.max_x(), b.max_x()) - std.f64.max(a.x, b.x)
+    let oy = std.f64.min(a.max_y(), b.max_y()) - std.f64.max(a.y, b.y)
+    if ox > 0.0 && oy > 0.0 { ox * oy } else { 0.0 }
+}
+
+/// Generates the descending countdown sequence (`3 -> [3,2,1]`, `5 -> [5..1]`, `10 -> [10..1]`, `0 -> []`).
+pub fn countdown_sequence(duration_s: u64) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(duration_s)
+    let cur = duration_s
+    while cur > 0u64 {
+        out.push(cur)
+        cur = cur - 1u64
+    }
+    out
+}
+
+/// Fraction of the ring remaining during a 1-second tick (`1.0` at tick start, `0.0` at tick end).
+pub fn countdown_ring_remaining(seconds_into_tick: f64) -> f64 {
+    if !std.f64.is_finite(seconds_into_tick) {
+        return 0.0
+    }
+    std.f64.min(1.0, std.f64.max(0.0, 1.0 - seconds_into_tick))
+}
+
+/// Centers the 184x184 countdown HUD over `reference`, clamping inside `screen` when provided.
+pub fn countdown_hud_frame(
+    reference: CompositorRect,
+    screen: Option<CompositorRect>,
+) -> CompositorRect {
+    let x = reference.mid_x() - COUNTDOWN_HUD_SIZE / 2.0
+    let y = reference.mid_y() - COUNTDOWN_HUD_SIZE / 2.0
+    if screen is .Some(sc) {
+        let max_x = std.f64.max(sc.x, sc.max_x() - COUNTDOWN_HUD_SIZE)
+        let max_y = std.f64.max(sc.y, sc.max_y() - COUNTDOWN_HUD_SIZE)
+        x = std.f64.min(std.f64.max(x, sc.x), max_x)
+        y = std.f64.min(std.f64.max(y, sc.y), max_y)
+    }
+    CompositorRect {
+        x,
+        y,
+        width: COUNTDOWN_HUD_SIZE,
+        height: COUNTDOWN_HUD_SIZE,
+    }
+}
+
+/// Picks the display containing `reference`'s center, falling back to largest overlap then primary.
+pub fn countdown_containing_screen(
+    reference: CompositorRect,
+    screens: [CompositorRect],
+) -> Option<CompositorRect> {
+    if screens.is_empty() {
+        return .None
+    }
+    let cx = reference.mid_x()
+    let cy = reference.mid_y()
+    for sc in screens {
+        if sc.contains_point(cx, cy) {
+            return .Some(sc)
+        }
+    }
+    let best: Option<CompositorRect> = .None
+    let best_area = 0.0
+    for sc in screens {
+        let area = CompositorRect.overlap_area(sc, reference)
+        if area > best_area {
+            best_area = area
+            best = .Some(sc)
+        }
+    }
+    if best_area > 0.0 {
+        return best
+    }
+    .Some(screens[0u64])
+}
+
+pub fn countdown_action_hint(shortcut: Option<str>) -> str {
+    match shortcut {
+        .Some(s) if !s.is_empty() => "Esc or ${s} to cancel",
+        _ => "Esc to cancel",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum CountdownOutcome {
+    InProgress,
+    Completed,
+    StartedNow,
+    Cancelled,
+}
+
+/// Stateful countdown HUD model driving tick advancement, ring progress, Start Now, and Cancel.
+@derive(Eq, Show)
+pub struct CountdownModel {
+    pub total_seconds: u64,
+    pub remaining_seconds: u64,
+    pub elapsed_in_tick_s: f64,
+    pub outcome: CountdownOutcome,
+    pub hint: str,
+}
+
+pub fn CountdownModel.new(duration_s: u64, shortcut: Option<str>) -> CountdownModel {
+    let outcome: CountdownOutcome = if duration_s == 0u64 { .Completed } else { .InProgress }
+    CountdownModel {
+        total_seconds: duration_s,
+        remaining_seconds: duration_s,
+        elapsed_in_tick_s: 0.0,
+        outcome,
+        hint: countdown_action_hint(shortcut),
+    }
+}
+
+pub fn CountdownModel.is_cancelled(m: CountdownModel) -> bool {
+    m.outcome == .Cancelled
+}
+
+pub fn CountdownModel.should_start_recording(m: CountdownModel) -> bool {
+    m.outcome == .Completed || m.outcome == .StartedNow
+}
+
+pub fn CountdownModel.set_tick_elapsed(mut m: CountdownModel, seconds_into_tick: f64) {
+    if m.outcome != .InProgress {
+        return
+    }
+    m.elapsed_in_tick_s = if std.f64.is_finite(seconds_into_tick) {
+        std.f64.max(0.0, seconds_into_tick)
+    } else {
+        0.0
+    }
+}
+
+pub fn CountdownModel.ring_progress(m: CountdownModel) -> f64 {
+    if m.outcome != .InProgress {
+        return 0.0
+    }
+    countdown_ring_remaining(m.elapsed_in_tick_s)
+}
+
+pub fn CountdownModel.advance_tick(mut m: CountdownModel) -> CountdownOutcome {
+    if m.outcome != .InProgress {
+        return m.outcome
+    }
+    m.elapsed_in_tick_s = 0.0
+    if m.remaining_seconds <= 1u64 {
+        m.remaining_seconds = 0u64
+        m.outcome = .Completed
+    } else {
+        m.remaining_seconds = m.remaining_seconds - 1u64
+    }
+    m.outcome
+}
+
+pub fn CountdownModel.start_now(mut m: CountdownModel) {
+    if m.outcome == .InProgress {
+        m.remaining_seconds = 0u64
+        m.outcome = .StartedNow
+    }
+}
+
+pub fn CountdownModel.cancel(mut m: CountdownModel) {
+    if m.outcome == .InProgress {
+        m.outcome = .Cancelled
+    }
+}
+
+// ============================================================================
+// 2. Recording lifecycle state machine & active elapsed clock
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum RecorderPhase {
+    Idle,
+    Countdown,
+    Recording,
+    Paused,
+    Finalizing,
+    Error,
+}
+
+@derive(Copy, Eq, Show)
+pub enum RecorderError {
+    DuplicateStart,
+    InvalidTransition,
+    NotRecording,
+    NotPaused,
+    InvalidTimestamp,
+}
+
+/// Tracks pause/resume boundaries so paused time is excluded from output samples and elapsed UI.
+@derive(Eq, Show)
+pub struct PauseClock {
+    pub started_at_s: Option<f64>,
+    pub paused_at_s: Option<f64>,
+    pub resumed_at_s: Option<f64>,
+    pub accumulated_pause_s: f64,
+    pub intervals: Vec<PauseInterval>,
+}
+
+pub fn PauseClock.new() -> PauseClock {
+    PauseClock {
+        started_at_s: .None,
+        paused_at_s: .None,
+        resumed_at_s: .None,
+        accumulated_pause_s: 0.0,
+        intervals: Vec.new<PauseInterval>(),
+    }
+}
+
+pub fn PauseClock.start(mut c: PauseClock, now_s: f64) -> bool {
+    if !std.f64.is_finite(now_s) {
+        return false
+    }
+    c.started_at_s = .Some(now_s)
+    c.paused_at_s = .None
+    c.resumed_at_s = .None
+    c.accumulated_pause_s = 0.0
+    c.intervals.clear()
+    true
+}
+
+pub fn PauseClock.pause(mut c: PauseClock, now_s: f64) -> bool {
+    if !std.f64.is_finite(now_s) || c.paused_at_s is .Some(_) {
+        return false
+    }
+    c.paused_at_s = .Some(now_s)
+    true
+}
+
+pub fn PauseClock.resume(mut c: PauseClock, now_s: f64) -> bool {
+    if !std.f64.is_finite(now_s) {
+        return false
+    }
+    let .Some(pa) = c.paused_at_s else { return false }
+    let gap = std.f64.max(0.0, now_s - pa)
+    c.accumulated_pause_s = c.accumulated_pause_s + gap
+    if gap > 0.0 {
+        c.intervals.push(PauseInterval { start_s: pa, end_s: now_s })
+    }
+    c.paused_at_s = .None
+    c.resumed_at_s = .Some(now_s)
+    true
+}
+
+/// Maps a raw capture timestamp onto the unpaused output timeline, dropping paused or stale frames.
+pub fn PauseClock.output_time_for_capture(c: PauseClock, capture_s: f64) -> Option<f64> {
+    if !std.f64.is_finite(capture_s) {
+        return .None
+    }
+    if c.paused_at_s is .Some(pa) {
+        if capture_s >= pa {
+            return .None
+        }
+    }
+    if c.resumed_at_s is .Some(ra) {
+        if capture_s < ra {
+            return .None
+        }
+    }
+    .Some(capture_s - c.accumulated_pause_s)
+}
+
+/// Active recording elapsed time in seconds, frozen while paused.
+pub fn PauseClock.active_elapsed_s(c: PauseClock, now_s: f64) -> f64 {
+    let .Some(started) = c.started_at_s else { return 0.0 }
+    if !std.f64.is_finite(now_s) {
+        return 0.0
+    }
+    let effective_now = match c.paused_at_s {
+        .Some(pa) => pa,
+        .None => now_s,
+    }
+    std.f64.max(0.0, effective_now - started - c.accumulated_pause_s)
+}
+
+/// Formats active elapsed recording time in tabular `MM:SS` (< 1 hour) or `H:MM:SS` (>= 1 hour).
+pub fn format_elapsed_clock(elapsed_s: f64) -> str {
+    let secs_total = if std.f64.is_finite(elapsed_s) && elapsed_s > 0.0 {
+        std.f64.floor(elapsed_s).to_u64()
+    } else {
+        0u64
+    }
+    let hours = secs_total / 3600u64
+    let mins = (secs_total % 3600u64) / 60u64
+    let secs = secs_total % 60u64
+    let mm = if mins < 10u64 { "0${mins}" } else { "${mins}" }
+    let ss = if secs < 10u64 { "0${secs}" } else { "${secs}" }
+    if hours > 0u64 {
+        "${hours}:${mm}:${ss}"
+    } else {
+        "${mm}:${ss}"
+    }
+}
+
+/// Complete recording lifecycle state machine with duplicate-start and stale-session guards.
+@derive(Eq, Show)
+pub struct RecorderLifecycle {
+    pub phase: RecorderPhase,
+    pub session_id: u64,
+    pub clock: PauseClock,
+    pub final_elapsed_s: f64,
+    pub error_message: Option<str>,
+    pub warning_message: Option<str>,
+}
+
+pub fn RecorderLifecycle.new() -> RecorderLifecycle {
+    RecorderLifecycle {
+        phase: .Idle,
+        session_id: 0u64,
+        clock: PauseClock.new(),
+        final_elapsed_s: 0.0,
+        error_message: .None,
+        warning_message: .None,
+    }
+}
+
+pub fn RecorderLifecycle.is_busy(r: RecorderLifecycle) -> bool {
+    r.phase == .Countdown || r.phase == .Recording || r.phase == .Paused || r.phase == .Finalizing
+}
+
+pub fn RecorderLifecycle.begin_countdown(mut r: RecorderLifecycle) -> u64 fails { RecorderError } {
+    if r.is_busy() {
+        fail .DuplicateStart
+    }
+    r.session_id = r.session_id + 1u64
+    r.phase = .Countdown
+    r.clock = PauseClock.new()
+    r.final_elapsed_s = 0.0
+    r.error_message = .None
+    r.warning_message = .None
+    r.session_id
+}
+
+pub fn RecorderLifecycle.cancel_countdown(mut r: RecorderLifecycle) fails { RecorderError } {
+    if r.phase != .Countdown {
+        fail .InvalidTransition
+    }
+    r.phase = .Idle
+}
+
+pub fn RecorderLifecycle.start_recording(
+    mut r: RecorderLifecycle,
+    now_s: f64,
+) -> u64 fails { RecorderError } {
+    if !std.f64.is_finite(now_s) {
+        fail .InvalidTimestamp
+    }
+    match r.phase {
+        .Idle | .Error => {
+            r.session_id = r.session_id + 1u64
+        },
+        .Countdown => {},
+        .Recording | .Paused | .Finalizing => fail .DuplicateStart,
+    }
+    let _ = r.clock.start(now_s)
+    r.final_elapsed_s = 0.0
+    r.error_message = .None
+    r.phase = .Recording
+    r.session_id
+}
+
+pub fn RecorderLifecycle.pause(mut r: RecorderLifecycle, now_s: f64) fails { RecorderError } {
+    if r.phase != .Recording {
+        fail .NotRecording
+    }
+    if !r.clock.pause(now_s) {
+        fail .InvalidTimestamp
+    }
+    r.phase = .Paused
+}
+
+pub fn RecorderLifecycle.resume(mut r: RecorderLifecycle, now_s: f64) fails { RecorderError } {
+    if r.phase != .Paused {
+        fail .NotPaused
+    }
+    if !r.clock.resume(now_s) {
+        fail .InvalidTimestamp
+    }
+    r.phase = .Recording
+}
+
+pub fn RecorderLifecycle.begin_finalizing(
+    mut r: RecorderLifecycle,
+    now_s: f64,
+) fails { RecorderError } {
+    if r.phase != .Recording && r.phase != .Paused {
+        fail .InvalidTransition
+    }
+    if !std.f64.is_finite(now_s) {
+        fail .InvalidTimestamp
+    }
+    r.final_elapsed_s = r.clock.active_elapsed_s(now_s)
+    r.phase = .Finalizing
+}
+
+pub fn RecorderLifecycle.finish_finalizing(mut r: RecorderLifecycle) fails { RecorderError } {
+    if r.phase != .Finalizing {
+        fail .InvalidTransition
+    }
+    r.phase = .Idle
+}
+
+/// Records an error only if `session_id` matches the active session (ignores stale callbacks).
+pub fn RecorderLifecycle.fail(mut r: RecorderLifecycle, session_id: u64, message: str) -> bool {
+    if session_id != r.session_id {
+        return false
+    }
+    r.phase = .Error
+    r.error_message = .Some(message.clone())
+    true
+}
+
+pub fn RecorderLifecycle.clear_error(mut r: RecorderLifecycle) {
+    if r.phase == .Error {
+        r.phase = .Idle
+    }
+    r.error_message = .None
+}
+
+pub fn RecorderLifecycle.active_elapsed_s(r: RecorderLifecycle, now_s: f64) -> f64 {
+    match r.phase {
+        .Recording | .Paused => r.clock.active_elapsed_s(now_s),
+        .Finalizing => r.final_elapsed_s,
+        .Idle | .Countdown | .Error => 0.0,
+    }
+}
+
+pub fn RecorderLifecycle.formatted_elapsed(r: RecorderLifecycle, now_s: f64) -> str {
+    format_elapsed_clock(r.active_elapsed_s(now_s))
+}
+
+// ============================================================================
+// 3. Audio track mixing & level metering policy
+// ============================================================================
+
+pub const AUDIO_MIX_SAMPLE_RATE_HZ: u64 = 48000
+pub const AUDIO_MIX_CHANNELS: u64 = 2
+pub const AUDIO_MIX_BITRATE_BPS: u64 = 192000
+pub const AUDIO_MIN_GAIN: f64 = 0.0
+pub const AUDIO_MAX_GAIN: f64 = 2.0
+pub const AUDIO_FLOOR_DB: f64 = -60.0
+pub const AUDIO_AUDIBLE_THRESHOLD: f64 = 0.08
+pub const AUDIO_MUTED_FLOOR_LEVEL: f64 = 0.001
+pub const AUDIO_CLIPPING_RMS_THRESHOLD: f64 = 0.98
+pub const AUDIO_CLIPPING_DB_THRESHOLD: f64 = -0.2
+pub const AUDIO_SILENCE_GRACE_S: f64 = 2.0
+
+@derive(Copy, Eq, Show)
+pub enum AudioMixSource {
+    Off,
+    Mic,
+    System,
+    Both,
+}
+
+pub fn AudioMixSource.captures_mic(s: AudioMixSource) -> bool {
+    s == .Mic || s == .Both
+}
+
+pub fn AudioMixSource.captures_system(s: AudioMixSource) -> bool {
+    s == .System || s == .Both
+}
+
+pub fn AudioMixSource.expected_tracks(s: AudioMixSource) -> u64 {
+    match s {
+        .Off => 0u64,
+        .Mic | .System => 1u64,
+        .Both => 2u64,
+    }
+}
+
+/// Clamps audio gain into `[0.0, 2.0]` (0% to 200%), defaulting non-finite values to `1.0`.
+pub fn clamp_audio_gain(gain: f64) -> f64 {
+    if !std.f64.is_finite(gain) {
+        return 1.0
+    }
+    std.f64.min(AUDIO_MAX_GAIN, std.f64.max(AUDIO_MIN_GAIN, gain))
+}
+
+@derive(Copy, Eq, Show)
+pub struct AudioMixPolicy {
+    pub source: AudioMixSource,
+    pub mic_gain: f64,
+    pub system_gain: f64,
+    pub keep_separate_tracks: bool,
+}
+
+pub fn AudioMixPolicy.new(
+    source: AudioMixSource,
+    mic_gain: f64,
+    system_gain: f64,
+    keep_separate_tracks: bool,
+) -> AudioMixPolicy {
+    AudioMixPolicy {
+        source,
+        mic_gain: clamp_audio_gain(mic_gain),
+        system_gain: clamp_audio_gain(system_gain),
+        keep_separate_tracks,
+    }
+}
+
+pub fn AudioMixPolicy.needs_gain_adjustment(p: AudioMixPolicy) -> bool {
+    std.f64.abs(p.mic_gain - 1.0) > 0.001 || std.f64.abs(p.system_gain - 1.0) > 0.001
+}
+
+@derive(Copy, Eq, Show)
+pub enum AudioMixDecision {
+    NoAudio,
+    SingleTrackPassthrough,
+    KeepSeparateTracks,
+    MixToSingle48kStereoAac,
+    SkipInsufficientSpace,
+}
+
+@derive(Eq, Show)
+pub struct AudioMixPlan {
+    pub decision: AudioMixDecision,
+    pub target_sample_rate_hz: u64,
+    pub target_channels: u64,
+    pub target_codec: str,
+    pub target_bitrate_bps: u64,
+    pub mic_gain: f64,
+    pub system_gain: f64,
+    pub needs_gain_adjustment: bool,
+    pub required_free_bytes: u64,
+    pub has_sufficient_space: bool,
+}
+
+/// Mixdown duplicates the MP4 alongside the original before atomic replacement,
+/// so require at least 2x the file size in free disk space.
+pub fn audio_mix_required_free_bytes(file_size_bytes: u64) -> u64 {
+    if file_size_bytes > std.u64.MAX / 2u64 {
+        std.u64.MAX
+    } else {
+        file_size_bytes * 2u64
+    }
+}
+
+pub fn audio_mix_has_sufficient_space(file_size_bytes: u64, available_bytes: Option<u64>) -> bool {
+    match available_bytes {
+        .Some(avail) => avail >= audio_mix_required_free_bytes(file_size_bytes),
+        .None => true,
+    }
+}
+
+/// Decides whether to keep separate audio tracks or mix them down to 48kHz stereo AAC.
+pub fn plan_audio_mix(
+    policy: AudioMixPolicy,
+    recorded_track_count: u64,
+    file_size_bytes: u64,
+    available_bytes: Option<u64>,
+) -> AudioMixPlan {
+    let required = audio_mix_required_free_bytes(file_size_bytes)
+    let has_space = audio_mix_has_sufficient_space(file_size_bytes, available_bytes)
+    let mic_g = clamp_audio_gain(policy.mic_gain)
+    let sys_g = clamp_audio_gain(policy.system_gain)
+    let adj = std.f64.abs(mic_g - 1.0) > 0.001 || std.f64.abs(sys_g - 1.0) > 0.001
+
+    let decision: AudioMixDecision = if policy.source == .Off || recorded_track_count == 0u64 {
+        .NoAudio
+    } else if recorded_track_count == 1u64 {
+        .SingleTrackPassthrough
+    } else if policy.keep_separate_tracks {
+        .KeepSeparateTracks
+    } else if !has_space {
+        .SkipInsufficientSpace
+    } else {
+        .MixToSingle48kStereoAac
+    }
+
+    AudioMixPlan {
+        decision,
+        target_sample_rate_hz: AUDIO_MIX_SAMPLE_RATE_HZ,
+        target_channels: AUDIO_MIX_CHANNELS,
+        target_codec: "aac",
+        target_bitrate_bps: AUDIO_MIX_BITRATE_BPS,
+        mic_gain: mic_g,
+        system_gain: sys_g,
+        needs_gain_adjustment: adj,
+        required_free_bytes: required,
+        has_sufficient_space: has_space,
+    }
+}
+
+/// Fallback decision when audio mixdown fails: keep the untouched recording with both tracks.
+@derive(Eq, Show)
+pub struct AudioMixFallback {
+    pub retain_both_tracks: bool,
+    pub preserve_video_and_cursor: bool,
+    pub warning: str,
+}
+
+pub fn audio_mix_failure_fallback(reason: str) -> AudioMixFallback {
+    AudioMixFallback {
+        retain_both_tracks: true,
+        preserve_video_and_cursor: true,
+        warning: "Could not combine audio tracks (${reason}). Both separate audio tracks were kept.",
+    }
+}
+
+/// Converts linear RMS amplitude `[0, 1+]` to decibels relative to full scale (dBFS).
+pub fn audio_rms_to_db(rms: f64) -> f64 {
+    if !std.f64.is_finite(rms) || rms <= 0.0 {
+        return -120.0
+    }
+    20.0 * std.f64.log10(rms)
+}
+
+/// Maps a decibel level (`-60..0 dB`) onto a normalized meter reading `[0, 1]`.
+pub fn audio_db_to_normalized(db: f64) -> f64 {
+    if !std.f64.is_finite(db) {
+        return 0.0
+    }
+    let clamped = std.f64.min(0.0, std.f64.max(AUDIO_FLOOR_DB, db))
+    (clamped - AUDIO_FLOOR_DB) / (-AUDIO_FLOOR_DB)
+}
+
+/// Maps linear RMS amplitude directly onto a normalized meter reading `[0, 1]`.
+pub fn audio_rms_to_normalized(rms: f64) -> f64 {
+    audio_db_to_normalized(audio_rms_to_db(rms))
+}
+
+/// Maps multiple audio channels onto `[0, 1]` using the loudest finite channel.
+pub fn audio_channels_db_to_normalized(channel_dbs: [f64]) -> f64 {
+    let loudest: Option<f64> = .None
+    for db in channel_dbs {
+        if !std.f64.is_finite(db) {
+            continue
+        }
+        loudest = match loudest {
+            .Some(prev) => .Some(std.f64.max(prev, db)),
+            .None => .Some(db),
+        }
+    }
+    match loudest {
+        .Some(v) => audio_db_to_normalized(v),
+        .None => 0.0,
+    }
+}
+
+pub fn audio_is_audible(level: f64) -> bool {
+    std.f64.is_finite(level) && level > AUDIO_AUDIBLE_THRESHOLD
+}
+
+pub fn audio_is_clipping_rms(rms: f64) -> bool {
+    std.f64.is_finite(rms) && rms >= AUDIO_CLIPPING_RMS_THRESHOLD
+}
+
+pub fn audio_is_clipping_db(db: f64) -> bool {
+    std.f64.is_finite(db) && db >= AUDIO_CLIPPING_DB_THRESHOLD
+}
+
+/// Live audio meter state tracking normalized level, clipping, and silence grace detection.
+@derive(Copy, Eq, Show)
+pub struct AudioMeterState {
+    pub is_running: bool,
+    pub has_error: bool,
+    pub level: f64,
+    pub is_clipping: bool,
+    pub is_silent: bool,
+    pub has_heard_audible: bool,
+    pub silence_started_at_s: Option<f64>,
+}
+
+pub fn AudioMeterState.new() -> AudioMeterState {
+    AudioMeterState {
+        is_running: false,
+        has_error: false,
+        level: 0.0,
+        is_clipping: false,
+        is_silent: false,
+        has_heard_audible: false,
+        silence_started_at_s: .None,
+    }
+}
+
+pub fn AudioMeterState.start(mut st: AudioMeterState, now_s: f64) {
+    st.is_running = true
+    st.has_error = false
+    st.level = 0.0
+    st.is_clipping = false
+    st.is_silent = false
+    st.has_heard_audible = false
+    st.silence_started_at_s = .Some(now_s)
+}
+
+pub fn AudioMeterState.stop(mut st: AudioMeterState) {
+    st.is_running = false
+    st.level = 0.0
+    st.is_clipping = false
+    st.is_silent = false
+    st.has_heard_audible = false
+    st.silence_started_at_s = .None
+}
+
+priv fn update_meter_level(
+    mut st: AudioMeterState,
+    normalized: f64,
+    clipping: bool,
+    now_s: f64,
+) {
+    if !st.is_running || st.has_error {
+        st.level = 0.0
+        st.is_clipping = false
+        st.is_silent = false
+        return
+    }
+    st.level = normalized
+    st.is_clipping = clipping
+    if audio_is_audible(normalized) {
+        st.has_heard_audible = true
+        st.silence_started_at_s = .None
+        st.is_silent = false
+        return
+    }
+    if st.has_heard_audible && normalized > AUDIO_MUTED_FLOOR_LEVEL {
+        st.silence_started_at_s = .None
+        st.is_silent = false
+        return
+    }
+    let started = match st.silence_started_at_s {
+        .Some(t) => t,
+        .None => {
+            st.silence_started_at_s = .Some(now_s)
+            now_s
+        },
+    }
+    let silent_dur = std.f64.max(0.0, now_s - started)
+    if st.has_heard_audible {
+        st.is_silent = normalized <= AUDIO_MUTED_FLOOR_LEVEL && silent_dur >= AUDIO_SILENCE_GRACE_S
+    } else {
+        st.is_silent = silent_dur >= AUDIO_SILENCE_GRACE_S
+    }
+}
+
+pub fn AudioMeterState.update_rms(mut st: AudioMeterState, rms: f64, now_s: f64) {
+    let norm = audio_rms_to_normalized(rms)
+    let clip = audio_is_clipping_rms(rms)
+    update_meter_level(mut st, norm, clip, now_s)
+}
+
+pub fn AudioMeterState.update_db(mut st: AudioMeterState, db: f64, now_s: f64) {
+    let norm = audio_db_to_normalized(db)
+    let clip = audio_is_clipping_db(db)
+    update_meter_level(mut st, norm, clip, now_s)
+}
+
+/// Fallback plan when the active microphone disconnects mid-setup or mid-take.
+@derive(Eq, Show)
+pub struct AudioDisconnectFallback {
+    pub switched_device_id: Option<str>,
+    pub switched_device_name: Option<str>,
+    pub continues_with_mic: bool,
+    pub warning: str,
+}
+
+pub fn plan_audio_device_disconnect(
+    disconnected_name: Option<str>,
+    fallback_device_id: Option<str>,
+    fallback_device_name: Option<str>,
+) -> AudioDisconnectFallback {
+    let missing = match disconnected_name {
+        .Some(n) => {
+            let trimmed = n.trim()
+            if trimmed.is_empty() { "Saved microphone" } else { trimmed }
+        },
+        .None => "Saved microphone",
+    }
+    match (fallback_device_id, fallback_device_name) {
+        (.Some(fid), .Some(fname)) if !fid.is_empty() && !fname.is_empty() => {
+            AudioDisconnectFallback {
+                switched_device_id: .Some(fid.clone()),
+                switched_device_name: .Some(fname.clone()),
+                continues_with_mic: true,
+                warning: "${missing} is disconnected. Using ${fname} instead.",
+            }
+        },
+        _ => AudioDisconnectFallback {
+            switched_device_id: .None,
+            switched_device_name: .None,
+            continues_with_mic: false,
+            warning: "${missing} disconnected — continuing without microphone.",
+        },
+    }
+}
+
+// ============================================================================
+// 4. Frame compositor geometry planner
+// ============================================================================
+
+pub const WINDOW_FRAME_PADDING_FRACTION: f64 = 0.05
+pub const WINDOW_FRAME_MIN_PADDING: f64 = 16.0
+pub const WINDOW_FRAME_CORNER_RADIUS_FRACTION: f64 = 0.014
+pub const WINDOW_FRAME_SHADOW_BLUR_FRACTION: f64 = 0.35
+pub const CAMERA_PIP_CORNER_RADIUS_FRACTION: f64 = 0.16
+pub const CAMERA_PIP_SHADOW_OPACITY: f64 = 0.45
+pub const CAMERA_PIP_SHADOW_BLUR_PT: f64 = 9.0
+pub const CAMERA_PIP_SHADOW_OFFSET_PT: f64 = 3.0
+pub const CAMERA_PIP_MIN_FRACTION: f64 = 0.08
+pub const CAMERA_PIP_MAX_FRACTION: f64 = 0.50
+pub const CLICK_RING_DIAMETER_FRACTION: f64 = 0.055
+pub const CLICK_RING_MIN_DIAMETER: f64 = 24.0
+pub const WATERMARK_MAX_WIDTH_FRACTION: f64 = 0.85
+pub const WATERMARK_MAX_HEIGHT_FRACTION: f64 = 0.35
+
+@derive(Copy, Eq, Show)
+pub struct CompositorRgb {
+    pub r: f64,
+    pub g: f64,
+    pub b: f64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum CompositorFill {
+    Solid(CompositorRgb),
+    LinearGradient { from: CompositorRgb, to: CompositorRgb },
+}
+
+/// Five window-framing backdrop presets matching Reel's exact RGB colors.
+@derive(Copy, Eq, Show)
+pub enum BackdropPreset {
+    Charcoal,
+    Slate,
+    Linen,
+    Dusk,
+    Mist,
+}
+
+pub fn BackdropPreset.fill(p: BackdropPreset) -> CompositorFill {
+    match p {
+        .Charcoal => .Solid(CompositorRgb { r: 0.11, g: 0.11, b: 0.13 }),
+        .Slate => .Solid(CompositorRgb { r: 0.20, g: 0.25, b: 0.33 }),
+        .Linen => .Solid(CompositorRgb { r: 0.93, g: 0.91, b: 0.87 }),
+        .Dusk => .LinearGradient {
+            from: CompositorRgb { r: 0.13, g: 0.11, b: 0.28 },
+            to: CompositorRgb { r: 0.45, g: 0.24, b: 0.44 },
+        },
+        .Mist => .LinearGradient {
+            from: CompositorRgb { r: 0.85, g: 0.89, b: 0.93 },
+            to: CompositorRgb { r: 0.68, g: 0.75, b: 0.84 },
+        },
+    }
+}
+
+pub fn BackdropPreset.label(p: BackdropPreset) -> str {
+    match p {
+        .Charcoal => "Charcoal",
+        .Slate => "Slate",
+        .Linen => "Linen",
+        .Dusk => "Dusk (gradient)",
+        .Mist => "Mist (gradient)",
+    }
+}
+
+/// Geometry plan for window-only framing (padding, even canvas, rounded corners, shadow, backdrop).
+@derive(Copy, Eq, Show)
+pub struct WindowFramePlan {
+    pub canvas_w: f64,
+    pub canvas_h: f64,
+    pub content_rect: CompositorRect,
+    pub padding: f64,
+    pub corner_radius: f64,
+    pub shadow_blur: f64,
+    pub shadow_offset_y: f64,
+    pub shadow_bounds: CompositorRect,
+    pub backdrop: BackdropPreset,
+    pub fill: CompositorFill,
+}
+
+/// Computes window framing geometry. Returns `.None` for non-window captures or disabled framing.
+pub fn plan_window_frame(
+    is_window_mode: bool,
+    framing_enabled: bool,
+    content_w: f64,
+    content_h: f64,
+    backdrop: BackdropPreset,
+) -> Option<WindowFramePlan> {
+    if !is_window_mode || !framing_enabled {
+        return .None
+    }
+    if !std.f64.is_finite(content_w)
+        || !std.f64.is_finite(content_h)
+        || content_w <= 0.0
+        || content_h <= 0.0
+    {
+        return .None
+    }
+    let longer = std.f64.max(content_w, content_h)
+    let padding = std.f64.max(WINDOW_FRAME_MIN_PADDING, std.f64.round(longer * WINDOW_FRAME_PADDING_FRACTION))
+    let raw_w = std.f64.round(content_w + padding * 2.0).to_u64()
+    let raw_h = std.f64.round(content_h + padding * 2.0).to_u64()
+    let canvas_w = (raw_w - (raw_w % 2u64)).to_f64()
+    let canvas_h = (raw_h - (raw_h % 2u64)).to_f64()
+    let origin_x = std.f64.round((canvas_w - content_w) / 2.0)
+    let origin_y = std.f64.round((canvas_h - content_h) / 2.0)
+    let corner_radius = std.f64.round(longer * WINDOW_FRAME_CORNER_RADIUS_FRACTION)
+    let shadow_blur = padding * WINDOW_FRAME_SHADOW_BLUR_FRACTION
+    let shadow_offset_y = -(shadow_blur * 0.4)
+    let reach = std.f64.ceil(shadow_blur * 3.0)
+    let sx0 = std.f64.max(0.0, origin_x - reach)
+    let sy0 = std.f64.max(0.0, origin_y + shadow_offset_y - reach)
+    let sx1 = std.f64.min(canvas_w, origin_x + content_w + reach)
+    let sy1 = std.f64.min(canvas_h, origin_y + content_h + shadow_offset_y + reach)
+
+    .Some(WindowFramePlan {
+        canvas_w,
+        canvas_h,
+        content_rect: CompositorRect {
+            x: origin_x,
+            y: origin_y,
+            width: content_w,
+            height: content_h,
+        },
+        padding,
+        corner_radius,
+        shadow_blur,
+        shadow_offset_y,
+        shadow_bounds: CompositorRect {
+            x: sx0,
+            y: sy0,
+            width: std.f64.max(0.0, sx1 - sx0),
+            height: std.f64.max(0.0, sy1 - sy0),
+        },
+        backdrop,
+        fill: backdrop.fill(),
+    })
+}
+
+@derive(Copy, Eq, Show)
+pub enum CameraPipShape {
+    Circle,
+    RoundedSquare,
+}
+
+@derive(Copy, Eq, Show)
+pub enum CameraPipCorner {
+    BottomLeft,
+    BottomRight,
+    TopLeft,
+    TopRight,
+}
+
+pub fn CameraPipCorner.normalized(c: CameraPipCorner) -> (f64, f64) {
+    match c {
+        .BottomLeft => (0.0, 0.0),
+        .BottomRight => (1.0, 0.0),
+        .TopLeft => (0.0, 1.0),
+        .TopRight => (1.0, 1.0),
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum CameraPipSize {
+    Small,
+    Medium,
+    Large,
+}
+
+pub fn CameraPipSize.fraction(s: CameraPipSize) -> f64 {
+    match s {
+        .Small => 0.15,
+        .Medium => 0.20,
+        .Large => 0.25,
+    }
+}
+
+pub fn CameraPipSize.next_fraction(current: f64) -> f64 {
+    let steps = [0.15f64, 0.20, 0.25]
+    for st in steps {
+        if st > current + 0.01 {
+            return st
+        }
+    }
+    0.15
+}
+
+@derive(Copy, Eq, Show)
+pub struct CameraPipPlan {
+    pub rect: CompositorRect,
+    pub corner_radius: f64,
+    pub shape: CameraPipShape,
+    pub norm_x: f64,
+    pub norm_y: f64,
+    pub size_fraction: f64,
+    pub shadow_blur: f64,
+    pub shadow_offset_y: f64,
+    pub shadow_bounds: CompositorRect,
+    pub source_square_crop: CompositorRect,
+}
+
+/// Computes the centered square aspect-fill crop of a camera frame.
+pub fn camera_square_crop(camera_w: f64, camera_h: f64) -> Option<CompositorRect> {
+    if !std.f64.is_finite(camera_w)
+        || !std.f64.is_finite(camera_h)
+        || camera_w <= 0.0
+        || camera_h <= 0.0
+    {
+        return .None
+    }
+    let side = std.f64.min(camera_w, camera_h)
+    .Some(CompositorRect {
+        x: std.f64.floor((camera_w - side) / 2.0),
+        y: std.f64.floor((camera_h - side) / 2.0),
+        width: side,
+        height: side,
+    })
+}
+
+/// Plans camera PiP placement, mask corner radius, shadow bounds, and camera source crop.
+pub fn plan_camera_pip(
+    content_rect: CompositorRect,
+    camera_w: f64,
+    camera_h: f64,
+    corner: CameraPipCorner,
+    free_norm: Option<(f64, f64)>,
+    size_fraction: f64,
+    shape: CameraPipShape,
+    pixels_per_point: f64,
+) -> Option<CameraPipPlan> {
+    if content_rect.width <= 0.0
+        || content_rect.height <= 0.0
+        || !std.f64.is_finite(size_fraction)
+        || size_fraction <= 0.0
+    {
+        return .None
+    }
+    let .Some(src_crop) = camera_square_crop(camera_w, camera_h) else { return .None }
+    let side = std.f64.round(std.f64.min(
+        content_rect.width * size_fraction,
+        std.f64.min(content_rect.width, content_rect.height),
+    ))
+    if side <= 0.0 {
+        return .None
+    }
+    let coords = match free_norm {
+        .Some(p) => (
+            if std.f64.is_finite(p.0) { std.f64.min(1.0, std.f64.max(0.0, p.0)) } else { 1.0 },
+            if std.f64.is_finite(p.1) { std.f64.min(1.0, std.f64.max(0.0, p.1)) } else { 0.0 },
+        ),
+        .None => corner.normalized(),
+    }
+    let avail_w = content_rect.width - side
+    let avail_h = content_rect.height - side
+    let ox = content_rect.x + coords.0 * avail_w
+    let oy = content_rect.y + coords.1 * avail_h
+    let radius = match shape {
+        .Circle => side / 2.0,
+        .RoundedSquare => std.f64.round(side * CAMERA_PIP_CORNER_RADIUS_FRACTION),
+    }
+    let scale = if std.f64.is_finite(pixels_per_point) && pixels_per_point > 0.0 {
+        pixels_per_point
+    } else {
+        1.0
+    }
+    let blur = CAMERA_PIP_SHADOW_BLUR_PT * scale
+    let offset_y = -(CAMERA_PIP_SHADOW_OFFSET_PT * scale)
+    let reach = std.f64.ceil(blur * 3.0)
+    .Some(CameraPipPlan {
+        rect: CompositorRect { x: ox, y: oy, width: side, height: side },
+        corner_radius: radius,
+        shape,
+        norm_x: coords.0,
+        norm_y: coords.1,
+        size_fraction,
+        shadow_blur: blur,
+        shadow_offset_y: offset_y,
+        shadow_bounds: CompositorRect {
+            x: ox - reach,
+            y: oy + offset_y - reach,
+            width: side + reach * 2.0,
+            height: side + reach * 2.0,
+        },
+        source_square_crop: src_crop,
+    })
+}
+
+/// Repositions a camera PiP overlay when the recorded window moves or resizes, preserving
+/// its normalized anchor (e.g. bottom-right stays bottom-right).
+pub fn reposition_camera_pip_for_window_move(
+    current_rect: CompositorRect,
+    old_bounds: CompositorRect,
+    new_bounds: CompositorRect,
+    new_size_fraction: f64,
+) -> CompositorRect {
+    let new_side = std.f64.min(
+        new_bounds.width * new_size_fraction,
+        std.f64.min(new_bounds.width, new_bounds.height),
+    )
+    let old_avail_w = old_bounds.width - current_rect.width
+    let old_avail_h = old_bounds.height - current_rect.height
+    let max_x = std.f64.max(new_bounds.x, new_bounds.max_x() - new_side)
+    let max_y = std.f64.max(new_bounds.y, new_bounds.max_y() - new_side)
+
+    if old_avail_w > 0.0 && old_avail_h > 0.0 {
+        let nx = std.f64.min(1.0, std.f64.max(0.0, (current_rect.x - old_bounds.x) / old_avail_w))
+        let ny = std.f64.min(1.0, std.f64.max(0.0, (current_rect.y - old_bounds.y) / old_avail_h))
+        let px = new_bounds.x + nx * (new_bounds.width - new_side)
+        let py = new_bounds.y + ny * (new_bounds.height - new_side)
+        return CompositorRect {
+            x: std.f64.min(max_x, std.f64.max(new_bounds.x, px)),
+            y: std.f64.min(max_y, std.f64.max(new_bounds.y, py)),
+            width: new_side,
+            height: new_side,
+        }
+    }
+    let dx = new_bounds.x - old_bounds.x
+    let dy = new_bounds.y - old_bounds.y
+    CompositorRect {
+        x: std.f64.min(max_x, std.f64.max(new_bounds.x, current_rect.x + dx)),
+        y: std.f64.min(max_y, std.f64.max(new_bounds.y, current_rect.y + dy)),
+        width: new_side,
+        height: new_side,
+    }
+}
+
+/// Geometry of the soft click-highlight disc drawn while a pointer button is pressed.
+@derive(Copy, Eq, Show)
+pub struct ClickRingPlan {
+    pub center_x: f64,
+    pub center_y: f64,
+    pub diameter: f64,
+    pub inner_radius: f64,
+    pub outer_radius: f64,
+    pub bounds: CompositorRect,
+}
+
+/// Computes the click highlight disc geometry inside `content_rect` (returns `.None` when not clicking).
+pub fn plan_click_ring(
+    norm_x: f64,
+    norm_y: f64,
+    is_clicking: bool,
+    content_rect: CompositorRect,
+) -> Option<ClickRingPlan> {
+    if !is_clicking
+        || !std.f64.is_finite(norm_x)
+        || !std.f64.is_finite(norm_y)
+        || content_rect.width <= 0.0
+        || content_rect.height <= 0.0
+    {
+        return .None
+    }
+    if norm_x < 0.0 || norm_x > 1.0 || norm_y < 0.0 || norm_y > 1.0 {
+        return .None
+    }
+    let diameter = std.f64.max(
+        CLICK_RING_MIN_DIAMETER,
+        std.f64.round(content_rect.height * CLICK_RING_DIAMETER_FRACTION),
+    )
+    let radius = diameter / 2.0
+    let cx = content_rect.x + norm_x * content_rect.width
+    let cy = content_rect.y + norm_y * content_rect.height
+    .Some(ClickRingPlan {
+        center_x: cx,
+        center_y: cy,
+        diameter,
+        inner_radius: radius * 0.35,
+        outer_radius: radius,
+        bounds: CompositorRect {
+            x: std.f64.round(cx - radius),
+            y: std.f64.round(cy - radius),
+            width: diameter,
+            height: diameter,
+        },
+    })
+}
+
+/// Seven supported watermark / text-overlay anchor positions.
+@derive(Copy, Eq, Show)
+pub enum WatermarkAnchor {
+    TopLeft,
+    Top,
+    TopRight,
+    Center,
+    BottomLeft,
+    Bottom,
+    BottomRight,
+}
+
+/// Planned watermark box and text rect constrained for long labels.
+@derive(Eq, Show)
+pub struct WatermarkPlan {
+    pub text: str,
+    pub anchor: WatermarkAnchor,
+    pub font_size: f64,
+    pub max_width: f64,
+    pub max_height: f64,
+    pub box_rect: CompositorRect,
+    pub text_rect: CompositorRect,
+}
+
+/// Computes the 7-position watermark layout box inside `content_rect` (bottom-left origin),
+/// trimming whitespace and constraining long labels to 85% width and 35% height.
+pub fn plan_watermark(
+    raw_text: str,
+    anchor: WatermarkAnchor,
+    content_rect: CompositorRect,
+    measured_text_w: f64,
+    measured_text_h: f64,
+) -> Option<WatermarkPlan> {
+    let trimmed = raw_text.trim()
+    if trimmed.is_empty()
+        || content_rect.width <= 0.0
+        || content_rect.height <= 0.0
+        || !std.f64.is_finite(measured_text_w)
+        || !std.f64.is_finite(measured_text_h)
+    {
+        return .None
+    }
+    let min_side = std.f64.min(content_rect.width, content_rect.height)
+    let font_size = std.f64.max(18.0, min_side * 0.045)
+    let max_width = content_rect.width * WATERMARK_MAX_WIDTH_FRACTION
+    let max_height = content_rect.height * WATERMARK_MAX_HEIGHT_FRACTION
+    let margin = std.f64.max(16.0, min_side * 0.03)
+
+    let h_pad = std.f64.ceil(font_size * 0.6)
+    let v_pad = std.f64.ceil(font_size * 0.35)
+    let avail_w = std.f64.max(1.0, max_width - h_pad * 2.0)
+    let avail_h = std.f64.max(font_size, max_height - v_pad * 2.0)
+    let text_w = std.f64.ceil(std.f64.min(avail_w, std.f64.max(1.0, measured_text_w)))
+    let text_h = std.f64.ceil(std.f64.min(avail_h, std.f64.max(font_size * 1.25, measured_text_h)))
+    let box_w = std.f64.ceil(text_w + h_pad * 2.0)
+    let box_h = std.f64.ceil(text_h + v_pad * 2.0)
+
+    let raw_x = match anchor {
+        .TopLeft | .BottomLeft => margin,
+        .Top | .Center | .Bottom => (content_rect.width - box_w) / 2.0,
+        .TopRight | .BottomRight => content_rect.width - box_w - margin,
+    }
+    let raw_y = match anchor {
+        .TopLeft | .Top | .TopRight => content_rect.height - box_h - margin,
+        .Center => (content_rect.height - box_h) / 2.0,
+        .BottomLeft | .Bottom | .BottomRight => margin,
+    }
+    let max_x = std.f64.max(margin, content_rect.width - box_w - margin)
+    let max_y = std.f64.max(margin, content_rect.height - box_h - margin)
+    let rel_x = std.f64.min(max_x, std.f64.max(margin, raw_x))
+    let rel_y = std.f64.min(max_y, std.f64.max(margin, raw_y))
+
+    .Some(WatermarkPlan {
+        text: trimmed,
+        anchor,
+        font_size,
+        max_width,
+        max_height,
+        box_rect: CompositorRect {
+            x: content_rect.x + rel_x,
+            y: content_rect.y + rel_y,
+            width: box_w,
+            height: box_h,
+        },
+        text_rect: CompositorRect {
+            x: content_rect.x + rel_x + h_pad,
+            y: content_rect.y + rel_y + v_pad,
+            width: text_w,
+            height: text_h,
+        },
+    })
+}

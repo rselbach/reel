@@ -1,0 +1,228 @@
+namespace reel_core
+
+priv fn approx(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+test "cursor track returns latest sample at or before source time" {
+    let s1 = CursorSample.new(0.0, .Some(CursorPoint { x: 0.1, y: 0.2 }), 0u64, false)
+    let s2 = CursorSample.new(1.5, .Some(CursorPoint { x: 0.8, y: 0.7 }), 1u64, true)
+    let track = CursorTrack.from_samples([s2, s1])
+
+    assert track.sample_at(-0.1) is .None
+    assert track.sample_at(std.f64.NAN) is .None
+    assert track.sample_at(0.0) == .Some(s1)
+    assert track.sample_at(1.49) == .Some(s1)
+    assert track.sample_at(1.5) == .Some(s2)
+    assert track.sample_at(20.0) == .Some(s2)
+    assert !track.is_clicking_at(0.5)
+    assert track.is_clicking_at(1.5)
+}
+
+test "cursor append enforces strictly monotonic finite timestamps" {
+    let track = CursorTrack.empty()
+    assert track.append(CursorSample.new(0.0, .Some(CursorPoint { x: 0.2, y: 0.3 }), 0u64, false))
+    assert track.append(CursorSample.new(0.002, .Some(CursorPoint { x: 0.3, y: 0.4 }), 0u64, false))
+    // Duplicate and backwards timestamps dropped
+    assert !track.append(CursorSample.new(0.002, .Some(CursorPoint { x: 0.9, y: 0.9 }), 1u64, true))
+    assert !track.append(CursorSample.new(0.001, .Some(CursorPoint { x: 0.9, y: 0.9 }), 1u64, true))
+    assert !track.append(CursorSample.new(std.f64.NAN, .None, 0u64, false))
+    assert track.append(CursorSample.new(0.050, .None, 0u64, false))
+    assert track.samples.len() == 3u64
+}
+
+test "cursor preserves out-of-bounds coordinates and clamps zoom focal seeding" {
+    let track = CursorTrack.from_samples([
+        CursorSample.new(0.5, .Some(CursorPoint { x: 0.25, y: 0.75 }), 0u64, false),
+        CursorSample.new(1.5, .None, 0u64, false),
+        CursorSample.new(2.5, .Some(CursorPoint { x: 1.4, y: -0.2 }), 1u64, true),
+    ])
+
+    // Out-of-bounds sample stays preserved in track
+    let .Some(oob) = track.sample_at(3.0) else { assert false; return }
+    assert !oob.is_in_bounds()
+    let .Some(pos) = oob.position else { assert false; return }
+    assert approx(pos.x, 1.4, 0.000001)
+    assert approx(pos.y, -0.2, 0.000001)
+
+    // Focal point queries clamp to [0, 1] and fall back to center (0.5, 0.5)
+    assert track.focal_point_at(0.2) is .None
+    assert track.seed_zoom_focal_point(0.2) == UnitPoint2D.center()
+
+    let .Some(aimed) = track.focal_point_at(1.0) else { assert false; return }
+    assert approx(aimed.x, 0.25, 0.000001)
+    assert approx(aimed.y, 0.75, 0.000001)
+
+    assert track.focal_point_at(2.0) is .None
+    assert track.seed_zoom_focal_point(2.0) == UnitPoint2D.center()
+
+    let clamped = track.seed_zoom_focal_point(3.0)
+    assert approx(clamped.x, 1.0, 0.000001)
+    assert approx(clamped.y, 0.0, 0.000001)
+}
+
+test "cursor span focal seeding prefers aim time then start then click then center" {
+    let track = CursorTrack.from_samples([
+        CursorSample.new(1.0, .None, 0u64, false),
+        CursorSample.new(2.2, .Some(CursorPoint { x: 0.72, y: 0.34 }), 1u64, true),
+    ])
+    // Span [1.0, 3.0]: midpoint 2.0 has .None, start 1.0 has .None, click at 2.2 hits!
+    let seeded = track.seed_zoom_focal_point_for_span(1.0, 3.0, .None)
+    assert approx(seeded.x, 0.72, 0.000001)
+    assert approx(seeded.y, 0.34, 0.000001)
+
+    // Empty track always falls back to center
+    let empty_seed = CursorTrack.empty().seed_zoom_focal_point_for_span(1.0, 3.0, .None)
+    assert empty_seed == UnitPoint2D.center()
+}
+
+test "cursor screen coordinate mapping respects letterboxing and framed window insets" {
+    let capture_bounds = CursorRect { x: 100.0, y: 50.0, width: 400.0, height: 200.0 }
+    // Inside bounds
+    let .Some(in_pt) = cursor_screen_to_content(300.0, 150.0, capture_bounds) else {
+        assert false
+        return
+    }
+    assert approx(in_pt.x, 0.5, 0.000001)
+    assert approx(in_pt.y, 0.5, 0.000001)
+
+    // Outside bounds preserved
+    let .Some(out_pt) = cursor_screen_to_content(50.0, 300.0, capture_bounds) else {
+        assert false
+        return
+    }
+    assert approx(out_pt.x, -0.125, 0.000001)
+    assert approx(out_pt.y, 1.25, 0.000001)
+
+    // Letterboxed active sub-rect: 1000x600 buffer with 600x600 centered pillarboxed window
+    let active = cursor_active_sub_rect(
+        .Some(CursorRect { x: 200.0, y: 0.0, width: 600.0, height: 600.0 }),
+        .Some(1.0),
+        1000.0,
+        600.0,
+    )
+    assert approx(active.x, 200.0, 0.001)
+    assert approx(active.width, 600.0, 0.001)
+
+    // Unframed letterboxed cursor at left edge of window (x=0) maps to 0.2 in output buffer
+    let .Some(unframed) = cursor_output_position(
+        .Some(CursorPoint { x: 0.0, y: 0.5 }),
+        active,
+        1000.0,
+        600.0,
+        .None,
+    ) else {
+        assert false
+        return
+    }
+    assert approx(unframed.x, 0.2, 0.000001)
+    assert approx(unframed.y, 0.5, 0.000001)
+
+    // Framed window: 600x600 active content centered in 1100x700 canvas -> origin (250, 50)
+    let inset = CursorWindowInset {
+        canvas_w: 1100.0,
+        canvas_h: 700.0,
+        content_origin_x: 50.0,
+        content_origin_y: 50.0,
+    }
+    let .Some(framed) = cursor_output_position(
+        .Some(CursorPoint { x: 0.0, y: 0.0 }),
+        active,
+        1000.0,
+        600.0,
+        .Some(inset),
+    ) else {
+        assert false
+        return
+    }
+    assert approx(framed.x, 250.0 / 1100.0, 0.000001)
+    assert approx(framed.y, 50.0 / 700.0, 0.000001)
+}
+
+test "cursor unpaused clock removes pause gaps and drops paused samples" {
+    let pauses = [
+        PauseInterval { start_s: 2.0, end_s: 5.0 },
+        PauseInterval { start_s: 8.0, end_s: 10.0 },
+    ]
+    assert cursor_unpaused_time(1.5, pauses) == .Some(1.5)
+    assert cursor_unpaused_time(2.0, pauses) is .None
+    assert cursor_unpaused_time(3.5, pauses) is .None
+    assert cursor_unpaused_time(5.0, pauses) == .Some(2.0)
+    assert cursor_unpaused_time(9.0, pauses) is .None
+    assert cursor_unpaused_time(12.0, pauses) == .Some(7.0)
+
+    let raw = CursorTrack.from_samples([
+        CursorSample.new(1.0, .Some(CursorPoint { x: 0.1, y: 0.1 }), 0u64, false),
+        CursorSample.new(3.0, .Some(CursorPoint { x: 0.9, y: 0.9 }), 1u64, true),
+        CursorSample.new(6.0, .Some(CursorPoint { x: 0.4, y: 0.5 }), 1u64, true),
+        CursorSample.new(11.0, .Some(CursorPoint { x: 0.8, y: 0.2 }), 0u64, false),
+    ])
+    let clean = raw.with_pauses_removed(pauses)
+    assert clean.samples.len() == 3u64
+    assert approx(clean.samples[0u64].time_s, 1.0, 0.000001)
+    assert approx(clean.samples[1u64].time_s, 3.0, 0.000001)
+    assert approx(clean.samples[2u64].time_s, 6.0, 0.000001)
+}
+
+test "cursor timed metadata json payload round-trips and skips future versions" {
+    let sample = CursorSample.new(1.25, .Some(CursorPoint { x: 0.35, y: 0.65 }), 1u64, true)
+    let encoded = encode_cursor_payload_json(sample)
+    let decoded = decode_cursor_payload_json(encoded, 1.25)?
+    assert decoded == .Some(sample)
+
+    let outside = CursorSample.new(2.0, .None, 0u64, false)
+    let outside_json = encode_cursor_payload_json(outside)
+    assert decode_cursor_payload_json(outside_json, 2.0)? == .Some(outside)
+
+    // Future version 2 with Greendale payload is skipped cleanly (.None)
+    let future = r#"{"version":2,"greendaleCursor":{"campus":"study-room-f"}}"#
+    assert decode_cursor_payload_json(future, 3.0)? is .None
+
+    // Malformed JSON fails with .InvalidJson
+    let bad_ok = try {
+        let _ = decode_cursor_payload_json("not-json", 1.0)?
+        false
+    } catch {
+        CursorCodecError.InvalidJson => true,
+        _ => false,
+    }
+    assert bad_ok
+}
+
+test "cursor track json and binary codecs round-trip and reject corruption" {
+    let track = CursorTrack.from_samples([
+        CursorSample.new(0.0, .Some(CursorPoint { x: 0.1, y: 0.2 }), 0u64, false),
+        CursorSample.new(0.5, .None, 0u64, false),
+        CursorSample.new(1.25, .Some(CursorPoint { x: -0.15, y: 1.05 }), 3u64, true),
+    ])
+
+    let json = encode_cursor_track_json(track)
+    let from_json = decode_cursor_track_json(json)?
+    assert from_json == track
+
+    let bin = encode_cursor_track_binary(track)
+    let from_bin = decode_cursor_track_binary(bin.view_of())?
+    assert from_bin == track
+
+    // Bad magic header rejected
+    let bad_magic: [u8; 10] = [0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let rejected_magic = try {
+        let _ = decode_cursor_track_binary(bad_magic)?
+        false
+    } catch {
+        CursorCodecError.InvalidBinaryHeader => true,
+        _ => false,
+    }
+    assert rejected_magic
+
+    // Truncated payload rejected
+    let truncated = bin.slice(0u64, 15u64)
+    let rejected_trunc = try {
+        let _ = decode_cursor_track_binary(truncated.view_of())?
+        false
+    } catch {
+        CursorCodecError.TruncatedBinary => true,
+        _ => false,
+    }
+    assert rejected_trunc
+}

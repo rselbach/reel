@@ -1,0 +1,499 @@
+namespace reel_core
+
+/// Maximum width or height for animated GIF exports.
+pub const GIF_MAX_DIMENSION: u64 = 800
+/// Target maximum frame rate for animated GIF exports.
+pub const GIF_MAX_FPS: f64 = 12.0
+/// Maximum frame count sampled across an entire animated GIF export.
+pub const GIF_MAX_FRAMES: u64 = 300
+/// Edited duration above which GIF frame rate drops below 12 fps and shows a warning.
+pub const GIF_WARN_DURATION_S: f64 = 25.0
+/// Maximum output height for 1080p copy preset.
+pub const EXPORT_1080P_MAX_HEIGHT: u64 = 1080
+/// Maximum output width for 1080p copy preset.
+pub const EXPORT_1080P_MAX_WIDTH: u64 = 1920
+/// Maximum output height for 720p copy preset.
+pub const EXPORT_720P_MAX_HEIGHT: u64 = 720
+/// Maximum output width for 720p copy preset.
+pub const EXPORT_720P_MAX_WIDTH: u64 = 1280
+
+/// Export destination preset.
+@derive(Copy, Eq, Show)
+pub enum ExportPreset {
+    EditedVideo,
+    Copy1080p,
+    Copy720p,
+    AnimatedGif,
+}
+
+pub fn ExportPreset.file_extension(p: ExportPreset) -> str {
+    match p {
+        .AnimatedGif => "gif",
+        .EditedVideo | .Copy1080p | .Copy720p => "mp4",
+    }
+}
+
+pub fn ExportPreset.label(p: ExportPreset) -> str {
+    match p {
+        .EditedVideo => "Edited Video",
+        .Copy1080p => "Smaller Copy (1080p)",
+        .Copy720p => "Smaller Copy (720p)",
+        .AnimatedGif => "Animated GIF",
+    }
+}
+
+pub fn ExportPreset.tag_u64(p: ExportPreset) -> u64 {
+    match p {
+        .EditedVideo => 1u64,
+        .Copy1080p => 2u64,
+        .Copy720p => 3u64,
+        .AnimatedGif => 4u64,
+    }
+}
+
+/// Output pixel dimensions.
+@derive(Copy, Eq, Show)
+pub struct ExportDimensions {
+    pub width: u64,
+    pub height: u64,
+}
+
+/// Fits `(source_w, source_h)` inside `(max_w, max_h)` preserving aspect ratio without upscaling,
+/// forcing even pixel dimensions (`>= 2`) required by video encoders.
+pub fn fit_even_dimensions(
+    source_w: u64,
+    source_h: u64,
+    max_w: u64,
+    max_h: u64,
+) -> Option<ExportDimensions> {
+    if source_w == 0u64 || source_h == 0u64 || max_w < 2u64 || max_h < 2u64 {
+        return .None
+    }
+    let sw = source_w.to_f64()
+    let sh = source_h.to_f64()
+    let scale = std.f64.min(1.0, std.f64.min(max_w.to_f64() / sw, max_h.to_f64() / sh))
+    let raw_w = std.f64.floor(sw * scale).to_u64()
+    let raw_h = std.f64.floor(sh * scale).to_u64()
+    let w_clamped = if raw_w < 2u64 { 2u64 } else { raw_w }
+    let h_clamped = if raw_h < 2u64 { 2u64 } else { raw_h }
+    let even_w = w_clamped - (w_clamped % 2u64)
+    let even_h = h_clamped - (h_clamped % 2u64)
+    .Some(ExportDimensions {
+        width: if even_w < 2u64 { 2u64 } else { even_w },
+        height: if even_h < 2u64 { 2u64 } else { even_h },
+    })
+}
+
+/// Fits `(source_w, source_h)` inside `max_dim x max_dim` preserving aspect ratio without upscaling,
+/// rounded to nearest pixel (used for GIF rendering).
+pub fn fit_gif_dimensions(
+    source_w: u64,
+    source_h: u64,
+    max_dim: u64,
+) -> Option<ExportDimensions> {
+    if source_w == 0u64 || source_h == 0u64 || max_dim == 0u64 {
+        return .None
+    }
+    let sw = source_w.to_f64()
+    let sh = source_h.to_f64()
+    let md = max_dim.to_f64()
+    let scale = std.f64.min(1.0, std.f64.min(md / sw, md / sh))
+    let rw = std.f64.max(1.0, std.f64.round(sw * scale)).to_u64()
+    let rh = std.f64.max(1.0, std.f64.round(sh * scale)).to_u64()
+    .Some(ExportDimensions { width: rw, height: rh })
+}
+
+/// Calculates target output dimensions for any `ExportPreset`.
+pub fn calculate_export_dimensions(
+    source_w: u64,
+    source_h: u64,
+    preset: ExportPreset,
+) -> Option<ExportDimensions> {
+    match preset {
+        .EditedVideo => fit_even_dimensions(source_w, source_h, source_w, source_h),
+        .Copy1080p => fit_even_dimensions(
+            source_w,
+            source_h,
+            EXPORT_1080P_MAX_WIDTH,
+            EXPORT_1080P_MAX_HEIGHT,
+        ),
+        .Copy720p => fit_even_dimensions(
+            source_w,
+            source_h,
+            EXPORT_720P_MAX_WIDTH,
+            EXPORT_720P_MAX_HEIGHT,
+        ),
+        .AnimatedGif => fit_gif_dimensions(source_w, source_h, GIF_MAX_DIMENSION),
+    }
+}
+
+/// Rendering pipeline strategy selected for an export.
+@derive(Copy, Eq, Show)
+pub enum ExportStrategy {
+    Passthrough,
+    SpliceAndReencode,
+    AnimatedGif,
+}
+
+/// Sampling schedule and warning metadata for an animated GIF export.
+@derive(Eq, Show)
+pub struct GifSamplingPlan {
+    pub output_dimensions: ExportDimensions,
+    pub frame_times_s: Vec<f64>,
+    pub frame_delay_s: f64,
+    pub effective_fps: f64,
+    pub warning: Option<str>,
+    pub loops_forever: bool,
+}
+
+priv fn format_one_decimal(v: f64) -> str {
+    let clamped = std.f64.max(0.0, v)
+    let tenths = std.f64.round(clamped * 10.0).to_u64()
+    let whole = tenths / 10u64
+    let frac = tenths % 10u64
+    "${whole}.${frac}"
+}
+
+/// Computes the GIF frame sampling plan across the whole edited duration:
+/// fits 800px max dimension, <= 12 fps, <= 300 frames, warns above 25s.
+pub fn plan_gif_sampling(
+    edit: TimelineEdit,
+    source_w: u64,
+    source_h: u64,
+) -> Option<GifSamplingPlan> {
+    let .Some(dims) = fit_gif_dimensions(source_w, source_h, GIF_MAX_DIMENSION) else {
+        return .None
+    }
+    let duration = edit.edited_duration_s()
+    if !std.f64.is_finite(duration) || duration <= 0.0 {
+        return .None
+    }
+    let ideal = std.f64.round(duration * GIF_MAX_FPS).to_u64()
+    let count = if ideal < 1u64 {
+        1u64
+    } else if ideal > GIF_MAX_FRAMES {
+        GIF_MAX_FRAMES
+    } else {
+        ideal
+    }
+    let spacing = duration / count.to_f64()
+    let effective_fps = count.to_f64() / duration
+    let times = Vec.with_capacity<f64>(count)
+    for i in 0u64..count {
+        let edited_t = spacing * i.to_f64()
+        if edit.source_time_for_edited_time(edited_t) is .Some(src_t) {
+            times.push(src_t)
+        }
+    }
+    let warning: Option<str> = if duration > GIF_WARN_DURATION_S {
+        let fps_str = format_one_decimal(effective_fps)
+        .Some("Over 25s — frame rate drops to ${fps_str} fps")
+    } else {
+        .None
+    }
+    .Some(GifSamplingPlan {
+        output_dimensions: dims,
+        frame_times_s: times,
+        frame_delay_s: spacing,
+        effective_fps,
+        warning,
+        loops_forever: true,
+    })
+}
+
+/// Complete, platform-independent export execution plan.
+@derive(Eq, Show)
+pub struct ExportPlan {
+    pub preset: ExportPreset,
+    pub strategy: ExportStrategy,
+    pub can_passthrough: bool,
+    pub output_dimensions: ExportDimensions,
+    pub kept_ranges: Vec<KeptRange>,
+    pub zoom_schedule: Vec<ZoomRenderScene>,
+    pub gif_plan: Option<GifSamplingPlan>,
+    pub edited_duration_s: f64,
+}
+
+/// Determines whether an export is eligible for lossless passthrough:
+/// requires `EditedVideo` preset, a single contiguous kept range, and no active zoom scenes
+/// intersecting the kept footage.
+pub fn is_passthrough_eligible(edit: TimelineEdit, preset: ExportPreset) -> bool {
+    if preset != .EditedVideo {
+        return false
+    }
+    let ranges = edit.kept_ranges()
+    if ranges.len() != 1u64 {
+        return false
+    }
+    let schedule = zoom_compacted_schedule(ranges.view_of(), edit.zoom_scenes.view_of())
+    schedule.is_empty()
+}
+
+/// Builds a full `ExportPlan` for `edit`, source pixel dimensions, and `preset`.
+pub fn plan_export(
+    edit: TimelineEdit,
+    source_w: u64,
+    source_h: u64,
+    preset: ExportPreset,
+) -> Option<ExportPlan> {
+    let edited_dur = edit.edited_duration_s()
+    if !std.f64.is_finite(edited_dur) || edited_dur <= 0.0 {
+        return .None
+    }
+    let ranges = edit.kept_ranges()
+    if ranges.is_empty() {
+        return .None
+    }
+    let .Some(dims) = calculate_export_dimensions(source_w, source_h, preset) else {
+        return .None
+    }
+    let schedule = zoom_compacted_schedule(ranges.view_of(), edit.zoom_scenes.view_of())
+    let passthrough = preset == .EditedVideo && ranges.len() == 1u64 && schedule.is_empty()
+    let strategy: ExportStrategy = match preset {
+        .AnimatedGif => .AnimatedGif,
+        .EditedVideo => if passthrough { .Passthrough } else { .SpliceAndReencode },
+        .Copy1080p | .Copy720p => .SpliceAndReencode,
+    }
+    let gif_plan: Option<GifSamplingPlan> = if preset == .AnimatedGif {
+        plan_gif_sampling(edit, source_w, source_h)
+    } else {
+        .None
+    }
+    .Some(ExportPlan {
+        preset,
+        strategy,
+        can_passthrough: passthrough,
+        output_dimensions: dims,
+        kept_ranges: ranges,
+        zoom_schedule: schedule,
+        gif_plan,
+        edited_duration_s: edited_dur,
+    })
+}
+
+/// Returns true when Copy/Share/Drag must render an edited file instead of handing out the original.
+pub fn needs_rendered_export_for_delivery(edit: TimelineEdit) -> bool {
+    edit.has_meaningful_changes()
+}
+
+/// Deterministic fingerprint for on-demand Copy / Share / Drag render caching.
+@derive(Eq, Show)
+pub struct ExportCacheFingerprint {
+    pub hash: u64,
+    pub hex: str,
+}
+
+priv fn hex_nibble(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+priv fn u64_to_hex(val: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(16u64)
+    let shift = 60u64
+    for _ in 0u64..16u64 {
+        let nib = ((val >> shift) & 15u64).to_u8()
+        b.push_byte(hex_nibble(nib))
+        if shift >= 4u64 {
+            shift = shift - 4u64
+        }
+    }
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed => "0000000000000000",
+    }
+}
+
+priv fn canonical_f64_bits(v: f64) -> u64 {
+    if v == 0.0 {
+        0u64
+    } else {
+        std.f64.to_bits(v)
+    }
+}
+
+/// Computes a deterministic 64-bit cache fingerprint for `(source_id, edit, preset)`.
+/// Pure clip splits without deletions produce identical fingerprints because rendered output
+/// depends only on kept ranges and active zoom scenes.
+pub fn compute_edit_cache_fingerprint(
+    source_id: str,
+    edit: TimelineEdit,
+    preset: ExportPreset,
+) -> ExportCacheFingerprint {
+    let buf = std.bytes.Bytes.with_capacity(128u64)
+    buf.push_str(source_id)
+    buf.push_byte(0u8)
+    buf.push_u64_le(preset.tag_u64())
+    buf.push_u64_le(canonical_f64_bits(edit.source_duration_s))
+
+    let ranges = edit.kept_ranges()
+    buf.push_u64_le(ranges.len())
+    for r in ranges {
+        buf.push_u64_le(canonical_f64_bits(r.start_s))
+        buf.push_u64_le(canonical_f64_bits(r.end_s))
+    }
+
+    let schedule = zoom_compacted_schedule(ranges.view_of(), edit.zoom_scenes.view_of())
+    buf.push_u64_le(schedule.len())
+    for z in schedule {
+        buf.push_u64_le(canonical_f64_bits(z.output_start_s))
+        buf.push_u64_le(canonical_f64_bits(z.output_end_s))
+        buf.push_u64_le(canonical_f64_bits(z.source_scene_start_s))
+        buf.push_u64_le(canonical_f64_bits(z.source_scene_end_s))
+        buf.push_u64_le(canonical_f64_bits(z.source_time_at_start_s))
+        buf.push_u64_le(canonical_f64_bits(z.focus_x))
+        buf.push_u64_le(canonical_f64_bits(z.focus_y))
+        buf.push_u64_le(canonical_f64_bits(z.scale))
+        let speed_tag: u64 = match z.speed {
+            .Fast => 1u64,
+            .Normal => 2u64,
+            .Slow => 3u64,
+        }
+        buf.push_u64_le(speed_tag)
+    }
+
+    let h = std.hash.xxh64(buf.view_of(), 0x5245454cu64)
+    ExportCacheFingerprint { hash: h, hex: u64_to_hex(h) }
+}
+
+// --- Export progress & cancellation state machine ---
+
+@derive(Copy, Eq, Show)
+pub enum ExportActivity {
+    ExportFile,
+    PrepareCopy,
+    PrepareShare,
+    PrepareGif,
+}
+
+pub fn ExportActivity.label(a: ExportActivity) -> str {
+    match a {
+        .ExportFile => "Exporting",
+        .PrepareCopy => "Preparing to Copy…",
+        .PrepareShare => "Preparing to Share…",
+        .PrepareGif => "Preparing GIF…",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ExportStatus {
+    Idle,
+    Running,
+    Cancelling,
+    Cancelled,
+    Completed,
+    Failed,
+}
+
+@derive(Eq, Show)
+pub struct ExportProgressState {
+    pub status: ExportStatus,
+    pub activity: ExportActivity,
+    pub progress: f64,
+    pub cache_key: Option<str>,
+    pub output_path: Option<str>,
+    pub error_message: Option<str>,
+}
+
+pub fn ExportProgressState.idle() -> ExportProgressState {
+    ExportProgressState {
+        status: .Idle,
+        activity: .ExportFile,
+        progress: 0.0,
+        cache_key: .None,
+        output_path: .None,
+        error_message: .None,
+    }
+}
+
+pub fn ExportProgressState.is_in_flight(st: ExportProgressState) -> bool {
+    st.status == .Running || st.status == .Cancelling
+}
+
+pub fn ExportProgressState.should_confirm_window_close(st: ExportProgressState) -> bool {
+    st.is_in_flight()
+}
+
+pub fn ExportProgressState.can_start(st: ExportProgressState, edit: TimelineEdit) -> bool {
+    !st.is_in_flight() && edit.edited_duration_s() > 0.0
+}
+
+/// Begins a new export if none is currently in flight.
+pub fn ExportProgressState.start(
+    mut st: ExportProgressState,
+    activity: ExportActivity,
+    cache_key: Option<str>,
+) -> bool {
+    if st.is_in_flight() {
+        return false
+    }
+    st.status = .Running
+    st.activity = activity
+    st.progress = 0.0
+    st.cache_key = cache_key.clone()
+    st.output_path = .None
+    st.error_message = .None
+    true
+}
+
+/// Updates monotonic progress in `[0, 1]` while `Running`.
+pub fn ExportProgressState.report_progress(mut st: ExportProgressState, fraction: f64) {
+    if st.status != .Running || !std.f64.is_finite(fraction) {
+        return
+    }
+    let clamped = std.f64.min(1.0, std.f64.max(0.0, fraction))
+    if clamped > st.progress {
+        st.progress = clamped
+    }
+}
+
+/// Requests cancellation of an in-flight export.
+pub fn ExportProgressState.request_cancel(mut st: ExportProgressState) -> bool {
+    if st.status != .Running {
+        return false
+    }
+    st.status = .Cancelling
+    true
+}
+
+/// Marks a running or cancelling export as cancelled and clears partial progress.
+pub fn ExportProgressState.finish_cancelled(mut st: ExportProgressState) {
+    if !st.is_in_flight() {
+        return
+    }
+    st.status = .Cancelled
+    st.progress = 0.0
+    st.output_path = .None
+    st.error_message = .None
+}
+
+/// Marks a running export as completed; ignores late completion if already cancelling.
+pub fn ExportProgressState.finish_completed(mut st: ExportProgressState, output_path: str) -> bool {
+    if st.status != .Running {
+        return false
+    }
+    st.status = .Completed
+    st.progress = 1.0
+    st.output_path = .Some(output_path.clone())
+    st.error_message = .None
+    true
+}
+
+/// Marks an in-flight export as failed with a user-facing error message.
+pub fn ExportProgressState.finish_failed(mut st: ExportProgressState, message: str) {
+    if !st.is_in_flight() {
+        return
+    }
+    st.status = .Failed
+    st.output_path = .None
+    st.error_message = .Some(message.clone())
+}
+
+/// Resets a finished/failed/cancelled state back to `Idle`.
+pub fn ExportProgressState.reset(mut st: ExportProgressState) {
+    st.status = .Idle
+    st.progress = 0.0
+    st.cache_key = .None
+    st.output_path = .None
+    st.error_message = .None
+}
