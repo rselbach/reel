@@ -57,7 +57,7 @@ pub struct SettingsViewModel {
     pub is_recording: bool = false
     // General runtime status
     pub launch_at_login_error: Option<str> = .None
-    pub output_dir_display: str = "Movies / Reel"
+    pub output_dir_display: str = ""
     pub output_dir_error: Option<str> = .None
     pub output_dir_fallback_warning: Option<str> = .None
     // Video profiles & storage estimation

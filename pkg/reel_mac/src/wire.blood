@@ -1,0 +1,93 @@
+namespace reel_mac
+
+pub fn decode_platform_event(raw: [u8]) -> reel_platform.PlatformEvent fails { reel_platform.PlatformError } {
+    try {
+        let cur = std.json.Cursor.new(raw)
+        let kind = cur.field("kind")?.as_str()?
+        if kind == "menu_action" {
+            let id = cur.str_or("id", "")?
+            reel_platform.PlatformEvent.MenuAction { id }
+        } else if kind == "status_left_click" {
+            reel_platform.PlatformEvent.StatusLeftClick
+        } else if kind == "perm_changed" {
+            let perm = cur.str_or("perm", "")?
+            let granted = cur.bool_or("granted", false)?
+            reel_platform.PlatformEvent.PermChanged { perm, granted }
+        } else if kind == "stream_stopped" {
+            let handle = cur.u64_or("handle", 0u64)?
+            let error = cur.str_or("error", "")?
+            reel_platform.PlatformEvent.StreamStopped { handle, error }
+        } else if kind == "audio_level" {
+            let handle = cur.u64_or("handle", 0u64)?
+            let db = cur.opt_f64("db")? ?? reel_core.AUDIO_FLOOR_DB
+            reel_platform.PlatformEvent.AudioLevel { handle, db }
+        } else if kind == "camera_frame" {
+            let handle = cur.u64_or("handle", 0u64)?
+            let width = cur.u64_or("width", 0u64)?.to_u32()
+            let height = cur.u64_or("height", 0u64)?.to_u32()
+            reel_platform.PlatformEvent.CameraFrameReady { handle, width, height }
+        } else if kind == "export_progress" {
+            let handle = cur.u64_or("handle", 0u64)?
+            let fraction = cur.opt_f64("fraction")? ?? 0.0
+            reel_platform.PlatformEvent.ExportProgress { handle, fraction }
+        } else if kind == "export_done" {
+            let handle = cur.u64_or("handle", 0u64)?
+            let path = cur.str_or("path", "")?
+            reel_platform.PlatformEvent.ExportDone { handle, path }
+        } else if kind == "export_failed" {
+            let handle = cur.u64_or("handle", 0u64)?
+            let message = cur.str_or("message", "")?
+            reel_platform.PlatformEvent.ExportFailed { handle, message }
+        } else if kind == "export_cancelled" {
+            let handle = cur.u64_or("handle", 0u64)?
+            reel_platform.PlatformEvent.ExportCancelled { handle }
+        } else {
+            reel_platform.PlatformEvent.Unknown { kind }
+        }
+    } catch {
+        e => fail reel_platform.PlatformError.DecodeError { message: e.format() }
+    }
+}
+
+pub fn decode_bundle_info(raw: [u8]) -> reel_platform.BundleInfo fails { reel_platform.PlatformError } {
+    try { std.json.decode_bytes<reel_platform.BundleInfo>(raw)? } catch {
+        e => fail reel_platform.PlatformError.DecodeError { message: e.format() }
+    }
+}
+
+pub fn decode_source_catalog(raw: [u8]) -> reel_platform.SourceCatalog fails { reel_platform.PlatformError } {
+    try { std.json.decode_bytes<reel_platform.SourceCatalog>(raw)? } catch {
+        e => fail reel_platform.PlatformError.DecodeError { message: e.format() }
+    }
+}
+
+@derive(Copy, std.Json)
+priv struct TimedCursor {
+    t_s: f64
+    payload: reel_core.CursorPayloadJson
+}
+
+@derive(std.Json)
+priv struct AssetMetadata {
+    duration_s: f64
+    width: u32
+    height: u32
+    fps: f64
+    has_audio: bool
+    cursor_samples: Vec<TimedCursor> = []
+}
+
+priv fn decode_player_meta(raw: [u8]) -> reel_platform.PlayerMeta fails { reel_platform.PlatformError } {
+    let meta = try { std.json.decode_bytes<AssetMetadata>(raw)? } catch {
+        e => fail reel_platform.PlatformError.DecodeError { message: e.format() }
+    }
+    let samples: Vec<reel_core.CursorSample> = []
+    for item in meta.cursor_samples {
+        if (try item.payload.at_time(item.t_s)) is .Ok(.Some(sample)) { samples.push(sample) }
+    }
+    reel_platform.PlayerMeta {
+        duration_s: meta.duration_s, width: meta.width, height: meta.height
+        fps: if meta.fps > 0.0 { meta.fps } else { 30.0 }
+        has_audio: meta.has_audio, cursor_samples: move samples
+    }
+}

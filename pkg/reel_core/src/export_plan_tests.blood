@@ -79,7 +79,7 @@ test "gif sampling plan fits 800px, caps at 12fps and 300 frames, and warns abov
         assert false
         return
     }
-    assert short_gif.frame_times_s.len() == 240u64
+    assert short_gif.frames.len() == 240u64
     assert ep_approx(short_gif.effective_fps, 12.0, 0.001)
     assert short_gif.warning is .None
     assert short_gif.loops_forever
@@ -90,7 +90,7 @@ test "gif sampling plan fits 800px, caps at 12fps and 300 frames, and warns abov
         assert false
         return
     }
-    assert long_gif.frame_times_s.len() == 300u64
+    assert long_gif.frames.len() == 300u64
     assert ep_approx(long_gif.effective_fps, 6.0, 0.001)
     let .Some(warn) = long_gif.warning else { assert false; return }
     assert warn.contains("6.0 fps")
@@ -162,4 +162,21 @@ test "export progress and cancellation state machine enforces monotonicity and g
     assert st.status == .Completed
     assert ep_approx(st.progress, 1.0, 0.0001)
     assert st.output_path == .Some("/Users/annie/Movies/Reel/greendale-final.mp4")
+}
+
+test "GIF decodes source frames and applies compacted zoom timing after a cut" {
+    let .Some(edit) = TimelineEdit.new(4.0) else { assert false; return }
+    let .Some(mid) = edit.split_clip(1.0) else { assert false; return }
+    assert edit.split_clip(2.0) is .Some(_)
+    assert edit.delete_clip(mid)
+    let _ = edit.add_zoom_scene(2.25, 3.0, UnitPoint2D.clamped(0.25, 0.5), ZoomSettings.new(2.0, .Normal))?
+    let .Some(plan) = plan_export(edit, 320u64, 180u64, .AnimatedGif) else { assert false; return }
+    let .Some(gif) = plan.gif_plan else { assert false; return }
+    assert gif.frames.len() == 36u64
+    let frame = gif.frames[18]
+    assert frame.source_s == 2.5 && frame.output_s == 1.5
+    let crop = zoom_crop_at_render_time(plan.zoom_schedule.view_of(), frame.output_s, 320.0, 180.0)
+    assert crop == zoom_crop_at_source_time(edit.zoom_scenes.view_of(), frame.source_s, 320.0, 180.0)
+    assert crop is .Some(rect) && rect.width < 320.0
+    assert ep_approx(gif.frames[35].progress, 0.95, 0.000001)
 }

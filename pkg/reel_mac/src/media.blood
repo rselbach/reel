@@ -1,0 +1,51 @@
+namespace reel_mac
+
+/// AVFoundation may request frames concurrently and out of order. Each callback
+/// borrows only the immutable schedule owned by the current export.
+@c_fn("reel_mac_zoom_crop")
+pub fn zoom_crop(schedule: [reel_core.ZoomRenderScene], t: f64, w: f64, h: f64) -> reel_core.CompositorRect {
+    let .Some(crop) = reel_core.zoom_crop_at_render_time(schedule, t, w, h) else {
+        return reel_core.CompositorRect { x: 0.0, y: 0.0, width: w, height: h }
+    }
+    reel_core.CompositorRect { x: crop.x, y: crop.y, width: crop.width, height: crop.height }
+}
+
+@c_fn("reel_mac_thumbnail_size")
+pub fn thumbnail_size(w: f64, h: f64, max_w: u32, max_h: u32) -> reel_core.ThumbnailSize {
+    reel_core.thumbnail_target_size(w, h, max_w.to_u64(), max_h.to_u64())
+        ?? reel_core.ThumbnailSize { width: 0u64, height: 0u64 }
+}
+
+@c_fn("reel_mac_pause_clock")
+pub fn pause_clock(mut clock: reel_core.CaptureClock, paused: u32, now_ns: i64) {
+    clock.set_paused(paused != 0u32, now_ns)
+}
+
+@c_fn("reel_mac_sample_offset")
+pub fn sample_offset(clock: reel_core.CaptureClock, pts_ns: i64) -> i64 {
+    clock.sample_offset_ns(pts_ns) ?? -1i64
+}
+
+@c_fn("reel_mac_camera_layout")
+pub fn camera_layout(content: reel_core.CompositorRect, w: f64, h: f64, x: f64, y: f64,
+    side: f64, shape: u32) -> reel_core.CameraLayout {
+    reel_core.camera_layout(content, w, h, x, y, side, if shape == 0u32 { .Circle } else { .RoundedSquare })
+}
+
+@c_fn("reel_mac_click_ring")
+pub fn click_ring(content: reel_core.CompositorRect, x: f64, y: f64, mut result: reel_core.ClickRingPlan) -> u32 {
+    let .Some(ring) = reel_core.plan_click_ring(x, y, true, content) else { return 0u32 }
+    result = ring
+    1u32
+}
+
+@c_fn("reel_mac_watermark_layout")
+pub fn watermark_layout(content: reel_core.CompositorRect, anchor: reel_core.WatermarkPosition,
+    w: f64, h: f64) -> reel_core.WatermarkLayout {
+    reel_core.watermark_layout(anchor, content, w, h)
+}
+
+@c_fn("reel_mac_frame_placement")
+pub fn frame_placement(canvas_w: f64, canvas_h: f64, w: f64, h: f64, blur: f64) -> reel_core.FramePlacement {
+    reel_core.frame_placement(canvas_w, canvas_h, w, h, blur)
+}

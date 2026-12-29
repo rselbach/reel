@@ -1,4 +1,4 @@
-namespace reel
+namespace reel_app
 
 // ============================================================================
 // Application Messages & Transient UI State
@@ -68,7 +68,7 @@ pub struct UiTransientState {
 }
 
 // ============================================================================
-// Pure Enum / Type Conversions (reel_core <-> reel_ui <-> reel_mac)
+// Pure Enum / Type Conversions (reel_core <-> reel_ui <-> reel_platform)
 // ============================================================================
 
 pub fn map_permission_state(s: reel_core.PermissionState) -> reel_ui.WelcomePermissionStatus {
@@ -80,7 +80,7 @@ pub fn map_permission_state(s: reel_core.PermissionState) -> reel_ui.WelcomePerm
     }
 }
 
-pub fn map_auth_status(a: reel_mac.AuthStatus) -> reel_core.PermissionState {
+pub fn map_auth_status(a: reel_platform.AuthStatus) -> reel_core.PermissionState {
     match a {
         .NotDetermined => .NotDetermined
         .Restricted | .Denied => .Denied
@@ -173,7 +173,7 @@ pub fn map_region_aspect_to_core(p: reel_ui.RegionAspect) -> reel_core.RegionAsp
     }
 }
 
-pub fn map_status_bar_state(s: reel_core.StatusItemDisplayState) -> reel_mac.StatusBarState {
+pub fn map_status_bar_state(s: reel_core.StatusItemDisplayState) -> reel_platform.StatusBarState {
     match s {
         .Recording => .Recording
         .Paused => .Paused
@@ -181,7 +181,7 @@ pub fn map_status_bar_state(s: reel_core.StatusItemDisplayState) -> reel_mac.Sta
     }
 }
 
-pub fn map_sound_cue(c: reel_core.RecordingCueKind) -> reel_mac.SoundCue {
+pub fn map_sound_cue(c: reel_core.RecordingCueKind) -> reel_platform.SoundCue {
     match c {
         .Start => .Start
         .Stop => .Stop
@@ -433,9 +433,6 @@ pub fn project_picker(core: reel_core.AppState, ui_st: UiTransientState) -> reel
 
 priv fn format_output_dir_display(path: str, home_dir: str) -> str {
     let trimmed = path.trim()
-    if trimmed.is_empty() {
-        return "Movies / Reel"
-    }
     if !home_dir.is_empty() && trimmed.starts_with(home_dir) {
         let rest = trimmed[home_dir.len()..trimmed.len()].clone()
         if rest.starts_with("/") {
@@ -450,6 +447,7 @@ pub fn project_settings(
     core: reel_core.AppState,
     ui_st: UiTransientState,
     home_dir: str,
+    recordings_dir: str,
 ) -> reel_ui.SettingsViewModel {
     let audio_devs: Vec<reel_ui.SettingsDeviceItem> = []
     for d in core.targets.audio_devices {
@@ -469,7 +467,7 @@ pub fn project_settings(
         }
     }
     let effective_dir = if core.settings.output_directory.trim().is_empty() {
-        reel_core.default_recordings_dir(home_dir)
+        recordings_dir.clone()
     } else {
         core.settings.output_directory.clone()
     }
@@ -583,10 +581,8 @@ pub fn camera_layout(core: reel_core.AppState, ui_st: UiTransientState) -> Camer
 
 pub fn CameraLayout.panel_origin(c: CameraLayout) -> ui.app.Point {
     let shadow = reel_ui.CAMERA_SHADOW_INSET
-    ui.app.Point {
-        x: (c.bounds.x + c.nx * (c.bounds.width - c.side)).to_f32() - shadow
-        y: (c.bounds.y + c.ny * (c.bounds.height - c.side)).to_f32() - shadow
-    }
+    let dest = reel_core.camera_destination(hud_rect(c.bounds), c.nx, c.ny, c.side)
+    ui.app.Point { x: dest.x.to_f32() - shadow, y: dest.y.to_f32() - shadow }
 }
 
 pub fn CameraLayout.output_size(c: CameraLayout, short_px: f64) -> f64 {
@@ -774,107 +770,8 @@ pub fn project_editor(
 }
 
 // ============================================================================
-// Native Menu Wire Translation (reel_core.MenuRow <-> reel_mac.MenuItemSpec)
+// Menu action IDs
 // ============================================================================
-
-priv const NS_MOD_SHIFT: u64 = 131072u64
-priv const NS_MOD_CONTROL: u64 = 262144u64
-priv const NS_MOD_OPTION: u64 = 524288u64
-priv const NS_MOD_COMMAND: u64 = 1048576u64
-
-priv fn ascii_lower_str(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0u64..s.len() {
-        let b = s.byte(i)
-        if b >= 65u8 && b <= 90u8 {
-            out.push_byte(b + 32u8)
-        } else {
-            out.push_byte(b)
-        }
-    }
-    out.to_str() ?? s.clone()
-}
-
-/// Parses a human shortcut label (e.g. `"⇧⌘R"`, `"⌘,"`, `"⌘Q"`) into
-/// AppKit `(keyEquivalent, NSEventModifierFlags)`.
-pub fn parse_menu_shortcut(raw: str) -> (str, u64) {
-    if raw.is_empty() {
-        return ("", 0u64)
-    }
-    let mods: u64 = 0u64
-    let rest = raw.clone()
-    if rest.contains("⌃") {
-        mods = mods | NS_MOD_CONTROL
-        rest = rest.replace("⌃", "")
-    }
-    if rest.contains("⌥") {
-        mods = mods | NS_MOD_OPTION
-        rest = rest.replace("⌥", "")
-    }
-    if rest.contains("⇧") {
-        mods = mods | NS_MOD_SHIFT
-        rest = rest.replace("⇧", "")
-    }
-    if rest.contains("⌘") {
-        mods = mods | NS_MOD_COMMAND
-        rest = rest.replace("⌘", "")
-    }
-    let trimmed = rest.trim()
-    if trimmed.is_empty() {
-        return ("", 0u64)
-    }
-    if trimmed == "Space" {
-        return (" ", mods)
-    }
-    if trimmed == "Return" {
-        return ("\r", mods)
-    }
-    if trimmed == "Esc" {
-        return ("\u{001B}", mods)
-    }
-    if trimmed.len() == 1u64 {
-        return (ascii_lower_str(trimmed), mods)
-    }
-    ("", 0u64)
-}
-
-pub fn menu_rows_to_specs(rows: [reel_core.MenuRow]) -> Vec<reel_mac.MenuItemSpec> {
-    let out: Vec<reel_mac.MenuItemSpec> = []
-    for row in rows {
-        match row {
-            .Separator => {
-                out.push(reel_mac.menu_separator())
-            }
-            .Item { id, label, shortcut, enabled, checked } => {
-                let (key_eq, mods) = parse_menu_shortcut(shortcut)
-                let id_str = if id == 0u32 { "" } else { "${id}" }
-                out.push(reel_mac.MenuItemSpec {
-                    id: id_str
-                    title: label.clone()
-                    shortcut: key_eq
-                    modifiers: mods
-                    enabled
-                    checked
-                    separator: false
-                    submenu: []
-                })
-            }
-            .Submenu { label, items } => {
-                out.push(reel_mac.MenuItemSpec {
-                    id: ""
-                    title: label.clone()
-                    shortcut: ""
-                    modifiers: 0u64
-                    enabled: true
-                    checked: false
-                    separator: false
-                    submenu: menu_rows_to_specs(items.view_of())
-                })
-            }
-        }
-    }
-    out
-}
 
 pub fn parse_menu_action_id(raw: str) -> Option<reel_core.MenuAction> {
     let trimmed = raw.trim()
@@ -896,7 +793,7 @@ pub fn parse_menu_action_id(raw: str) -> Option<reel_core.MenuAction> {
 }
 
 // ============================================================================
-// Pure RecorderConfig & ExportPlanRequest Builders
+// Recorder configuration
 // ============================================================================
 
 priv fn backdrop_colors(b: reel_core.WindowBackdrop) -> (f64, f64, f64, f64, f64, f64, bool) {
@@ -937,7 +834,7 @@ pub fn build_recorder_config(
     frame_padding_pt: u32,
     frame_corner_radius_pt: u32,
     frame_shadow: bool,
-) -> (reel_mac.RecorderConfig, u64) {
+) -> (reel_platform.RecorderConfig, u64) {
     let mode = "display"
     let target_id: u32 = 0u32
     let crop_x = 0.0
@@ -1004,7 +901,7 @@ pub fn build_recorder_config(
         .None => ("", 6u32)
     }
 
-    let cfg = reel_mac.RecorderConfig {
+    let cfg = reel_platform.RecorderConfig {
         mode
         target_id
         crop_x
@@ -1031,7 +928,7 @@ pub fn build_recorder_config(
         cam_shape: camera_shape_u32(take.camera_shape)
         cam_mirrored: take.mirror_camera
         cam_visible: take.record_camera
-        pad: if use_frame { frame_padding_pt.to_f64() } else { 0.0 }
+        pad: if use_frame { frame_padding_pt } else { 0u32 }
         corner_radius: if use_frame { frame_corner_radius_pt.to_f64() } else { 0.0 }
         shadow_blur: if use_frame && frame_shadow { 24.0 } else { 0.0 }
         bg_r0: r0
@@ -1045,53 +942,6 @@ pub fn build_recorder_config(
         watermark_pos: wm_pos
     }
     (cfg, bitrate)
-}
-
-pub fn build_export_plan_request(
-    source_path: str,
-    output_path: str,
-    plan: reel_core.ExportPlan,
-) -> reel_mac.ExportPlanRequest {
-    let mode = match plan.preset {
-        .AnimatedGif => "gif"
-        .Copy1080p => "1080p"
-        .Copy720p => "720p"
-        .EditedVideo => if plan.can_passthrough { "passthrough" } else { "edited" }
-    }
-    let kept: Vec<Vec<f64>> = []
-    for r in plan.kept_ranges {
-        kept.push([r.start_s, r.end_s])
-    }
-    let spans: Vec<reel_mac.ExportZoomSpan> = []
-    for z in plan.zoom_schedule {
-        spans.push(reel_mac.ExportZoomSpan {
-            out_start: z.output_start_s
-            out_end: z.output_end_s
-            src_start: z.source_scene_start_s
-            src_end: z.source_scene_end_s
-            src_at_start: z.source_time_at_start_s
-            focus_x: z.focus_x
-            focus_y: z.focus_y
-            scale: z.scale
-            ramp_s: z.speed.duration_s()
-        })
-    }
-    let gif_times: Vec<f64> = []
-    let gif_delay_s = 1.0 / 12.0
-    if plan.gif_plan is .Some(gp) {
-        gif_times = gp.frame_times_s.clone()
-        gif_delay_s = gp.frame_delay_s
-    }
-    reel_mac.ExportPlanRequest {
-        source_path: source_path.clone()
-        output_path: output_path.clone()
-        mode
-        kept_ranges: move kept
-        zoom_spans: move spans
-        gif_times: move gif_times
-        gif_delay_s
-        gif_max_dim: reel_core.GIF_MAX_DIMENSION.to_f64()
-    }
 }
 
 // ============================================================================

@@ -1,4 +1,4 @@
-namespace reel
+namespace reel_app
 
 // ============================================================================
 // Constants & Runtime State
@@ -27,17 +27,17 @@ pub struct PendingEditSave {
 pub struct AppRuntime {
     pub wake_fd: i32 = -1i32
     pub home_dir: str = ""
-    pub settings_path: str = ""
-    pub bundle_info: reel_mac.BundleInfo = reel_mac.BundleInfo {}
-    pub meter: Option<reel_mac.MeterHandle> = .None
-    pub camera: Option<reel_mac.CameraHandle> = .None
-    pub recorder: Option<reel_mac.RecorderHandle> = .None
-    pub players: Map<u64, reel_mac.PlayerHandle> = Map.new()
-    pub exports: Map<u64, reel_mac.ExportHandle> = Map.new()
+    pub directories: reel_platform.AppDirectories
+    pub bundle_info: reel_platform.BundleInfo = reel_platform.BundleInfo {}
+    pub meter: Option<reel_platform.MeterHandle> = .None
+    pub camera: Option<reel_platform.CameraHandle> = .None
+    pub recorder: Option<reel_platform.RecorderHandle> = .None
+    pub players: Map<u64, reel_platform.PlayerHandle> = Map.new()
+    pub exports: Map<u64, reel_platform.ExportHandle> = Map.new()
     pub export_jobs: Map<u64, ActiveExportJob> = Map.new()
-    pub last_status_menu_wire: str = ""
-    pub last_app_menu_wire: str = ""
-    pub last_status_state: Option<reel_mac.StatusBarState> = .None
+    pub last_status_menu: Vec<reel_core.MenuRow> = []
+    pub last_app_menu: Vec<reel_core.MenuRow> = []
+    pub last_status_state: Option<reel_platform.StatusBarState> = .None
     pub last_status_title: str = ""
     pub active_recording_path: Option<str> = .None
     pub active_recording_bitrate: u64 = 8_000_000u64
@@ -51,10 +51,10 @@ pub struct AppRuntime {
     pub capture_short_px: f64 = 0.0
     pub last_window_check_s: f64 = 0.0
     pub pending_camera_drag: Option<(ui.DragKind, f32, f32)> = .None
-    pub pending_camera_frame: Option<reel_mac.ImageFrame> = .None
-    pub pending_preview_frames: Vec<(u64, reel_mac.ImageFrame)> = []
-    pub pending_display_thumbs: Vec<(u32, reel_mac.ImageFrame)> = []
-    pub pending_window_thumbs: Vec<(u32, reel_mac.ImageFrame)> = []
+    pub pending_camera_frame: Option<reel_platform.ImageFrame> = .None
+    pub pending_preview_frames: Vec<(u64, reel_platform.ImageFrame)> = []
+    pub pending_display_thumbs: Vec<(u32, reel_platform.ImageFrame)> = []
+    pub pending_window_thumbs: Vec<(u32, reel_platform.ImageFrame)> = []
     pub pending_edit_saves: Map<u64, PendingEditSave> = Map.new()
     pub registered_hotkeys: Vec<reel_core.HotkeyAction> = []
     pub last_playback_tick_s: f64 = 0.0
@@ -76,40 +76,14 @@ pub struct AppModel {
 // Environment, Settings JSON, & Xattr Persistence
 // ============================================================================
 
-/// Resolves the user home directory, honoring `CFFIXED_USER_HOME` for isolated
-/// verification runs before falling back to `HOME`.
-pub fn resolve_home_dir() -> str needs { std.sys.Env } {
-    if std.sys.Env.var("CFFIXED_USER_HOME") is .Some(dir) {
-        let trimmed = dir.trim()
-        if !trimmed.is_empty() {
-            return trimmed
-        }
-    }
-    if std.sys.Env.var("HOME") is .Some(dir) {
-        let trimmed = dir.trim()
-        if !trimmed.is_empty() {
-            return trimmed
-        }
-    }
-    "/tmp"
-}
-
-pub fn settings_file_path(home_dir: str) -> str {
-    "${home_dir}/Library/Application Support/Reel/settings.json"
-}
-
-priv fn settings_parent_dir(home_dir: str) -> str {
-    "${home_dir}/Library/Application Support/Reel"
-}
-
-priv fn platform_ok<T>(move res: Result<T, reel_mac.PlatformError>) -> Option<T> {
+priv fn platform_ok<T>(move res: Result<T, reel_platform.PlatformError>) -> Option<T> {
     match move res {
         Ok(v) => .Some(move v)
         Err(_) => .None
     }
 }
 
-priv fn platform_succeeded(res: Result<(), reel_mac.PlatformError>) -> bool {
+priv fn platform_succeeded(res: Result<(), reel_platform.PlatformError>) -> bool {
     match res {
         Ok(_) => true
         Err(_) => false
@@ -123,6 +97,12 @@ priv fn fs_succeeded(res: Result<(), std.sys.IoError>) -> bool {
     }
 }
 
+/// A new recording directory may not exist until the first recording.
+priv fn available_disk_bytes(path: str) -> Option<u64> needs { std.sys.Fs, reel_platform.Platform } {
+    let target = reel_core.existing_ancestor(path, { p => fs_file_exists(p) })
+    reel_platform.Platform.disk_free_bytes(target)
+}
+
 priv fn fs_file_exists(path: str) -> bool needs { std.sys.Fs } {
     match try std.sys.Fs.exists(path) {
         Ok(v) => v
@@ -130,9 +110,9 @@ priv fn fs_file_exists(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-pub fn load_app_settings(home_dir: str) -> reel_core.AppSettings needs { std.sys.Fs } {
-    let default_dir = reel_core.default_recordings_dir(home_dir)
-    let path = settings_file_path(home_dir)
+pub fn load_app_settings(dirs: reel_platform.AppDirectories) -> reel_core.AppSettings needs { std.sys.Fs } {
+    let default_dir = dirs.recordings.clone()
+    let path = "${dirs.settings}/settings.json"
     let raw: Option<str> = try {
         .Some(std.sys.Fs.read_text(path)?)
     } catch {
@@ -157,16 +137,15 @@ pub fn load_app_settings(home_dir: str) -> reel_core.AppSettings needs { std.sys
     loaded.sanitized()
 }
 
-pub fn save_app_settings(home_dir: str, settings: reel_core.AppSettings) needs { std.sys.Fs } {
-    let dir = settings_parent_dir(home_dir)
+pub fn save_app_settings(dir: str, settings: reel_core.AppSettings) needs { std.sys.Fs } {
     let _ = fs_succeeded(try std.sys.Fs.make_dir_all(dir))
     let encoded = settings.encode_json()
     let bytes = std.bytes.of_str(encoded)
-    let _ = fs_succeeded(try std.sys.Fs.write(settings_file_path(home_dir), bytes))
+    let _ = fs_succeeded(try std.sys.Fs.write("${dir}/settings.json", bytes))
 }
 
-pub fn load_preview_edits_xattr(path: str) -> Option<str> needs { reel_mac.Platform } {
-    let raw: Option<Vec<u8>> = match platform_ok(try reel_mac.Platform.xattr_get(path, reel_core.TIMELINE_EDITS_XATTR_NAME)) {
+pub fn load_preview_edits_xattr(path: str) -> Option<str> needs { reel_platform.Platform } {
+    let raw: Option<Vec<u8>> = match platform_ok(try reel_platform.Platform.xattr_get(path, reel_core.TIMELINE_EDITS_XATTR_NAME)) {
         .Some(opt) => opt
         .None => .None
     }
@@ -180,14 +159,14 @@ pub fn load_preview_edits_xattr(path: str) -> Option<str> needs { reel_mac.Platf
 pub fn persist_preview_edits_xattr(
     path: str,
     xattr_json: Option<str>,
-) needs { reel_mac.Platform } {
+) needs { reel_platform.Platform } {
     match xattr_json {
         .Some(json) => {
             let bytes = std.bytes.of_str(json)
-            let _ = platform_succeeded(try reel_mac.Platform.xattr_set(path, reel_core.TIMELINE_EDITS_XATTR_NAME, bytes.view_of()))
+            let _ = platform_succeeded(try reel_platform.Platform.xattr_set(path, reel_core.TIMELINE_EDITS_XATTR_NAME, bytes.view_of()))
         }
         .None => {
-            let _ = platform_succeeded(try reel_mac.Platform.xattr_remove(path, reel_core.TIMELINE_EDITS_XATTR_NAME))
+            let _ = platform_succeeded(try reel_platform.Platform.xattr_remove(path, reel_core.TIMELINE_EDITS_XATTR_NAME))
         }
     }
 }
@@ -214,22 +193,18 @@ pub fn current_local_timestamp() -> reel_core.LocalTimestamp needs { std.sys.Clo
 // Initialization & Diffed Native Menu / Status Bar Sync
 // ============================================================================
 
-pub fn sync_menus_diffed(mut m: AppModel) needs { reel_mac.Platform } {
+pub fn sync_menus_diffed(mut m: AppModel) needs { reel_platform.Platform } {
     let status_rows = reel_core.build_status_menu(m.core)
-    let status_specs = menu_rows_to_specs(status_rows.view_of())
-    let status_wire = std.json.encode(status_specs)
-    if status_wire != m.rt.last_status_menu_wire {
-        if platform_succeeded(try reel_mac.Platform.status_set_menu(status_specs)) {
-            m.rt.last_status_menu_wire = status_wire
+    if status_rows != m.rt.last_status_menu {
+        if platform_succeeded(try reel_platform.Platform.status_set_menu(status_rows)) {
+            m.rt.last_status_menu = move status_rows
         }
     }
 
     let app_rows = reel_core.build_app_menu(m.core)
-    let app_specs = menu_rows_to_specs(app_rows.view_of())
-    let app_wire = std.json.encode(app_specs)
-    if app_wire != m.rt.last_app_menu_wire {
-        if platform_succeeded(try reel_mac.Platform.app_set_menu(app_specs)) {
-            m.rt.last_app_menu_wire = app_wire
+    if app_rows != m.rt.last_app_menu {
+        if platform_succeeded(try reel_platform.Platform.app_set_menu(app_rows)) {
+            m.rt.last_app_menu = move app_rows
         }
     }
 }
@@ -238,34 +213,30 @@ pub fn sync_status_item_diffed(
     mut m: AppModel,
     disp: reel_core.StatusItemDisplayState,
     title: str,
-) needs { reel_mac.Platform } {
-    let mac_state = map_status_bar_state(disp)
-    if m.rt.last_status_state == .Some(mac_state) && m.rt.last_status_title == title {
+) needs { reel_platform.Platform } {
+    let status = map_status_bar_state(disp)
+    if m.rt.last_status_state == .Some(status) && m.rt.last_status_title == title {
         return
     }
-    if platform_succeeded(try reel_mac.Platform.status_set_state(mac_state, title)) {
-        m.rt.last_status_state = .Some(mac_state)
+    if platform_succeeded(try reel_platform.Platform.status_set_state(status, title)) {
+        m.rt.last_status_state = .Some(status)
         m.rt.last_status_title = title.clone()
     }
 }
 
-/// Initializes `AppModel` on launch using the resolved user home directory.
-pub fn init_app_model() -> AppModel needs { std.sys.Fs, std.sys.Env, std.sys.Clock, reel_mac.Platform } {
-    init_app_model_in(resolve_home_dir())
-}
-
 /// Initializes `AppModel` on launch in an explicit `home_dir`: loads bundle info,
-/// settings JSON, preflights permissions without enumerating SCK prematurely,
-/// initializes the macOS status item, and executes initial launch effects.
-pub fn init_app_model_in(home_dir: str) -> AppModel needs { std.sys.Fs, std.sys.Env, std.sys.Clock, reel_mac.Platform } {
-    let settings = load_app_settings(home_dir)
-    let bundle = platform_ok(try reel_mac.Platform.bundle_info()) ?? reel_mac.BundleInfo {}
+/// settings JSON, preflights permissions without enumerating capture sources prematurely,
+/// initializes the status item, and executes initial launch effects.
+pub fn init_app_model_in(home_dir: str) -> AppModel needs { std.sys.Fs, std.sys.Env, std.sys.Clock, reel_platform.Platform } {
+    let directories = reel_platform.Platform.directories(home_dir)
+    let settings = load_app_settings(directories)
+    let bundle = platform_ok(try reel_platform.Platform.bundle_info()) ?? reel_platform.BundleInfo {}
     let about = reel_core.AboutInfo.from_bundle(.Some(bundle.version.clone()), .Some(bundle.git_commit.clone()))
     let core = reel_core.AppState.new(settings, about)
     core.can_relaunch = !bundle.bundle_id.is_empty()
     core.can_check_updates = !bundle.bundle_id.is_empty()
 
-    let login_status = reel_mac.Platform.launch_at_login_status()
+    let login_status = reel_platform.Platform.launch_at_login_status()
     core.settings.launch_at_login = login_status == .Enabled
 
     let ui_st = UiTransientState {
@@ -276,28 +247,28 @@ pub fn init_app_model_in(home_dir: str) -> AppModel needs { std.sys.Fs, std.sys.
     }
 
     let eff_dir = if core.settings.output_directory.trim().is_empty() {
-        reel_core.default_recordings_dir(home_dir)
+        directories.recordings.clone()
     } else {
         core.settings.output_directory.clone()
     }
-    ui_st.available_disk_bytes = reel_mac.Platform.disk_free_bytes(eff_dir)
+    ui_st.available_disk_bytes = available_disk_bytes(eff_dir)
 
-    let _ = platform_succeeded(try reel_mac.Platform.status_init())
-    let wake_fd = reel_mac.Platform.wake_fd()
+    let _ = platform_succeeded(try reel_platform.Platform.status_init())
+    let wake_fd = reel_platform.Platform.wake_fd()
 
     let rt = AppRuntime {
         wake_fd
         home_dir: home_dir.clone()
-        settings_path: settings_file_path(home_dir)
+        directories
         bundle_info: bundle
     }
     let model = AppModel { core, ui: ui_st, rt }
 
     let now_s = monotonic_now_s()
     model.core.last_clock_s = now_s
-    let screen_ok = reel_mac.Platform.perm_screen_preflight()
-    let mic_state = map_auth_status(reel_mac.Platform.perm_mic_status())
-    let cam_state = map_auth_status(reel_mac.Platform.perm_cam_status())
+    let screen_ok = reel_platform.Platform.perm_screen_preflight()
+    let mic_state = map_auth_status(reel_platform.Platform.perm_mic_status())
+    let cam_state = map_auth_status(reel_platform.Platform.perm_cam_status())
     let launch_effects = model.core.apply_intent(.Launch(reel_core.LaunchCheckInput {
         screen_in_effect: screen_ok
         screen_allowed_in_settings: screen_ok
@@ -314,8 +285,8 @@ pub fn init_app_model_in(home_dir: str) -> AppModel needs { std.sys.Fs, std.sys.
 // Source Refresh & Preview Player Helpers
 // ============================================================================
 
-priv fn refresh_sources(mut m: AppModel) needs { reel_mac.Platform } {
-    let .Some(cat) = platform_ok(try reel_mac.Platform.enum_sources()) else { return }
+priv fn refresh_sources(mut m: AppModel) needs { reel_platform.Platform } {
+    let .Some(cat) = platform_ok(try reel_platform.Platform.enum_sources()) else { return }
 
     let displays: Vec<reel_core.DisplayTarget> = []
     for d in cat.displays {
@@ -383,14 +354,14 @@ priv fn refresh_sources(mut m: AppModel) needs { reel_mac.Platform } {
         let max_w = reel_core.THUMBNAIL_MAX_WIDTH.to_u32()
         let max_h = reel_core.THUMBNAIL_MAX_HEIGHT.to_u32()
         for d in m.core.targets.displays {
-            if (try reel_mac.Platform.capture_thumbnail(true, d.display_id, max_w, max_h)) is Ok(frame) {
+            if (try reel_platform.Platform.capture_thumbnail(true, d.display_id, max_w, max_h)) is Ok(frame) {
                 m.rt.pending_display_thumbs.push((d.display_id, move frame))
             }
         }
         let cap = std.num.min(m.core.targets.windows.len(), reel_core.THUMBNAIL_MAX_CONCURRENT)
         for i in 0u64..cap {
             let wid = m.core.targets.windows[i].window_id
-            if (try reel_mac.Platform.capture_thumbnail(false, wid, max_w, max_h)) is Ok(frame) {
+            if (try reel_platform.Platform.capture_thumbnail(false, wid, max_w, max_h)) is Ok(frame) {
                 m.rt.pending_window_thumbs.push((wid, move frame))
             }
         }
@@ -398,61 +369,48 @@ priv fn refresh_sources(mut m: AppModel) needs { reel_mac.Platform } {
     sync_menus_diffed(mut m)
 }
 
-priv fn cursor_track_from_records(records: [reel_mac.CursorSampleRecord]) -> reel_core.CursorTrack {
-    let samples: Vec<reel_core.CursorSample> = []
-    for rec in records {
-        let pos: Option<reel_core.CursorPoint> = if rec.in_bounds {
-            .Some(reel_core.CursorPoint { x: rec.x, y: rec.y })
-        } else {
-            .None
-        }
-        samples.push(reel_core.CursorSample.new(rec.t_s, pos, rec.buttons, rec.buttons != 0u64))
-    }
-    reel_core.CursorTrack.from_samples(samples.view_of())
-}
-
-pub fn preview_zoom_crop_for_session(p: reel_core.PreviewSession) -> reel_mac.ZoomCropRect {
+pub fn preview_zoom_crop_for_session(p: reel_core.PreviewSession) -> reel_platform.ZoomCropRect {
     let w = if p.width > 0u32 { p.width.to_f64() } else { 1920.0 }
     let h = if p.height > 0u32 { p.height.to_f64() } else { 1080.0 }
     match reel_core.zoom_crop_at_source_time(p.timeline.zoom_scenes.view_of(), p.playhead_s, w, h) {
-        .Some(cr) => reel_mac.ZoomCropRect {
+        .Some(cr) => reel_platform.ZoomCropRect {
             x: cr.x / w
             y: cr.y / h
             w: cr.width / w
             h: cr.height / h
         }
-        .None => reel_mac.full_frame_crop()
+        .None => reel_platform.full_frame_crop()
     }
 }
 
-pub fn refresh_preview_frame(mut m: AppModel, preview_id: u64) needs { reel_mac.Platform } {
+pub fn refresh_preview_frame(mut m: AppModel, preview_id: u64) needs { reel_platform.Platform } {
     let .Some(idx) = m.core.preview_index(preview_id) else { return }
     let .Some(handle) = m.rt.players.lookup(preview_id) else { return }
     let p = m.core.previews[idx]
     let crop = preview_zoom_crop_for_session(p)
-    if (try reel_mac.Platform.player_seek_and_frame(handle, p.playhead_s, crop)) is Ok(frame) {
+    if (try reel_platform.Platform.player_seek_and_frame(handle, p.playhead_s, crop)) is Ok(frame) {
         m.rt.pending_preview_frames.push((preview_id, move frame))
     }
 }
 
-pub fn sync_preview_audio(m: AppModel, preview_id: u64, seek: bool) needs { reel_mac.Platform } {
+pub fn sync_preview_audio(m: AppModel, preview_id: u64, seek: bool) needs { reel_platform.Platform } {
     let .Some(idx) = m.core.preview_index(preview_id) else { return }
     let .Some(handle) = m.rt.players.lookup(preview_id) else { return }
     let p = m.core.previews[idx]
-    let audio = reel_mac.PlayerAudioState {
+    let audio = reel_platform.PlayerAudioState {
         playing: p.playing && !p.shuttle.is_reverse()
         rate: p.shuttle.rate_f64().to_f32()
         volume: p.volume.to_f32()
         muted: p.muted
         seek_t_s: if seek { p.playhead_s } else { -1.0 }
     }
-    let _ = platform_succeeded(try reel_mac.Platform.player_set_audio(handle, audio))
+    let _ = platform_succeeded(try reel_platform.Platform.player_set_audio(handle, audio))
 }
 
 priv fn open_player_and_params(
     file_path: str,
-) -> Option<(reel_mac.PlayerHandle, reel_core.PreviewOpenParams)> needs { reel_mac.Platform } {
-    let .Some(op) = platform_ok(try reel_mac.Platform.player_open(file_path)) else { return .None }
+) -> Option<(reel_platform.PlayerHandle, reel_core.PreviewOpenParams)> needs { reel_platform.Platform } {
+    let .Some(op) = platform_ok(try reel_platform.Platform.player_open(file_path)) else { return .None }
     let xattr = load_preview_edits_xattr(file_path)
     let dur = if std.f64.is_finite(op.meta.duration_s) && op.meta.duration_s > 0.0 {
         op.meta.duration_s
@@ -465,7 +423,7 @@ priv fn open_player_and_params(
         width: if op.meta.width > 0u32 { op.meta.width } else { 1920u32 }
         height: if op.meta.height > 0u32 { op.meta.height } else { 1080u32 }
         fps: if op.meta.fps > 0.0 { op.meta.fps } else { 30.0 }
-        cursor_track: cursor_track_from_records(op.meta.cursor_samples.view_of())
+        cursor_track: reel_core.CursorTrack.from_samples(op.meta.cursor_samples.view_of())
         persisted_edit_json: xattr
     }
     .Some((op.handle, params))
@@ -474,31 +432,31 @@ priv fn open_player_and_params(
 priv fn bind_player_to_preview(
     mut m: AppModel,
     file_path: str,
-    handle: reel_mac.PlayerHandle,
-) needs { reel_mac.Platform } {
+    handle: reel_platform.PlayerHandle,
+) needs { reel_platform.Platform } {
     if m.core.find_preview_by_path(file_path) is .Some(pid) {
         if m.rt.players.lookup(pid) is .Some(old_h) {
             if old_h.raw != handle.raw {
-                let _ = platform_succeeded(try reel_mac.Platform.player_close(old_h))
+                let _ = platform_succeeded(try reel_platform.Platform.player_close(old_h))
             }
         }
         m.rt.players.insert(pid, handle)
         refresh_preview_frame(mut m, pid)
     } else {
-        let _ = platform_succeeded(try reel_mac.Platform.player_close(handle))
+        let _ = platform_succeeded(try reel_platform.Platform.player_close(handle))
     }
 }
 
-priv fn cleanup_preview_resources(mut m: AppModel, preview_id: u64) needs { reel_mac.Platform } {
+priv fn cleanup_preview_resources(mut m: AppModel, preview_id: u64) needs { reel_platform.Platform } {
     if m.rt.pending_edit_saves.remove(preview_id) is .Some(save) {
         persist_preview_edits_xattr(save.file_path, save.xattr_json)
     }
     if m.rt.players.remove(preview_id) is .Some(ph) {
-        let _ = platform_succeeded(try reel_mac.Platform.player_close(ph))
+        let _ = platform_succeeded(try reel_platform.Platform.player_close(ph))
     }
     if m.rt.exports.remove(preview_id) is .Some(eh) {
-        let _ = platform_succeeded(try reel_mac.Platform.export_cancel(eh))
-        let _ = platform_succeeded(try reel_mac.Platform.export_close(eh))
+        let _ = platform_succeeded(try reel_platform.Platform.export_cancel(eh))
+        let _ = platform_succeeded(try reel_platform.Platform.export_close(eh))
         let _ = m.rt.export_jobs.remove(eh.raw)
     }
     let _ = m.ui.preview_frames.remove(preview_id)
@@ -519,7 +477,7 @@ priv fn choose_export_output_path(
     p: reel_core.PreviewSession,
     preset: reel_core.ExportPreset,
     activity: reel_core.ExportActivity,
-) -> Option<str> needs { std.sys.Fs, reel_mac.Platform } {
+) -> Option<str> needs { std.sys.Fs, reel_platform.Platform } {
     let ext = preset.file_extension()
     if activity == .ExportFile {
         let stem = p.file_name.replace(".mp4", "")
@@ -537,12 +495,12 @@ priv fn choose_export_output_path(
             default_name: .Some(default_name)
             allowed_extensions: [ext]
         }
-        return match platform_ok(try reel_mac.Platform.save_file(opts)) {
+        return match platform_ok(try reel_platform.Platform.save_file(opts)) {
             .Some(opt) => opt
             .None => .None
         }
     }
-    let cache_dir = "${m.rt.home_dir}/Library/Caches/Reel/exports"
+    let cache_dir = m.rt.directories.exports.clone()
     let _ = fs_succeeded(try std.sys.Fs.make_dir_all(cache_dir))
     let fp = reel_core.compute_edit_cache_fingerprint(p.file_path, p.timeline, preset).hex
     let seq = m.rt.export_temp_seq
@@ -555,7 +513,7 @@ pub fn start_export_for_preview(
     preview_id: u64,
     preset: reel_core.ExportPreset,
     activity: reel_core.ExportActivity,
-) needs { std.sys.Fs, reel_mac.Platform } {
+) needs { std.sys.Fs, reel_platform.Platform } {
     let .Some(idx) = m.core.preview_index(preview_id) else { return }
     let p = m.core.previews[idx]
     if !p.export_state.can_start(p.timeline) {
@@ -585,11 +543,11 @@ pub fn start_export_for_preview(
         return
     }
 
-    let req = build_export_plan_request(p.file_path, out_path, plan)
+    let req = reel_platform.ExportPlanRequest { source_path: p.file_path.clone(), output_path: out_path.clone(), plan: move plan }
     let fp = reel_core.compute_edit_cache_fingerprint(p.file_path, p.timeline, preset).hex
     let _ = m.core.previews[idx].export_state.start(activity, .Some(fp))
 
-    match try reel_mac.Platform.export_start(req) {
+    match try reel_platform.Platform.export_start(req) {
         Ok(eh) => {
             m.rt.exports.insert(preview_id, eh)
             m.rt.export_jobs.insert(eh.raw, ActiveExportJob {
@@ -615,7 +573,7 @@ priv fn deliver_exported_file(
     preview_id: u64,
     activity: reel_core.ExportActivity,
     path: str,
-) needs { reel_mac.Platform } {
+) needs { reel_platform.Platform } {
     match activity {
         .ExportFile => {
             if m.core.preview_index(preview_id) is .Some(idx) {
@@ -626,7 +584,7 @@ priv fn deliver_exported_file(
         }
         .PrepareCopy | .PrepareGif => {
             let paths: [str; 1] = [path.clone()]
-            let ok = platform_succeeded(try reel_mac.Platform.clipboard_write_files(paths))
+            let ok = platform_succeeded(try reel_platform.Platform.clipboard_write_files(paths))
             let msg = if ok {
                 if activity == .PrepareGif { "GIF copied to clipboard" } else { "Video copied to clipboard" }
             } else {
@@ -635,7 +593,7 @@ priv fn deliver_exported_file(
             m.ui.preview_toasts.insert(preview_id, (msg, if ok { .Green } else { .Danger }))
         }
         .PrepareShare => {
-            let ok = platform_succeeded(try reel_mac.Platform.share_file(0u64, path))
+            let ok = platform_succeeded(try reel_platform.Platform.share_file(0u64, path))
             if !ok {
                 m.ui.preview_toasts.insert(preview_id, ("Could not open Share sheet", .Danger))
             }
@@ -652,10 +610,10 @@ priv fn start_capture_effect(
     target: reel_core.RecordingTarget,
     take: reel_core.TakeSettingsSnapshot,
     now_s: f64,
-) needs { std.sys.Fs, std.sys.Clock, reel_mac.Platform } {
+) needs { std.sys.Fs, std.sys.Clock, reel_platform.Platform } {
     let dir_res = reel_core.resolve_output_dir(
         .Some(take.output_directory.clone()),
-        m.rt.home_dir,
+        m.rt.directories.recordings,
         |d| {
             let _ = fs_succeeded(try std.sys.Fs.make_dir_all(d))
             fs_file_exists(d)
@@ -692,7 +650,7 @@ priv fn start_capture_effect(
     m.rt.capture_short_px = std.num.min(cfg.width, cfg.height).to_f64()
     cfg.cam_visible = m.core.camera_overlay_visible && take.record_camera
     cfg.cam_shape = camera_shape_u32(m.core.settings.camera_shape)
-    let free_bytes = reel_mac.Platform.disk_free_bytes(out_dir)
+    let free_bytes = available_disk_bytes(out_dir)
     m.ui.available_disk_bytes = free_bytes
     if reel_core.check_disk_preflight(free_bytes, bitrate, out_dir) is .Block { message } {
         let _ = m.core.recorder.fail(m.core.recorder.session_id, message.clone())
@@ -707,7 +665,7 @@ priv fn start_capture_effect(
         return
     }
 
-    match try reel_mac.Platform.recorder_start(cfg) {
+    match try reel_platform.Platform.recorder_start(cfg) {
         Ok(handle) => {
             m.rt.recorder = .Some(handle)
             m.rt.active_recording_path = .Some(out_path)
@@ -736,9 +694,9 @@ priv fn stop_capture_effect(
     mut m: AppModel,
     discard: bool,
     now_s: f64,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, reel_mac.Platform } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, reel_platform.Platform } {
     if m.rt.camera is .Some(ch) {
-        let _ = platform_succeeded(try reel_mac.Platform.camera_stop(ch))
+        let _ = platform_succeeded(try reel_platform.Platform.camera_stop(ch))
         m.rt.camera = .None
     }
     let .Some(rh) = std.mem.take(mut m.rt.recorder) else {
@@ -749,7 +707,7 @@ priv fn stop_capture_effect(
         return
     }
     let rec_path_fallback = std.mem.take(mut m.rt.active_recording_path)
-    let saved_opt: Option<str> = match try reel_mac.Platform.recorder_stop(rh, discard) {
+    let saved_opt: Option<str> = match try reel_platform.Platform.recorder_stop(rh, discard) {
         Ok(p) => p
         Err(_) => .None
     }
@@ -780,7 +738,7 @@ priv fn stop_capture_effect(
             && !take.keep_separate_audio_tracks
         if dual_audio {
             let mixed_tmp = reel_core.export_temp_sibling_path(final_path, "mixed")
-            let mixed_ok = platform_succeeded(try reel_mac.Platform.mix_audio(
+            let mixed_ok = platform_succeeded(try reel_platform.Platform.mix_audio(
                 final_path,
                 mixed_tmp,
                 take.mic_volume.to_f32(),
@@ -798,7 +756,7 @@ priv fn stop_capture_effect(
                 default_name: .Some(reel_core.file_name_from_path(final_path))
                 allowed_extensions: ["mp4"]
             }
-            if (try reel_mac.Platform.save_file(opts)) is Ok(.Some(chosen)) {
+            if (try reel_platform.Platform.save_file(opts)) is Ok(.Some(chosen)) {
                 if fs_succeeded(try std.sys.Fs.rename(final_path, chosen)) {
                     final_path = chosen
                 }
@@ -845,7 +803,7 @@ pub fn execute_effects(
     mut m: AppModel,
     move effects: Vec<reel_core.AppEffect>,
     now_s: f64,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, reel_mac.Platform } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, reel_platform.Platform } {
     for eff in move effects {
         match move eff {
             .OpenWindow { win, .. } => {
@@ -877,18 +835,18 @@ pub fn execute_effects(
                 sync_status_item_diffed(mut m, state, title)
             }
             .PlaySoundCue { cue } => {
-                let _ = platform_succeeded(try reel_mac.Platform.play_sound(map_sound_cue(cue)))
+                let _ = platform_succeeded(try reel_platform.Platform.play_sound(map_sound_cue(cue)))
             }
             .ShowToast { message } => {
                 if m.core.active_preview_id is .Some(pid) {
                     m.ui.preview_toasts.insert(pid, (message.clone(), .Neutral))
                 } else {
                     let note = ui.desktop.Notification { title: "Reel", body: message }
-                    let _ = platform_succeeded(try reel_mac.Platform.notify(note))
+                    let _ = platform_succeeded(try reel_platform.Platform.notify(note))
                 }
             }
             .SaveSettings => {
-                save_app_settings(m.rt.home_dir, m.core.settings)
+                save_app_settings(m.rt.directories.settings, m.core.settings)
             }
             .SyncHotkeys { .. } => {
                 m.rt.pending_hotkeys_sync = true
@@ -904,10 +862,10 @@ pub fn execute_effects(
                 refresh_sources(mut m)
             }
             .ProbeScreenPermission => {
-                let granted = reel_mac.Platform.probe_screen_sck()
-                let in_effect = reel_mac.Platform.perm_screen_preflight()
-                let mic = map_auth_status(reel_mac.Platform.perm_mic_status())
-                let cam = map_auth_status(reel_mac.Platform.perm_cam_status())
+                let granted = reel_platform.Platform.probe_screen_capture()
+                let in_effect = reel_platform.Platform.perm_screen_preflight()
+                let mic = map_auth_status(reel_platform.Platform.perm_mic_status())
+                let cam = map_auth_status(reel_platform.Platform.perm_cam_status())
                 let _ = m.core.permissions.refresh(
                     reel_core.ScreenAccessCheck {
                         in_effect: in_effect || granted
@@ -921,21 +879,21 @@ pub fn execute_effects(
             .RequestPermission { permission } => {
                 match permission {
                     .Microphone => {
-                        let _ = platform_succeeded(try reel_mac.Platform.perm_request_mic())
+                        let _ = platform_succeeded(try reel_platform.Platform.perm_request_mic())
                     }
                     .Camera => {
-                        let _ = platform_succeeded(try reel_mac.Platform.perm_request_cam())
+                        let _ = platform_succeeded(try reel_platform.Platform.perm_request_cam())
                     }
                     .ScreenRecording => {
-                        let _ = platform_succeeded(try reel_mac.Platform.open_url(permission.settings_url()))
+                        let _ = platform_succeeded(try reel_platform.Platform.open_privacy_settings(permission))
                     }
                 }
             }
-            .OpenSystemSettings { url } => {
-                let _ = platform_succeeded(try reel_mac.Platform.open_url(url))
+            .OpenSystemSettings(permission) => {
+                let _ = platform_succeeded(try reel_platform.Platform.open_privacy_settings(permission))
             }
             .RelaunchApp => {
-                if reel_mac.Platform.relaunch_self() {
+                if reel_platform.Platform.relaunch_self() {
                     m.rt.pending_quit_runner = true
                 } else {
                     m.core.banner_error = .Some(reel_core.PERM_RELAUNCH_FAILED)
@@ -944,10 +902,10 @@ pub fn execute_effects(
             }
             .StartAudioMeter { device_uid } => {
                 if m.rt.meter is .Some(old_m) {
-                    let _ = platform_succeeded(try reel_mac.Platform.meter_stop(old_m))
+                    let _ = platform_succeeded(try reel_platform.Platform.meter_stop(old_m))
                     m.rt.meter = .None
                 }
-                if (try reel_mac.Platform.meter_start(device_uid ?? "")) is Ok(mh) {
+                if (try reel_platform.Platform.meter_start(device_uid ?? "")) is Ok(mh) {
                     m.rt.meter = .Some(mh)
                 } else {
                     m.core.audio_meter.has_error = true
@@ -955,16 +913,16 @@ pub fn execute_effects(
             }
             .StopAudioMeter => {
                 if m.rt.meter is .Some(mh) {
-                    let _ = platform_succeeded(try reel_mac.Platform.meter_stop(mh))
+                    let _ = platform_succeeded(try reel_platform.Platform.meter_stop(mh))
                     m.rt.meter = .None
                 }
             }
             .PrepareCameraPreview { device_uid } => {
                 if m.rt.camera is .Some(old_c) {
-                    let _ = platform_succeeded(try reel_mac.Platform.camera_stop(old_c))
+                    let _ = platform_succeeded(try reel_platform.Platform.camera_stop(old_c))
                     m.rt.camera = .None
                 }
-                if (try reel_mac.Platform.camera_start(device_uid ?? "")) is Ok(ch) {
+                if (try reel_platform.Platform.camera_start(device_uid ?? "")) is Ok(ch) {
                     m.rt.camera = .Some(ch)
                     m.ui.camera_disconnected = false
                 } else {
@@ -973,7 +931,7 @@ pub fn execute_effects(
             }
             .DiscardCameraPreview => {
                 if m.rt.camera is .Some(ch) {
-                    let _ = platform_succeeded(try reel_mac.Platform.camera_stop(ch))
+                    let _ = platform_succeeded(try reel_platform.Platform.camera_stop(ch))
                     m.rt.camera = .None
                 }
                 m.ui.camera_image = ui.ImageId.none()
@@ -983,7 +941,7 @@ pub fn execute_effects(
             }
             .SetCapturePaused { paused } => {
                 if m.rt.recorder is .Some(rh) {
-                    let _ = platform_succeeded(try reel_mac.Platform.recorder_set_paused(rh, paused))
+                    let _ = platform_succeeded(try reel_platform.Platform.recorder_set_paused(rh, paused))
                 }
             }
             .StopCapture => {
@@ -1018,7 +976,7 @@ pub fn execute_effects(
                 }
             }
             .TrashFile { path, preview_id } => {
-                let res = try reel_mac.Platform.trash_file(path)
+                let res = try reel_platform.Platform.trash_file(path)
                 if preview_id is .Some(pid) {
                     let (ok, err_msg): (bool, Option<str>) = match res {
                         Ok(_) => (true, .None)
@@ -1036,21 +994,22 @@ pub fn execute_effects(
                 }
             }
             .RevealInFinder { path } => {
-                if (try reel_mac.Platform.reveal_file(path)) is Err(_) {
+                if (try reel_platform.Platform.reveal_file(path)) is Err(_) {
                     m.core.banner_error = .Some(reel_core.finder_reveal_failure_message(path))
                     sync_menus_diffed(mut m)
                 }
             }
             .OpenFolder { path } => {
-                let _ = fs_succeeded(try std.sys.Fs.make_dir_all(path))
-                let _ = platform_succeeded(try reel_mac.Platform.reveal_file(path))
+                let dir = if path.trim().is_empty() { m.rt.directories.recordings.clone() } else { path.clone() }
+                let _ = fs_succeeded(try std.sys.Fs.make_dir_all(dir))
+                let _ = platform_succeeded(try reel_platform.Platform.reveal_file(dir))
             }
             .StartExport { preview_id, preset, activity } => {
                 start_export_for_preview(mut m, preview_id, preset, activity)
             }
             .CancelExport { preview_id } => {
                 if m.rt.exports.lookup(preview_id) is .Some(eh) {
-                    let _ = platform_succeeded(try reel_mac.Platform.export_cancel(eh))
+                    let _ = platform_succeeded(try reel_platform.Platform.export_cancel(eh))
                 }
             }
             .PromptDiscardConfirmation => {
@@ -1070,7 +1029,7 @@ pub fn execute_effects(
             }
             .CheckForUpdates => {
                 m.ui.about_update_status = .Checking
-                let ok = reel_mac.Platform.check_updates()
+                let ok = reel_platform.Platform.check_updates()
                 if ok {
                     m.ui.about_update_status = .UpToDate
                     m.ui.about_update_detail = "Update check launched"
@@ -1089,7 +1048,7 @@ pub fn execute_effects(
 }
 
 /// Flushes every queued debounced xattr edit save immediately (used on quit/close).
-pub fn flush_all_pending_edit_saves(mut m: AppModel) needs { reel_mac.Platform } {
+pub fn flush_all_pending_edit_saves(mut m: AppModel) needs { reel_platform.Platform } {
     let saves = std.mem.take(mut m.rt.pending_edit_saves)
     for (_, save) in saves.entries() {
         persist_preview_edits_xattr(save.file_path, save.xattr_json)
@@ -1097,7 +1056,7 @@ pub fn flush_all_pending_edit_saves(mut m: AppModel) needs { reel_mac.Platform }
 }
 
 /// Flushes only debounced xattr edit saves whose deadline has passed.
-pub fn flush_due_edit_saves(mut m: AppModel, now_s: f64) needs { reel_mac.Platform } {
+pub fn flush_due_edit_saves(mut m: AppModel, now_s: f64) needs { reel_platform.Platform } {
     let due_ids: Vec<u64> = []
     for (pid, save) in m.rt.pending_edit_saves.entries() {
         if now_s >= save.due_s {
@@ -1112,27 +1071,27 @@ pub fn flush_due_edit_saves(mut m: AppModel, now_s: f64) needs { reel_mac.Platfo
 }
 
 /// Tears down any live OS capture/meter/player/export handles cleanly.
-pub fn shutdown_runtime_handles(mut m: AppModel) needs { reel_mac.Platform } {
+pub fn shutdown_runtime_handles(mut m: AppModel) needs { reel_platform.Platform } {
     if m.rt.meter is .Some(mh) {
-        let _ = platform_succeeded(try reel_mac.Platform.meter_stop(mh))
+        let _ = platform_succeeded(try reel_platform.Platform.meter_stop(mh))
         m.rt.meter = .None
     }
     if m.rt.camera is .Some(ch) {
-        let _ = platform_succeeded(try reel_mac.Platform.camera_stop(ch))
+        let _ = platform_succeeded(try reel_platform.Platform.camera_stop(ch))
         m.rt.camera = .None
     }
     if m.rt.recorder is .Some(rh) {
-        let _ = platform_ok(try reel_mac.Platform.recorder_stop(rh, true))
+        let _ = platform_ok(try reel_platform.Platform.recorder_stop(rh, true))
         m.rt.recorder = .None
     }
     let players = std.mem.take(mut m.rt.players)
     for (_, ph) in players.entries() {
-        let _ = platform_succeeded(try reel_mac.Platform.player_close(ph))
+        let _ = platform_succeeded(try reel_platform.Platform.player_close(ph))
     }
     let exports = std.mem.take(mut m.rt.exports)
     for (_, eh) in exports.entries() {
-        let _ = platform_succeeded(try reel_mac.Platform.export_cancel(eh))
-        let _ = platform_succeeded(try reel_mac.Platform.export_close(eh))
+        let _ = platform_succeeded(try reel_platform.Platform.export_cancel(eh))
+        let _ = platform_succeeded(try reel_platform.Platform.export_close(eh))
     }
     m.rt.export_jobs.clear()
 }
@@ -1141,13 +1100,13 @@ pub fn shutdown_runtime_handles(mut m: AppModel) needs { reel_mac.Platform } {
 // Platform Wake-Pipe Event Drainer
 // ============================================================================
 
-/// Drains every queued `reel_mac.PlatformEvent` from the wake pipe and updates state.
+/// Drains every queued `reel_platform.PlatformEvent` from the wake pipe and updates state.
 pub fn drain_platform_events(
     mut m: AppModel,
     now_s: f64,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, reel_mac.Platform } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, reel_platform.Platform } {
     loop {
-        let ev_opt: Option<reel_mac.PlatformEvent> = match platform_ok(try reel_mac.Platform.poll_event()) {
+        let ev_opt: Option<reel_platform.PlatformEvent> = match platform_ok(try reel_platform.Platform.poll_event()) {
             .Some(opt) => opt
             .None => .None
         }
@@ -1158,9 +1117,9 @@ pub fn drain_platform_events(
 
 pub fn handle_platform_event(
     mut m: AppModel,
-    move ev: reel_mac.PlatformEvent,
+    move ev: reel_platform.PlatformEvent,
     now_s: f64,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, reel_mac.Platform } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, reel_platform.Platform } {
     match move ev {
         .MenuAction { id } => {
             if parse_menu_action_id(id) is .Some(action) {
@@ -1179,9 +1138,9 @@ pub fn handle_platform_event(
             }
         }
         .PermChanged { .. } => {
-            let screen_ok = reel_mac.Platform.perm_screen_preflight()
-            let mic = map_auth_status(reel_mac.Platform.perm_mic_status())
-            let cam = map_auth_status(reel_mac.Platform.perm_cam_status())
+            let screen_ok = reel_platform.Platform.perm_screen_preflight()
+            let mic = map_auth_status(reel_platform.Platform.perm_mic_status())
+            let cam = map_auth_status(reel_platform.Platform.perm_cam_status())
             let outcome = m.core.permissions.refresh(
                 reel_core.ScreenAccessCheck {
                     in_effect: screen_ok
@@ -1203,14 +1162,14 @@ pub fn handle_platform_event(
                 let rh = std.mem.take(mut m.rt.recorder)
                 let fallback = std.mem.take(mut m.rt.active_recording_path)
                 let partial: Option<str> = match rh {
-                    .Some(h) => match try reel_mac.Platform.recorder_stop(h, false) {
+                    .Some(h) => match try reel_platform.Platform.recorder_stop(h, false) {
                         Ok(.Some(p)) => .Some(p)
                         Ok(.None) => fallback
                         Err(_) => fallback
                     }
                     .None => fallback
                 }
-                let opened_ph: Option<reel_mac.PlayerHandle> = .None
+                let opened_ph: Option<reel_platform.PlayerHandle> = .None
                 let meta_opt: Option<reel_core.PreviewOpenParams> = .None
                 if partial is .Some(p_path) {
                     if open_player_and_params(p_path) is .Some((ph, params)) {
@@ -1233,13 +1192,15 @@ pub fn handle_platform_event(
                 }
             }
         }
-        .AudioLevel { rms, .. } => {
-            m.core.audio_meter.update_rms(rms.to_f64(), now_s)
+        .AudioLevel { handle, db } => {
+            if m.rt.meter is .Some(meter) && meter.raw == handle {
+                m.core.audio_meter.update_db(db, now_s)
+            }
         }
         .CameraFrameReady { handle, .. } => {
             if m.rt.camera is .Some(ch) {
                 if ch.raw == handle {
-                    if (try reel_mac.Platform.camera_copy_frame(ch)) is Ok(.Some(frame)) {
+                    if (try reel_platform.Platform.camera_copy_frame(ch)) is Ok(.Some(frame)) {
                         m.rt.pending_camera_frame = .Some(move frame)
                     }
                 }
@@ -1255,7 +1216,7 @@ pub fn handle_platform_event(
         .ExportDone { handle, path } => {
             if m.rt.export_jobs.remove(handle) is .Some(job) {
                 if m.rt.exports.remove(job.preview_id) is .Some(eh) {
-                    let _ = platform_succeeded(try reel_mac.Platform.export_close(eh))
+                    let _ = platform_succeeded(try reel_platform.Platform.export_close(eh))
                 }
                 let out_path = if path.is_empty() { job.output_path } else { path }
                 if m.core.preview_index(job.preview_id) is .Some(idx) {
@@ -1270,7 +1231,7 @@ pub fn handle_platform_event(
         .ExportFailed { handle, message } => {
             if m.rt.export_jobs.remove(handle) is .Some(job) {
                 if m.rt.exports.remove(job.preview_id) is .Some(eh) {
-                    let _ = platform_succeeded(try reel_mac.Platform.export_close(eh))
+                    let _ = platform_succeeded(try reel_platform.Platform.export_close(eh))
                 }
                 let msg = if message.is_empty() { "Export failed." } else { message }
                 if m.core.preview_index(job.preview_id) is .Some(idx) {
@@ -1282,7 +1243,7 @@ pub fn handle_platform_event(
         .ExportCancelled { handle } => {
             if m.rt.export_jobs.remove(handle) is .Some(job) {
                 if m.rt.exports.remove(job.preview_id) is .Some(eh) {
-                    let _ = platform_succeeded(try reel_mac.Platform.export_close(eh))
+                    let _ = platform_succeeded(try reel_platform.Platform.export_close(eh))
                 }
                 if m.core.preview_index(job.preview_id) is .Some(idx) {
                     m.core.previews[idx].export_state.finish_cancelled()

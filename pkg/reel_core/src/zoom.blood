@@ -55,6 +55,7 @@ pub fn UnitPoint2D.clamped(x: f64, y: f64) -> UnitPoint2D {
 
 /// Transition ramp speed for entering and exiting a zoom scene.
 @derive(Copy, Eq, Show)
+@repr(u32)
 pub enum ZoomSpeed {
     Fast,
     Normal,
@@ -381,6 +382,7 @@ pub fn zoom_transition_state(time_s: f64, scene: ZoomScene) -> Option<ZoomFrameS
 
 /// A zoom scene segment mapped onto compacted (post-cut) output time for export/playback.
 @derive(Eq, Show)
+@repr(C)
 pub struct ZoomRenderScene {
     pub output_start_s: f64,
     pub output_end_s: f64,

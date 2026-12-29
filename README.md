@@ -53,12 +53,18 @@ A lightweight macOS screen recording app built with Blood 0.0.26 and ScreenCaptu
 
 ## Architecture
 
-Reel is a Blood 0.0.26 workspace (`workspace.blood`) organized into four packages, keeping over 90% of handwritten production source in Blood (`just ratio`):
+Reel separates the shared Blood app from its desktop backend. The shared packages can be tested together with `blood test reel_core reel_platform reel_ui reel_app`.
 
-- `pkg/reel_core` — pure Blood domain state, permissions, source matching, settings/profiles, region geometry, recording lifecycle, cursor timeline, clip/zoom editing, file storage, and export planning
-- `pkg/reel_ui` — Blood desktop views, theme, reusable controls, picker, settings, overlays, and post-recording editor timeline
-- `pkg/reel_mac` — Blood FFI boundary plus a minimal Objective-C macOS adapter (`pkg/reel_mac/native/reel_mac.m`) for ScreenCaptureKit, AVFoundation, AppKit status item/menus, global hotkeys, and system integrations
-- `app` — Blood executable entry point (`reel.main`) wiring state, projections, and platform effects
+- `pkg/reel_core` owns recording state, sample timing, overlay geometry, encoding settings, file and timeline rules, and export plans. Preview and export use the same zoom calculations.
+- `pkg/reel_ui` draws the picker, settings, overlays, and editor.
+- `pkg/reel_platform` defines the services the app needs and provides a fake backend for headless tests.
+- `app` contains the shared `reel_app` runner, projections, and effects.
+- `pkg/reel_mac` implements those services in Blood. Its Objective-C bridge handles Apple framework objects, asynchronous media pipelines, and native events.
+- `app/macos` supplies the macOS services and calls `reel_app.run_cli`. The executable entry point is still `reel.main`.
+
+For a Linux port, implement `reel_platform.Platform` and supply a launcher with the appropriate window and desktop hosts. The shared packages have no dependency on `reel_mac`. Linux capture, audio, encoding, and desktop integration still need a backend. Some UI labels and saved shortcut codes still follow macOS conventions.
+
+`just ratio` measures handwritten production source under `pkg` and `app`. It counts macOS-specific Blood as Blood.
 
 ## Requirements
 

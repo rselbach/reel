@@ -413,7 +413,7 @@ priv struct CursorPayloadEnvelope {
 }
 
 @derive(Copy, std.Json)
-priv struct CursorPayloadJson {
+pub struct CursorPayloadJson {
     version: u64,
     position: Option<CursorPoint>,
     pressedButtons: u64,
@@ -467,6 +467,13 @@ pub fn decode_cursor_payload_json(
     } catch {
         std.json.Bad { .. } => fail .InvalidJson,
     }
+    payload.at_time(time_s)?
+}
+
+/// Native media containers supply the timestamp separately from the payload.
+pub fn CursorPayloadJson.at_time(payload: CursorPayloadJson, time_s: f64) -> Option<CursorSample> fails { CursorCodecError } {
+    if payload.version != CURSOR_METADATA_VERSION { return .None }
+    if !std.f64.is_finite(time_s) { fail .InvalidSample }
     if payload.position is .Some(p) {
         if !std.f64.is_finite(p.x) || !std.f64.is_finite(p.y) {
             fail .InvalidSample

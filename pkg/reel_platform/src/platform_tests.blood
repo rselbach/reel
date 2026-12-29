@@ -1,0 +1,147 @@
+namespace reel_platform
+
+test "Platform.Fake covers status bar, permissions, xattrs, system ops, and events" {
+    provide { Platform.Fake } {
+        assert Platform.wake_fd() == 42i32
+        assert Platform.poll_event()?.is_none()
+
+        FakePlatformCtrl.push_event(PlatformEvent.StatusLeftClick)
+        FakePlatformCtrl.push_event(PlatformEvent.MenuAction { id: "open.picker" })
+        assert Platform.poll_event()? is .Some(.StatusLeftClick)
+        assert Platform.poll_event()? is .Some(.MenuAction { id }) && id == "open.picker"
+        assert Platform.poll_event()?.is_none()
+
+        Platform.status_init()?
+        Platform.status_set_state(.Recording, "00:42")?
+        let item = reel_core.MenuRow.Item { id: 1u32, label: "Stop Recording", shortcut: .None, enabled: true, checked: false }
+        Platform.status_set_menu([item.clone()])?
+        Platform.app_set_menu([.Submenu { label: "Reel", items: [item] }])?
+        Platform.play_sound(.Start)?
+        Platform.play_sound(.Stop)?
+
+        FakePlatformCtrl.set_permissions(false, true, .NotDetermined, .Denied)
+        assert !Platform.perm_screen_preflight()
+        assert Platform.probe_screen_capture()
+        assert Platform.perm_mic_status() == .NotDetermined
+        assert Platform.perm_cam_status() == .Denied
+        Platform.perm_request_mic()?
+        Platform.perm_request_cam()?
+        assert Platform.relaunch_self()
+
+        let edit_path = "/Users/jeff/Movies/Reel/GreendaleTour.mp4"
+        let attr = "com.rselbach.reel.edits"
+        assert Platform.xattr_get(edit_path, attr)?.is_none()
+        Platform.xattr_set(edit_path, attr, std.bytes.of_str("{\"version\":1}"))?
+        let .Some(got) = Platform.xattr_get(edit_path, attr)? else { assert false; return }
+        assert std.text.from_utf8(got)? == "{\"version\":1}"
+        Platform.xattr_remove(edit_path, attr)?
+        assert Platform.xattr_get(edit_path, attr)?.is_none()
+
+        FakePlatformCtrl.set_disk_free(.Some(5368709120u64))
+        assert Platform.disk_free_bytes("/Users/jeff/Movies/Reel") == .Some(5368709120u64)
+        assert Platform.launch_at_login_status() == .NotRegistered
+        Platform.launch_at_login_set(true)?
+        assert Platform.launch_at_login_status() == .Enabled
+
+        Platform.trash_file(edit_path)?
+        Platform.share_file(0u64, edit_path)?
+        assert Platform.check_updates()
+
+        FakePlatformCtrl.set_bundle_info(BundleInfo { version: "0.8.0", git_commit: "dean001", uses_24h_clock: true })
+        let b = Platform.bundle_info()?
+        assert b.git_commit == "dean001"
+
+        let snap = FakePlatformCtrl.snapshot()
+        assert snap.status_inited
+        assert snap.status_state == .Recording
+        assert snap.status_title == "00:42"
+        assert snap.played_sounds.len() == 2u64
+        assert snap.mic_requests == 1u64
+        assert snap.cam_requests == 1u64
+        assert snap.relaunch_calls == 1u64
+        assert snap.trashed_files.len() == 1u64
+        assert snap.shared_files.len() == 1u64
+        assert snap.update_checks == 1u64
+    }
+}
+
+test "Platform.Fake covers sources, meter, camera, recorder, player, export, and desktop" {
+    provide { Platform.Fake } {
+        FakePlatformCtrl.set_sources(SourceCatalog {
+            displays: [DisplayDesc { id: 1u32, name: "Greendale Lab Display", width: 2560u32, height: 1440u32, scale: 2.0 }],
+            windows: [WindowDesc { id: 77u32, title: "Paintball Rules", app_name: "Notes", pid: 900i32 }],
+            audio_devices: [AudioDeviceDesc { uid: "mic-britta", name: "Britta's Mic", is_default: true }],
+            cameras: [CameraDeviceDesc { uid: "cam-shirley", name: "Shirley's Webcam", is_front: true, is_default: true }],
+        })
+        let cat = Platform.enum_sources()?
+        assert cat.displays.len() == 1u64
+        let thumb = Platform.capture_thumbnail(true, 1u32, 320u32, 180u32)?
+        assert thumb.bytes.len() == thumb.width.to_u64() * thumb.height.to_u64() * 4u64
+
+        let mh = Platform.meter_start("mic-britta")?
+        Platform.meter_stop(mh)?
+        assert (try Platform.meter_stop(mh)) is .Err(.InvalidHandle)
+
+        let ch = Platform.camera_start("cam-shirley")?
+        assert Platform.camera_copy_frame(ch)?.is_none()
+        FakePlatformCtrl.set_camera_frame(.Some(ImageFrame { width: 2u32, height: 2u32, bytes: Vec.filled<u8>(16u64, 0xCCu8) }))
+        let .Some(cf) = Platform.camera_copy_frame(ch)? else { assert false; return }
+        assert cf.width == 2u32 && cf.bytes.len() == 16u64
+        Platform.camera_stop(ch)?
+
+        let rh = Platform.recorder_start(RecorderConfig { output_path: "/Users/troy/Movies/Reel/Take1.mp4" })?
+        Platform.recorder_set_paused(rh, true)?
+        Platform.recorder_set_paused(rh, false)?
+        Platform.recorder_update_camera(rh, CameraOverlayUpdate { norm_x: 0.9, norm_y: 0.1, size_px: 200.0, shape: 1u32, visible: true })?
+        Platform.recorder_push_cursor(rh, reel_core.CursorSample.new(2.5, .Some(reel_core.CursorPoint { x: 0.5, y: 0.5 }), 1u64, true))?
+        let saved = Platform.recorder_stop(rh, false)?
+        assert saved == .Some("/Users/troy/Movies/Reel/Take1.mp4")
+
+        let rh2 = Platform.recorder_start(RecorderConfig { output_path: "/Users/troy/Movies/Reel/DiscardMe.mp4" })?
+        assert Platform.recorder_stop(rh2, true)?.is_none()
+        Platform.mix_audio("/tmp/in.mp4", "/tmp/out.mp4", 1.0f32, 0.8f32)?
+
+        FakePlatformCtrl.set_player_meta(PlayerMeta { duration_s: 24.0, width: 1920u32, height: 1080u32, fps: 60.0, has_audio: true })
+        let opened = Platform.player_open("/Users/troy/Movies/Reel/Take1.mp4")?
+        assert opened.meta.duration_s == 24.0
+        let frame = Platform.player_seek_and_frame(opened.handle, 3.0, full_frame_crop())?
+        assert frame.bytes.len() == frame.width.to_u64() * frame.height.to_u64() * 4u64
+        Platform.player_set_audio(opened.handle, PlayerAudioState { playing: true, rate: 2.0f32, volume: 0.75f32, muted: false, seek_t_s: 3.0 })?
+        Platform.player_close(opened.handle)?
+        assert (try Platform.player_close(opened.handle)) is .Err(.InvalidHandle)
+
+        let .Some(edit) = reel_core.TimelineEdit.new(2.0) else { assert false; return }
+        let .Some(plan) = reel_core.plan_export(edit, 1920u64, 1080u64, .AnimatedGif) else { assert false; return }
+        let eh = Platform.export_start(ExportPlanRequest { source_path: "/tmp/in.mp4", output_path: "/tmp/out.gif", plan: plan.clone() })?
+        let .Some(job) = FakePlatformCtrl.snapshot().active_exports.lookup(eh.raw) else { assert false; return }
+        assert job.plan == plan
+        Platform.export_cancel(eh)?
+        Platform.export_close(eh)?
+        assert (try Platform.export_cancel(eh)) is .Err(.InvalidHandle)
+
+        FakePlatformCtrl.set_next_open_reply(.Some(["/Users/troy/Movies/Reel"]))
+        assert Platform.open_files(ui.desktop.OpenFileOptions {})? == .Some(["/Users/troy/Movies/Reel"])
+        FakePlatformCtrl.set_next_save_reply(.Some("/Users/troy/Movies/Reel/Export.mp4"))
+        assert Platform.save_file(ui.desktop.SaveFileOptions {})? == .Some("/Users/troy/Movies/Reel/Export.mp4")
+        Platform.open_url("https://greendale.example/reel")?
+        Platform.reveal_file("/Users/troy/Movies/Reel/Take1.mp4")?
+        Platform.clipboard_write_files(["/Users/troy/Movies/Reel/Take1.mp4"])?
+        Platform.clipboard_write_png([0x89u8, 0x50u8, 0x4Eu8, 0x47u8])?
+        Platform.notify(ui.desktop.Notification { title: "Reel", body: "Saved Troy's recording" })?
+        Platform.set_dock_badge(.Some("REC"))?
+
+        FakePlatformCtrl.set_next_error(.Some(PlatformError.Failed { message: "Pierce unplugged the mic" }))
+        assert (try Platform.trash_file("/tmp/none.mp4")) is .Err(.Failed { message }) && message == "Pierce unplugged the mic"
+
+        let snap = FakePlatformCtrl.snapshot()
+        assert snap.pushed_cursors.len() == 1u64
+        assert snap.mixed_pairs.len() == 1u64
+        assert snap.cancelled_exports.len() == 1u64
+        assert snap.opened_urls.len() == 1u64
+        assert snap.revealed_files.len() == 1u64
+        assert snap.clipboard_files.len() == 1u64
+        assert snap.clipboard_pngs.len() == 1u64
+        assert snap.notifications.len() == 1u64
+        assert snap.dock_badge == .Some("REC")
+    }
+}

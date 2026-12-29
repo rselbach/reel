@@ -90,7 +90,7 @@ priv fn menu_has_label(rows: [MenuRow], label: str) -> bool {
     false
 }
 
-priv fn menu_item_for_action(rows: [MenuRow], action: MenuAction) -> Option<(str, str, bool, bool)> {
+priv fn menu_item_for_action(rows: [MenuRow], action: MenuAction) -> Option<(str, MenuShortcut, bool, bool)> {
     let want = encode_menu_action_id(action)
     for r in rows {
         if r is .Item { id, label, shortcut, enabled, checked } {
@@ -296,7 +296,7 @@ test "status menu reflects permission gate, recording clock, paused state, and i
         return
     }
     assert quick_row.0 == "Record Entire Screen"
-    assert quick_row.1 == "⇧⌘R"
+    assert quick_row.1 == .Global(HotkeyBinding.toggle_default())
     assert menu_item_for_action(idle_menu.view_of(), .StartRecording) is .Some(_)
     assert menu_item_for_action(idle_menu.view_of(), .CheckForUpdates) is .Some(_)
 
@@ -335,17 +335,17 @@ test "status menu reflects permission gate, recording clock, paused state, and i
         return
     }
     assert pause_item.0 == "Pause Recording"
-    assert pause_item.1 == "⇧⌘P"
+    assert pause_item.1 == .Global(HotkeyBinding.pause_default())
     let .Some(stop_item) = menu_item_for_action(rec_menu.view_of(), .StopRecording) else {
         assert false
         return
     }
-    assert stop_item.1 == "⇧⌘R"
+    assert stop_item.1 == .Global(HotkeyBinding.toggle_default())
     let .Some(disc_item) = menu_item_for_action(rec_menu.view_of(), .DiscardRecording) else {
         assert false
         return
     }
-    assert disc_item.1 == "⌥⇧⌘R"
+    assert disc_item.1 == .Global(HotkeyBinding.discard_default())
 
     // 4. Paused at 01:24
     let _ = idle.toggle_pause(184.0)

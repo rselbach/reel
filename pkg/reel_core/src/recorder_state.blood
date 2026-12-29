@@ -9,11 +9,16 @@ pub const COUNTDOWN_HUD_SIZE: f64 = 274.0
 
 /// A 2D rectangle (bottom-left origin) used for HUD, window, and compositor layout.
 @derive(Copy, Eq, Show)
+@repr(C)
 pub struct CompositorRect {
     pub x: f64,
     pub y: f64,
     pub width: f64,
     pub height: f64,
+}
+
+pub fn CompositorRect.translated(r: CompositorRect, dx: f64, dy: f64) -> CompositorRect {
+    CompositorRect { x: r.x + dx, y: r.y + dy, ..r }
 }
 
 pub fn CompositorRect.mid_x(r: CompositorRect) -> f64 {
@@ -936,11 +941,12 @@ pub fn plan_window_frame(
     let raw_h = std.f64.round(content_h + padding * 2.0).to_u64()
     let canvas_w = (raw_w - (raw_w % 2u64)).to_f64()
     let canvas_h = (raw_h - (raw_h % 2u64)).to_f64()
-    let origin_x = std.f64.round((canvas_w - content_w) / 2.0)
-    let origin_y = std.f64.round((canvas_h - content_h) / 2.0)
     let corner_radius = std.f64.round(longer * WINDOW_FRAME_CORNER_RADIUS_FRACTION)
     let shadow_blur = padding * WINDOW_FRAME_SHADOW_BLUR_FRACTION
-    let shadow_offset_y = -(shadow_blur * 0.4)
+    let placement = frame_placement(canvas_w, canvas_h, content_w, content_h, shadow_blur)
+    let origin_x = placement.x
+    let origin_y = placement.y
+    let shadow_offset_y = placement.shadow_offset_y
     let reach = std.f64.ceil(shadow_blur * 3.0)
     let sx0 = std.f64.max(0.0, origin_x - reach)
     let sy0 = std.f64.max(0.0, origin_y + shadow_offset_y - reach)
@@ -1084,14 +1090,10 @@ pub fn plan_camera_pip(
         ),
         .None => corner.normalized(),
     }
-    let avail_w = content_rect.width - side
-    let avail_h = content_rect.height - side
-    let ox = content_rect.x + coords.0 * avail_w
-    let oy = content_rect.y + coords.1 * avail_h
-    let radius = match shape {
-        .Circle => side / 2.0,
-        .RoundedSquare => std.f64.round(side * CAMERA_PIP_CORNER_RADIUS_FRACTION),
-    }
+    let rect = camera_destination(content_rect, coords.0, coords.1, side)
+    let ox = rect.x
+    let oy = rect.y
+    let radius = camera_radius(side, shape)
     let scale = if std.f64.is_finite(pixels_per_point) && pixels_per_point > 0.0 {
         pixels_per_point
     } else {
@@ -1101,7 +1103,7 @@ pub fn plan_camera_pip(
     let offset_y = -(CAMERA_PIP_SHADOW_OFFSET_PT * scale)
     let reach = std.f64.ceil(blur * 3.0)
     .Some(CameraPipPlan {
-        rect: CompositorRect { x: ox, y: oy, width: side, height: side },
+        rect,
         corner_radius: radius,
         shape,
         norm_x: coords.0,
@@ -1160,6 +1162,7 @@ pub fn reposition_camera_pip_for_window_move(
 
 /// Geometry of the soft click-highlight disc drawn while a pointer button is pressed.
 @derive(Eq, Show)
+@repr(C)
 pub struct ClickRingPlan {
     pub center_x: f64,
     pub center_y: f64,
@@ -1209,23 +1212,11 @@ pub fn plan_click_ring(
     })
 }
 
-/// Seven supported watermark / text-overlay anchor positions.
-@derive(Copy, Eq, Show)
-pub enum WatermarkAnchor {
-    TopLeft,
-    Top,
-    TopRight,
-    Center,
-    BottomLeft,
-    Bottom,
-    BottomRight,
-}
-
 /// Planned watermark box and text rect constrained for long labels.
 @derive(Eq, Show)
 pub struct WatermarkPlan {
     pub text: str,
-    pub anchor: WatermarkAnchor,
+    pub anchor: WatermarkPosition,
     pub font_size: f64,
     pub max_width: f64,
     pub max_height: f64,
@@ -1237,7 +1228,7 @@ pub struct WatermarkPlan {
 /// trimming whitespace and constraining long labels to 85% width and 35% height.
 pub fn plan_watermark(
     raw_text: str,
-    anchor: WatermarkAnchor,
+    anchor: WatermarkPosition,
     content_rect: CompositorRect,
     measured_text_w: f64,
     measured_text_h: f64,
@@ -1251,11 +1242,35 @@ pub fn plan_watermark(
     {
         return .None
     }
+    let layout = watermark_layout(anchor, content_rect, measured_text_w, measured_text_h)
+    let box_rect = layout.box_rect
+    .Some(WatermarkPlan {
+        text: trimmed, anchor, font_size: layout.font_size,
+        max_width: content_rect.width * WATERMARK_MAX_WIDTH_FRACTION,
+        max_height: content_rect.height * WATERMARK_MAX_HEIGHT_FRACTION,
+        box_rect,
+        text_rect: layout.local_text_rect.translated(box_rect.x, box_rect.y),
+    })
+}
+
+/// Ask the backend to measure with these limits first, then lay out the measured glyphs.
+@repr(C)
+pub struct WatermarkLayout {
+    pub font_size: f64
+    pub radius: f64
+    pub limit_w: f64
+    pub limit_h: f64
+    pub box_rect: CompositorRect
+    pub local_text_rect: CompositorRect
+}
+
+pub fn watermark_layout(anchor: WatermarkPosition, content_rect: CompositorRect,
+    measured_text_w: f64, measured_text_h: f64) -> WatermarkLayout {
     let min_side = std.f64.min(content_rect.width, content_rect.height)
     let font_size = std.f64.max(18.0, min_side * 0.045)
     let max_width = content_rect.width * WATERMARK_MAX_WIDTH_FRACTION
     let max_height = content_rect.height * WATERMARK_MAX_HEIGHT_FRACTION
-    let margin = std.f64.max(16.0, min_side * 0.03)
+    let margin = std.f64.max(24.0, min_side * 0.04)
 
     let h_pad = std.f64.ceil(font_size * 0.6)
     let v_pad = std.f64.ceil(font_size * 0.35)
@@ -1276,28 +1291,11 @@ pub fn plan_watermark(
         .Center => (content_rect.height - box_h) / 2.0,
         .BottomLeft | .Bottom | .BottomRight => margin,
     }
-    let max_x = std.f64.max(margin, content_rect.width - box_w - margin)
-    let max_y = std.f64.max(margin, content_rect.height - box_h - margin)
-    let rel_x = std.f64.min(max_x, std.f64.max(margin, raw_x))
-    let rel_y = std.f64.min(max_y, std.f64.max(margin, raw_y))
-
-    .Some(WatermarkPlan {
-        text: trimmed,
-        anchor,
-        font_size,
-        max_width,
-        max_height,
-        box_rect: CompositorRect {
-            x: content_rect.x + rel_x,
-            y: content_rect.y + rel_y,
-            width: box_w,
-            height: box_h,
-        },
-        text_rect: CompositorRect {
-            x: content_rect.x + rel_x + h_pad,
-            y: content_rect.y + rel_y + v_pad,
-            width: text_w,
-            height: text_h,
-        },
-    })
+    let x = std.f64.clamp(raw_x, 0.0, std.f64.max(0.0, content_rect.width - box_w))
+    let y = std.f64.clamp(raw_y, 0.0, std.f64.max(0.0, content_rect.height - box_h))
+    WatermarkLayout {
+        font_size, radius: font_size * 0.3, limit_w: avail_w, limit_h: avail_h,
+        box_rect: CompositorRect { x: content_rect.x + x, y: content_rect.y + y, width: box_w, height: box_h },
+        local_text_rect: CompositorRect { x: h_pad, y: v_pad, width: text_w, height: text_h },
+    }
 }

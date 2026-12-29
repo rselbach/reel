@@ -21,22 +21,19 @@ test "localized collision-safe recording filenames for 12h and 24h clocks" {
     assert picked == .Some("/Users/troy/Movies/Greendale Takes/Reel 2026-10-11 at 7.58.07 PM (3).mp4")
 }
 
-test "default movies reel folder resolution preserves stored choice on fallback" {
-    assert default_recordings_dir("/Users/troy") == "/Users/troy/Movies/Reel"
-    assert default_recordings_dir("/Users/troy/") == "/Users/troy/Movies/Reel"
-
-    let default_res = resolve_output_dir(.None, "/Users/troy", { _p => true })
+test "output directory resolution preserves stored choice on fallback" {
+    let default_res = resolve_output_dir(.None, "/Users/troy/Movies/Reel", { _p => true })
     assert default_res.effective_dir == "/Users/troy/Movies/Reel"
     assert default_res.fallback_warning.is_none()
 
     let unplugged = "/Volumes/GreendaleExternal/Takes"
-    let fallback_res = resolve_output_dir(.Some(unplugged.clone()), "/Users/troy", { _p => false })
+    let fallback_res = resolve_output_dir(.Some(unplugged.clone()), "/Users/troy/Movies/Reel", { _p => false })
     assert fallback_res.effective_dir == "/Users/troy/Movies/Reel"
     assert fallback_res.preserved_stored_dir == .Some(unplugged.clone())
     assert fallback_res.fallback_warning == .Some("Configured folder \"Takes\" is unavailable. Saving to \"Reel\" instead.")
 
     // Reconnecting the volume resolves directly back to the preserved folder.
-    let reconnected = resolve_output_dir(.Some(unplugged.clone()), "/Users/troy", { p => p == unplugged })
+    let reconnected = resolve_output_dir(.Some(unplugged.clone()), "/Users/troy/Movies/Reel", { p => p == unplugged })
     assert reconnected.effective_dir == unplugged
     assert reconnected.fallback_warning.is_none()
 }
@@ -198,4 +195,10 @@ test "rollback-safe file replacement planner handles direct swap rollback warnin
         { _p => .None },
     )
     assert failed_restore is .RollbackFailed { .. }
+}
+
+test "disk checks use the nearest existing parent on the recording volume" {
+    assert existing_ancestor("/Volumes/Greendale/Movies/Reel/", { p => p == "/Volumes/Greendale" }) == "/Volumes/Greendale"
+    assert existing_ancestor("/Greendale", { _p => false }) == "/"
+    assert existing_ancestor("Greendale", { _p => false }) == "."
 }

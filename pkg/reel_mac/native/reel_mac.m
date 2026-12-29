@@ -13,7 +13,6 @@
 #import <os/lock.h>
 #import <stdatomic.h>
 #import <sys/statvfs.h>
-#import <sys/xattr.h>
 #import <unistd.h>
 
 #define RM_WAIT(sec, block) do { \
@@ -50,8 +49,17 @@ static id rm_from_json(const uint8_t *p, size_t n) {
     return (p && n) ? [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:p length:n] options:0 error:nil] : nil;
 }
 static void rm_main(dispatch_block_t b) { if (NSThread.isMainThread) b(); else dispatch_sync(dispatch_get_main_queue(), b); }
-static NSDictionary *rm_aac(void) {
-    return @{AVFormatIDKey: @(kAudioFormatMPEG4AAC), AVSampleRateKey: @48000, AVNumberOfChannelsKey: @2, AVEncoderBitRateKey: @192000};
+// Values shared with the @repr(C) records in reel_core.
+typedef struct { uint64_t width, height; } RMSize;
+typedef struct { uint64_t sampleRate, channels, bitrate; } RMAudioEncoding;
+typedef struct { uint64_t width, height, bitrate; double quality; uint32_t fps; } RMVideoEncoding;
+typedef struct { uint64_t paused; int64_t pauseStart, resume, offset; } RMCaptureClock;
+extern RMSize reel_mac_thumbnail_size(double, double, uint32_t, uint32_t);
+extern void reel_mac_pause_clock(RMCaptureClock *, uint32_t, int64_t);
+extern int64_t reel_mac_sample_offset(const RMCaptureClock *, int64_t);
+
+static NSDictionary *rm_aac(const RMAudioEncoding *audio) {
+    return @{AVFormatIDKey: @(kAudioFormatMPEG4AAC), AVSampleRateKey: @(audio->sampleRate), AVNumberOfChannelsKey: @(audio->channels), AVEncoderBitRateKey: @(audio->bitrate)};
 }
 static void rm_pipe_locked(void) {
     if (g_pipe[0] >= 0) return;
@@ -111,7 +119,7 @@ uint64_t reel_mac_poll_event(uint8_t *out, size_t cap) {
 
 static NSStatusItem *g_status = nil;
 static NSMenu *g_status_menu = nil;
-static uint32_t g_status_state = 0;
+static BOOL g_stop_on_click = NO;
 
 @interface RMMenuTarget : NSObject @end
 @implementation RMMenuTarget
@@ -120,7 +128,7 @@ static uint32_t g_status_state = 0;
     (void)s; NSEvent *ev = NSApp.currentEvent;
     BOOL right = ev.type == NSEventTypeRightMouseUp || (ev.modifierFlags & NSEventModifierFlagControl) != 0;
     BOOL mouse = ev.type == NSEventTypeLeftMouseUp || ev.type == NSEventTypeRightMouseUp;
-    if (g_status_state == 1 && mouse && !right) { rm_push(@{@"kind": @"status_left_click"}); return; }
+    if (g_stop_on_click && mouse && !right) { rm_push(@{@"kind": @"status_left_click"}); return; }
     if (g_status && g_status_menu) { g_status.menu = g_status_menu; [g_status.button performClick:nil]; g_status.menu = nil; }
 }
 @end
@@ -159,14 +167,13 @@ int32_t reel_mac_status_init(void) {
     });
     return 0;
 }
-int32_t reel_mac_status_set_state(uint32_t state, const uint8_t *title, size_t len) {
-    NSString *t = rm_str(title, len);
+int32_t reel_mac_status_set_state(const uint8_t *symbol, size_t n, uint32_t tint, uint32_t stop, const uint8_t *title, size_t len) {
+    NSString *t = rm_str(title, len), *sym = rm_str(symbol, n);
     rm_main(^{
-        g_status_state = state; if (!g_status) return;
-        NSString *sym = state == 1 ? @"record.circle.fill" : (state == 2 ? @"pause.circle.fill" : @"record.circle");
+        g_stop_on_click = stop != 0; if (!g_status) return;
         NSImage *img = [NSImage imageWithSystemSymbolName:sym accessibilityDescription:@"Reel"];
-        if (state == 1 || state == 2) {
-            img = [img imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithHierarchicalColor:state == 1 ? NSColor.systemRedColor : NSColor.systemOrangeColor]] ?: img;
+        if (tint) {
+            img = [img imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithHierarchicalColor:tint == 1 ? NSColor.systemRedColor : NSColor.systemOrangeColor]] ?: img;
             img.template = NO;
         } else img.template = YES;
         g_status.button.image = img; g_status.button.title = t;
@@ -181,15 +188,13 @@ int32_t reel_mac_app_set_menu(const uint8_t *w, size_t n) {
     id p = rm_from_json(w, n); if (![p isKindOfClass:NSArray.class]) return -1;
     rm_main(^{ NSApp.mainMenu = rm_menu(p, @"MainMenu"); }); return 0;
 }
-int32_t reel_mac_play_sound(uint32_t kind) {
-    static NSString *const names[6] = {@"Pop", @"Tink", @"Bottle", @"Funk", @"Pop", @"Purr"};
-    if (kind >= 6) return -1;
-    rm_main(^{ [[NSSound soundNamed:names[kind]] play]; }); return 0;
+int32_t reel_mac_play_sound(const uint8_t *name, size_t n) {
+    NSString *sound = rm_str(name, n);
+    rm_main(^{ [[NSSound soundNamed:sound] play]; }); return 0;
 }
 
 // --- Permissions & System Integration ---
 
-uint32_t reel_mac_perm_screen_preflight(void) { return CGPreflightScreenCaptureAccess() ? 1u : 0u; }
 uint32_t reel_mac_perm_mic_status(void) { return (uint32_t)[AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio]; }
 uint32_t reel_mac_perm_cam_status(void) { return (uint32_t)[AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo]; }
 int32_t reel_mac_perm_request_mic(void) {
@@ -198,13 +203,14 @@ int32_t reel_mac_perm_request_mic(void) {
 int32_t reel_mac_perm_request_cam(void) {
     [AVCaptureDevice requestAccessForMediaType:AVMediaTypeVideo completionHandler:^(BOOL g) { rm_push(@{@"kind": @"perm_changed", @"perm": @"cam", @"granted": @(g)}); }]; return 0;
 }
-uint32_t reel_mac_probe_screen_sck(void) {
-    __block uint32_t ok = 0;
-    RM_WAIT(3, [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:YES completionHandler:^(SCShareableContent *c, NSError *e) {
-        ok = (c && !e) ? 1u : 0u; dispatch_semaphore_signal(_sem);
+static SCShareableContent *rm_shareable(BOOL probe) {
+    __block SCShareableContent *res = nil;
+    RM_WAIT(probe ? 3 : 5, [SCShareableContent getShareableContentExcludingDesktopWindows:probe onScreenWindowsOnly:probe completionHandler:^(SCShareableContent *c, NSError *e) {
+        if (!e) res = c; dispatch_semaphore_signal(_sem);
     }]);
-    return ok;
+    return res;
 }
+uint32_t reel_mac_probe_screen_sck(void) { return rm_shareable(YES) != nil; }
 uint32_t reel_mac_relaunch_self(void) {
     if (!NSBundle.mainBundle.bundleIdentifier) return 0u;
     __block uint32_t ok = 0;
@@ -218,28 +224,9 @@ int32_t reel_mac_trash_file(const uint8_t *p, size_t n, uint8_t *err, size_t cap
     NSError *e = nil;
     return [NSFileManager.defaultManager trashItemAtURL:[NSURL fileURLWithPath:rm_str(p, n)] resultingItemURL:nil error:&e] ? 0 : rm_err(e.localizedDescription ?: @"Trash failed", err, cap);
 }
-int64_t reel_mac_xattr_get(const uint8_t *p, size_t pn, const uint8_t *k, size_t kn, uint8_t *out, size_t cap) {
-    NSString *ps = rm_str(p, pn), *ks = rm_str(k, kn);
-    const char *fp = ps.fileSystemRepresentation, *fk = ks.UTF8String;
-    ssize_t sz = getxattr(fp, fk, NULL, 0, 0, 0);
-    if (sz < 0) return (errno == ENOATTR || errno == ENOTSUP) ? -1 : -2;
-    if (out && (size_t)sz <= cap && sz > 0) { ssize_t g = getxattr(fp, fk, out, (size_t)sz, 0, 0); return g < 0 ? -2 : (int64_t)g; }
-    return (int64_t)sz;
-}
-int32_t reel_mac_xattr_set(const uint8_t *p, size_t pn, const uint8_t *k, size_t kn, const uint8_t *v, size_t vn) {
-    return setxattr(rm_str(p, pn).fileSystemRepresentation, rm_str(k, kn).UTF8String, v, vn, 0, 0) == 0 ? 0 : -1;
-}
-int32_t reel_mac_xattr_remove(const uint8_t *p, size_t pn, const uint8_t *k, size_t kn) {
-    return (removexattr(rm_str(p, pn).fileSystemRepresentation, rm_str(k, kn).UTF8String, 0) == 0 || errno == ENOATTR || errno == ENOTSUP) ? 0 : -1;
-}
 int32_t reel_mac_disk_free_bytes(const uint8_t *p, size_t n, uint64_t *out) {
     if (!out) return -1;
     NSURL *u = [NSURL fileURLWithPath:rm_str(p, n)].URLByStandardizingPath;
-    while (![NSFileManager.defaultManager fileExistsAtPath:u.path]) {
-        NSURL *par = u.URLByDeletingLastPathComponent.URLByStandardizingPath;
-        if ([par isEqual:u]) break;
-        u = par;
-    }
     id val = nil;
     if ([u getResourceValue:&val forKey:NSURLVolumeAvailableCapacityForImportantUsageKey error:nil] && [val isKindOfClass:NSNumber.class]) {
         int64_t v = [val longLongValue]; *out = v > 0 ? (uint64_t)v : 0; return 0;
@@ -352,13 +339,6 @@ uint64_t reel_mac_bundle_info(uint8_t *out, size_t cap) {
 
 // --- Source Enumeration & Thumbnails ---
 
-static SCShareableContent *rm_shareable(void) {
-    __block SCShareableContent *res = nil;
-    RM_WAIT(5, [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:NO completionHandler:^(SCShareableContent *c, NSError *e) {
-        (void)e; res = c; dispatch_semaphore_signal(_sem);
-    }]);
-    return res;
-}
 static SCContentFilter *rm_filter(SCShareableContent *sc, BOOL is_win, uint32_t tid, CGSize *sz) {
     if (is_win) {
         for (SCWindow *w in sc.windows) if (w.windowID == tid) { if (sz) *sz = w.frame.size; return [[SCContentFilter alloc] initWithDesktopIndependentWindow:w]; }
@@ -395,7 +375,7 @@ int32_t reel_mac_window_bounds(uint32_t wid, double *out, size_t cap) {
     }
 }
 uint64_t reel_mac_enum_sources(uint8_t *out, size_t cap) {
-    SCShareableContent *sc = rm_shareable();
+    SCShareableContent *sc = rm_shareable(NO);
     NSMutableArray *disp = [NSMutableArray new], *wins = [NSMutableArray new], *aud = [NSMutableArray new], *cams = [NSMutableArray new];
     __block NSMutableDictionary *smap = [NSMutableDictionary new];
     rm_main(^{ for (NSScreen *s in NSScreen.screens) if (s.deviceDescription[@"NSScreenNumber"]) smap[s.deviceDescription[@"NSScreenNumber"]] = @{@"n": s.localizedName ?: @"Display", @"s": @(s.backingScaleFactor)}; });
@@ -417,12 +397,12 @@ uint64_t reel_mac_enum_sources(uint8_t *out, size_t cap) {
     return rm_copy(rm_to_json(@{@"displays": disp, @"windows": wins, @"audio_devices": aud, @"cameras": cams}), out, cap);
 }
 int32_t reel_mac_capture_thumbnail(uint32_t is_disp, uint32_t tid, uint32_t mw, uint32_t mh, uint8_t *out, size_t cap, uint32_t *ow, uint32_t *oh) {
-    SCShareableContent *sc = (mw && mh) ? rm_shareable() : nil; CGSize src = CGSizeZero;
+    SCShareableContent *sc = (mw && mh) ? rm_shareable(NO) : nil; CGSize src = CGSizeZero;
     SCContentFilter *f = sc ? rm_filter(sc, !is_disp, tid, &src) : nil;
     if (!f || src.width <= 0 || src.height <= 0) return -1;
-    CGFloat scf = fmin((CGFloat)mw / src.width, (CGFloat)mh / src.height);
+    RMSize size = reel_mac_thumbnail_size(src.width, src.height, mw, mh);
     SCStreamConfiguration *cfg = [SCStreamConfiguration new];
-    cfg.width = MAX(1, (size_t)llround(src.width * scf)); cfg.height = MAX(1, (size_t)llround(src.height * scf));
+    cfg.width = size.width; cfg.height = size.height;
     cfg.pixelFormat = kCVPixelFormatType_32BGRA; cfg.showsCursor = NO;
     __block CGImageRef img = NULL;
     RM_WAIT(5, [SCScreenshotManager captureImageWithFilter:f configuration:cfg completionHandler:^(CGImageRef im, NSError *e) { (void)e; if (im) img = CGImageRetain(im); dispatch_semaphore_signal(_sem); }]);
@@ -462,12 +442,10 @@ uint64_t reel_mac_meter_start(const uint8_t *uid, size_t n) {
     __weak RMMeter *wm = m;
     dispatch_source_set_event_handler(m.timer, ^{
         RMMeter *sm = wm; if (!sm) return;
-        float db = -160.f, pk = -160.f; BOOL any = NO;
-        for (AVCaptureAudioChannel *c in [sm.out connectionWithMediaType:AVMediaTypeAudio].audioChannels) {
-            if (isfinite(c.averagePowerLevel)) { db = fmaxf(db, c.averagePowerLevel); any = YES; }
-            if (isfinite(c.peakHoldLevel)) pk = fmaxf(pk, c.peakHoldLevel);
-        }
-        rm_push(@{@"kind": @"audio_level", @"handle": @(sm.handle), @"rms": @(any ? fminf(1.f, fmaxf(0.f, (db + 60.f) / 60.f)) : 0.f), @"peak": @(any ? fminf(1.f, fmaxf(0.f, (pk + 60.f) / 60.f)) : 0.f)});
+        float db = -INFINITY;
+        for (AVCaptureAudioChannel *c in [sm.out connectionWithMediaType:AVMediaTypeAudio].audioChannels)
+            if (isfinite(c.averagePowerLevel)) db = fmaxf(db, c.averagePowerLevel);
+        rm_push(@{@"kind": @"audio_level", @"handle": @(sm.handle), @"db": isfinite(db) ? @(db) : NSNull.null});
     });
     dispatch_resume(m.timer);
     return h;
@@ -526,34 +504,44 @@ static CIImage *rm_mask(CIImage *img, CIImage *mask) {
     return [img imageByApplyingFilter:@"CIBlendWithMask" withInputParameters:@{kCIInputBackgroundImageKey: CIImage.emptyImage, kCIInputMaskImageKey: mask}];
 }
 static CIImage *rm_tx(CIImage *img, CGFloat x, CGFloat y) { return [img imageByApplyingTransform:CGAffineTransformMakeTranslation(x, y)]; }
-static CIImage *rm_watermark(NSString *text, CGFloat w, CGFloat h) {
-    CGFloat fs = fmax(18.0, fmin(w, h) * 0.045);
+typedef struct { double x, y, shadowOffsetY; } RMFramePlacement;
+extern RMFramePlacement reel_mac_frame_placement(double, double, double, double, double);
+typedef struct { CGRect source, destination; double radius; } RMCameraLayout;
+typedef struct { double cx, cy, diameter, inner, outer; CGRect bounds; } RMClickRing;
+typedef struct { double font, radius, maxW, maxH; CGRect box, text; } RMWatermarkLayout;
+extern RMCameraLayout reel_mac_camera_layout(const CGRect *, double, double, double, double, double, uint32_t);
+extern uint32_t reel_mac_click_ring(const CGRect *, double, double, RMClickRing *);
+extern RMWatermarkLayout reel_mac_watermark_layout(const CGRect *, uint32_t, double, double);
+
+static CIImage *rm_watermark(NSString *text, CGRect content, uint32_t anchor) {
+    RMWatermarkLayout metrics = reel_mac_watermark_layout(&content, anchor, 0, 0);
+    CGFloat fs = metrics.font;
     CTFontRef font = CTFontCreateUIFontForLanguage(kCTFontUIFontEmphasizedSystem, fs, NULL); if (!font) return nil;
     CGColorRef fg = CGColorCreateGenericRGB(1, 1, 1, 0.95);
     CFAttributedStringRef as = CFAttributedStringCreate(kCFAllocatorDefault, (__bridge CFStringRef)text, (__bridge CFDictionaryRef)@{(id)kCTFontAttributeName: (__bridge id)font, (id)kCTForegroundColorAttributeName: (__bridge id)fg});
     CTFramesetterRef fsr = CTFramesetterCreateWithAttributedString(as);
-    CGFloat px = ceil(fs * 0.6), py = ceil(fs * 0.35);
-    CGSize lim = CGSizeMake(fmax(1, w * 0.85 - px * 2), fmax(fs, h * 0.35 - py * 2));
+    CGSize lim = CGSizeMake(metrics.maxW, metrics.maxH);
     CGSize sug = CTFramesetterSuggestFrameSizeWithConstraints(fsr, CFRangeMake(0, 0), NULL, lim, NULL);
-    CGSize sz = CGSizeMake(ceil(fmin(lim.width, fmax(1, sug.width)) + px * 2), ceil(fmin(lim.height, fmax(fs * 1.25, sug.height)) + py * 2));
+    RMWatermarkLayout layout = reel_mac_watermark_layout(&content, anchor, sug.width, sug.height);
+    CGSize sz = layout.box.size;
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
     CGContextRef ctx = CGBitmapContextCreate(NULL, (size_t)sz.width, (size_t)sz.height, 8, 0, cs, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
     CGColorSpaceRelease(cs); CIImage *res = nil;
     if (ctx) {
-        CGPathRef bg = CGPathCreateWithRoundedRect(CGRectMake(0, 0, sz.width, sz.height), fs * 0.3, fs * 0.3, NULL);
+        CGPathRef bg = CGPathCreateWithRoundedRect(CGRectMake(0, 0, sz.width, sz.height), layout.radius, layout.radius, NULL);
         CGContextSetRGBFillColor(ctx, 0, 0, 0, 0.55); CGContextAddPath(ctx, bg); CGContextFillPath(ctx); CGPathRelease(bg);
-        CGPathRef tp = CGPathCreateWithRect(CGRectMake(px, py, sz.width - px * 2, sz.height - py * 2), NULL);
+        CGPathRef tp = CGPathCreateWithRect(layout.text, NULL);
         CTFrameRef fr = CTFramesetterCreateFrame(fsr, CFRangeMake(0, 0), tp, NULL);
         CGContextSetTextMatrix(ctx, CGAffineTransformIdentity); CTFrameDraw(fr, ctx); CFRelease(fr); CGPathRelease(tp);
-        CGImageRef cgi = CGBitmapContextCreateImage(ctx); if (cgi) { res = [CIImage imageWithCGImage:cgi]; CGImageRelease(cgi); }
+        CGImageRef cgi = CGBitmapContextCreateImage(ctx); if (cgi) { res = rm_tx([CIImage imageWithCGImage:cgi], layout.box.origin.x, layout.box.origin.y); CGImageRelease(cgi); }
         CGContextRelease(ctx);
     }
     CFRelease(fsr); CFRelease(as); CGColorRelease(fg); CFRelease(font); return res;
 }
-static AVTimedMetadataGroup *rm_cursor_grp(BOOL ib, double x, double y, uint64_t btn, CMTime t) {
+static AVTimedMetadataGroup *rm_cursor_grp(NSDictionary *payload, CMTime t) {
     AVMutableMetadataItem *it = [AVMutableMetadataItem metadataItem];
     it.identifier = @"mdta/com.rselbach.reel.cursor.v1"; it.dataType = (NSString *)kCMMetadataBaseDataType_JSON;
-    it.value = @{@"version": @1, @"position": ib ? @{@"x": @(x), @"y": @(y)} : NSNull.null, @"pressedButtons": @(btn)};
+    it.value = payload;
     return [[AVTimedMetadataGroup alloc] initWithItems:@[it] timeRange:CMTimeRangeMake(t, kCMTimeInvalid)];
 }
 static AVAssetWriterInput *rm_add_in(AVAssetWriter *w, AVMediaType mt, NSDictionary *set, CMFormatDescriptionRef hint) {
@@ -565,10 +553,11 @@ static AVAssetWriterInput *rm_add_in(AVAssetWriter *w, AVMediaType mt, NSDiction
 
 @interface RMRecorder : NSObject <SCStreamDelegate, SCStreamOutput, AVCaptureAudioDataOutputSampleBufferDelegate, AVCaptureVideoDataOutputSampleBufferDelegate> {
     os_unfair_lock _lk; CVPixelBufferRef _camBuf;
-    BOOL _stopped, _started, _paused, _hasPausedAt, _hasResumedAt, _writeFailed, _camVis, _camMir, _hlClicks, _curIn, _bgGrad;
-    CMTime _pausedAt, _resumedAt, _pausedDur, _startT, _lastV, _lastM, _lastS, _lastMeta;
+    BOOL _stopped, _started, _writeFailed, _camVis, _camMir, _hlClicks, _click, _bgGrad;
+    RMCaptureClock _clock;
+    CMTime _startT, _lastV, _lastM, _lastS, _lastMeta;
     double _camX, _camY, _camSz, _curX, _curY, _pad, _cornerR, _shadow, _r0, _g0, _b0, _r1, _g1, _b1;
-    uint32_t _camShape, _wmPos; uint64_t _curBtn; size_t _outW, _outH;
+    uint32_t _camShape, _wmPos; size_t _outW, _outH;
 }
 @property (nonatomic) uint64_t handle; @property (nonatomic, copy) NSString *outPath, *wmText;
 @property (nonatomic, strong) SCStream *stream; @property (nonatomic, strong) AVAssetWriter *writer;
@@ -582,15 +571,17 @@ static AVAssetWriterInput *rm_add_in(AVAssetWriter *w, AVMediaType mt, NSDiction
 @implementation RMRecorder
 - (instancetype)init {
     if ((self = [super init])) {
-        _lk = OS_UNFAIR_LOCK_INIT; _pausedDur = kCMTimeZero; _lastV = _lastM = _lastS = _lastMeta = kCMTimeInvalid;
+        _lk = OS_UNFAIR_LOCK_INIT; _lastV = _lastM = _lastS = _lastMeta = kCMTimeInvalid;
         _ci = [CIContext contextWithOptions:@{kCIContextCacheIntermediates: @NO}];
     }
     return self;
 }
 - (void)dealloc { if (_camBuf) CVPixelBufferRelease(_camBuf); }
 - (CMTime)retime:(CMTime)pts {
-    if (_paused || (_hasPausedAt && CMTimeCompare(pts, _pausedAt) >= 0) || (_hasResumedAt && CMTimeCompare(pts, _resumedAt) < 0)) return kCMTimeInvalid;
-    return CMTimeSubtract(pts, _pausedDur);
+    if (!CMTIME_IS_NUMERIC(pts)) return kCMTimeInvalid;
+    int64_t ns = CMTimeConvertScale(pts, NSEC_PER_SEC, kCMTimeRoundingMethod_Default).value;
+    int64_t offset = reel_mac_sample_offset(&_clock, ns);
+    return offset < 0 ? kCMTimeInvalid : CMTimeSubtract(pts, CMTimeMake(offset, NSEC_PER_SEC));
 }
 - (CIImage *)composite:(CVPixelBufferRef)src cam:(CVPixelBufferRef)cam {
     CIImage *img = [CIImage imageWithCVPixelBuffer:src]; CGSize ss = img.extent.size; CGRect cr = CGRectMake(0, 0, ss.width, ss.height);
@@ -602,39 +593,35 @@ static AVAssetWriterInput *rm_add_in(AVAssetWriter *w, AVMediaType mt, NSDiction
             [g setValue:c0 forKey:@"inputColor0"]; [g setValue:[CIColor colorWithRed:_r1 green:_g1 blue:_b1 alpha:1] forKey:@"inputColor1"];
             bg = [g.outputImage imageByCroppingToRect:cv];
         } else bg = [[CIImage imageWithColor:c0] imageByCroppingToRect:cv];
-        CGFloat ox = round(((CGFloat)_outW - ss.width) / 2.0), oy = round(((CGFloat)_outH - ss.height) / 2.0);
+        RMFramePlacement frame = reel_mac_frame_placement(_outW, _outH, ss.width, ss.height, _shadow);
         if (_shadow > 0) {
-            CIImage *sh = [[rm_tx(rm_rrect(ss, _cornerR, [CIColor colorWithRed:0 green:0 blue:0 alpha:0.45]), ox, oy - _shadow * 0.4)
+            CIImage *sh = [[rm_tx(rm_rrect(ss, _cornerR, [CIColor colorWithRed:0 green:0 blue:0 alpha:0.45]), frame.x, frame.y + frame.shadowOffsetY)
                 imageByApplyingFilter:@"CIGaussianBlur" withInputParameters:@{kCIInputRadiusKey: @(_shadow)}] imageByCroppingToRect:cv];
             bg = [sh imageByCompositingOverImage:bg];
         }
-        img = [[rm_tx(rm_mask(img, rm_rrect(ss, _cornerR, CIColor.whiteColor)), ox, oy) imageByCompositingOverImage:bg] imageByCroppingToRect:cv];
-        cr = CGRectMake(ox, oy, ss.width, ss.height);
+        img = [[rm_tx(rm_mask(img, rm_rrect(ss, _cornerR, CIColor.whiteColor)), frame.x, frame.y) imageByCompositingOverImage:bg] imageByCroppingToRect:cv];
+        cr = CGRectMake(frame.x, frame.y, ss.width, ss.height);
     }
     if (_camVis && cam && _camSz > 1) {
         CIImage *ci = [CIImage imageWithCVPixelBuffer:cam];
-        CGFloat cw = CVPixelBufferGetWidth(cam), ch = CVPixelBufferGetHeight(cam), side = fmin(cw, ch);
-        if (_camMir) ci = rm_tx([ci imageByApplyingTransform:CGAffineTransformMakeScale(-1, 1)], cw, 0);
-        CGRect sq = CGRectMake(floor((cw - side) / 2), floor((ch - side) / 2), side, side);
-        ci = [rm_tx([ci imageByCroppingToRect:sq], -sq.origin.x, -sq.origin.y) imageByApplyingTransform:CGAffineTransformMakeScale(_camSz / side, _camSz / side)];
-        ci = rm_mask(ci, rm_rrect(CGSizeMake(_camSz, _camSz), _camShape == 0 ? _camSz / 2.0 : _camSz * 0.22, CIColor.whiteColor));
-        img = [rm_tx(ci, round(cr.origin.x + _camX * fmax(0, cr.size.width - _camSz)), round(cr.origin.y + _camY * fmax(0, cr.size.height - _camSz))) imageByCompositingOverImage:img];
+        RMCameraLayout layout = reel_mac_camera_layout(&cr, ci.extent.size.width, ci.extent.size.height, _camX, _camY, _camSz, _camShape);
+        if (_camMir) ci = rm_tx([ci imageByApplyingTransform:CGAffineTransformMakeScale(-1, 1)], ci.extent.size.width, 0);
+        CGRect sq = layout.source, dest = layout.destination;
+        CGFloat scale = dest.size.width / sq.size.width;
+        ci = [rm_tx([ci imageByCroppingToRect:sq], -sq.origin.x, -sq.origin.y) imageByApplyingTransform:CGAffineTransformMakeScale(scale, scale)];
+        ci = rm_mask(ci, rm_rrect(dest.size, layout.radius, CIColor.whiteColor));
+        img = [rm_tx(ci, dest.origin.x, dest.origin.y) imageByCompositingOverImage:img];
     }
-    if (_hlClicks && _curIn && _curBtn) {
-        CGFloat d = fmax(24.0, round(cr.size.height * 0.055)), r = d / 2.0;
+    RMClickRing ring = {0};
+    if (_hlClicks && _click && reel_mac_click_ring(&cr, _curX, _curY, &ring)) {
         CIFilter *g = [CIFilter filterWithName:@"CIRadialGradient"];
-        [g setValue:[CIVector vectorWithX:r Y:r] forKey:@"inputCenter"]; [g setValue:@(r * 0.35) forKey:@"inputRadius0"]; [g setValue:@(r) forKey:@"inputRadius1"];
+        [g setValue:[CIVector vectorWithX:ring.outer Y:ring.outer] forKey:@"inputCenter"]; [g setValue:@(ring.inner) forKey:@"inputRadius0"]; [g setValue:@(ring.outer) forKey:@"inputRadius1"];
         [g setValue:[CIColor colorWithRed:1 green:0.85 blue:0.2 alpha:0.55] forKey:@"inputColor0"]; [g setValue:CIColor.clearColor forKey:@"inputColor1"];
-        img = [rm_tx([g.outputImage imageByCroppingToRect:CGRectMake(0, 0, d, d)], round(cr.origin.x + _curX * cr.size.width - r), round(cr.origin.y + _curY * cr.size.height - r)) imageByCompositingOverImage:img];
+        img = [rm_tx([g.outputImage imageByCroppingToRect:(CGRect){CGPointZero, ring.bounds.size}], ring.bounds.origin.x, ring.bounds.origin.y) imageByCompositingOverImage:img];
     }
     if (self.wmText.length) {
-        if (!self.wmImg) self.wmImg = rm_watermark(self.wmText, cr.size.width, cr.size.height);
-        if (self.wmImg) {
-            CGFloat m = fmax(24.0, fmin(cr.size.width, cr.size.height) * 0.04), ww = self.wmImg.extent.size.width, wh = self.wmImg.extent.size.height;
-            CGFloat wx = (_wmPos == 0 || _wmPos == 4) ? m : ((_wmPos == 2 || _wmPos == 6) ? cr.size.width - ww - m : (cr.size.width - ww) / 2.0);
-            CGFloat wy = (_wmPos <= 2) ? cr.size.height - wh - m : (_wmPos == 3 ? (cr.size.height - wh) / 2.0 : m);
-            img = [rm_tx(self.wmImg, cr.origin.x + wx, cr.origin.y + wy) imageByCompositingOverImage:img];
-        }
+        if (!self.wmImg) self.wmImg = rm_watermark(self.wmText, cr, _wmPos);
+        if (self.wmImg) img = [self.wmImg imageByCompositingOverImage:img];
     }
     return img;
 }
@@ -662,7 +649,7 @@ static AVAssetWriterInput *rm_add_in(AVAssetWriter *w, AVMediaType mt, NSDiction
         if (_stopped || _writeFailed || !self.vidIn.isReadyForMoreMediaData || !CMTIME_IS_NUMERIC(ot) || (CMTIME_IS_VALID(_lastV) && CMTimeCompare(ot, _lastV) <= 0)) { os_unfair_lock_unlock(&_lk); return; }
         if (!_started) { [self.writer startSessionAtSourceTime:ot]; _startT = ot; _started = YES; }
         CVPixelBufferRef outPb = pb, compPb = NULL;
-        if (((_pad > 0) || (_camVis && _camBuf) || (_hlClicks && _curIn && _curBtn) || self.wmText.length) && self.adaptor.pixelBufferPool) {
+        if (((_pad > 0) || (_camVis && _camBuf) || (_hlClicks && _click) || self.wmText.length) && self.adaptor.pixelBufferPool) {
             CVPixelBufferRef cs = _camBuf ? CVPixelBufferRetain(_camBuf) : NULL;
             CIImage *comp = [self composite:pb cam:cs]; if (cs) CVPixelBufferRelease(cs);
             if (CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, self.adaptor.pixelBufferPool, &compPb) == kCVReturnSuccess && compPb) { [self.ci render:comp toCVPixelBuffer:compPb]; outPb = compPb; }
@@ -680,19 +667,19 @@ static AVAssetWriterInput *rm_add_in(AVAssetWriter *w, AVMediaType mt, NSDiction
     CVPixelBufferRetain(pb); os_unfair_lock_lock(&_lk); if (_camBuf) CVPixelBufferRelease(_camBuf); _camBuf = pb; os_unfair_lock_unlock(&_lk);
 }
 - (void)setPaused:(BOOL)p {
-    CMTime now = CMClockGetTime(CMClockGetHostTimeClock()); os_unfair_lock_lock(&_lk);
-    if (p && !_paused) { _paused = YES; _pausedAt = now; _hasPausedAt = YES; }
-    else if (!p && _paused) { if (_hasPausedAt) _pausedDur = CMTimeAdd(_pausedDur, CMTimeMaximum(kCMTimeZero, CMTimeSubtract(now, _pausedAt))); _paused = NO; _hasPausedAt = NO; _resumedAt = now; _hasResumedAt = YES; }
+    os_unfair_lock_lock(&_lk);
+    CMTime now = CMClockGetTime(CMClockGetHostTimeClock());
+    reel_mac_pause_clock(&_clock, p, CMTimeConvertScale(now, NSEC_PER_SEC, kCMTimeRoundingMethod_Default).value);
     os_unfair_lock_unlock(&_lk);
 }
 - (void)updateCamX:(double)x y:(double)y sz:(double)sz sh:(uint32_t)sh vis:(BOOL)vis {
     os_unfair_lock_lock(&_lk); _camX = x; _camY = y; _camSz = sz; _camShape = sh; _camVis = vis; os_unfair_lock_unlock(&_lk);
 }
-- (void)pushCursor:(double)t x:(double)x y:(double)y ib:(BOOL)ib btn:(uint64_t)btn {
-    os_unfair_lock_lock(&_lk); _curX = x; _curY = y; _curIn = ib; _curBtn = btn;
-    if (!_stopped && !_paused && _started && self.metaIn.isReadyForMoreMediaData) {
-        CMTime mt = CMTimeAdd(_startT, CMTimeMakeWithSeconds(fmax(0, t), 600));
-        if ((!CMTIME_IS_VALID(_lastMeta) || CMTimeCompare(mt, _lastMeta) > 0) && [self.metaAdaptor appendTimedMetadataGroup:rm_cursor_grp(ib, x, y, btn, mt)]) _lastMeta = mt;
+- (void)pushCursor:(double)t x:(double)x y:(double)y click:(BOOL)click payload:(NSDictionary *)payload {
+    os_unfair_lock_lock(&_lk); _curX = x; _curY = y; _click = click;
+    if (!_stopped && !_clock.paused && _started && self.metaIn.isReadyForMoreMediaData) {
+        CMTime mt = CMTimeAdd(_startT, CMTimeMakeWithSeconds(t, 600));
+        if ((!CMTIME_IS_VALID(_lastMeta) || CMTimeCompare(mt, _lastMeta) > 0) && [self.metaAdaptor appendTimedMetadataGroup:rm_cursor_grp(payload, mt)]) _lastMeta = mt;
     }
     os_unfair_lock_unlock(&_lk);
 }
@@ -706,31 +693,30 @@ static AVAssetWriterInput *rm_add_in(AVAssetWriter *w, AVMediaType mt, NSDiction
     if (self.writer.status != AVAssetWriterStatusCompleted) { [NSFileManager.defaultManager removeItemAtPath:self.outPath error:nil]; return -1; }
     return (int32_t)rm_copy([self.outPath dataUsingEncoding:NSUTF8StringEncoding], out, cap);
 }
-- (BOOL)startWith:(NSDictionary *)c {
+- (BOOL)startWith:(NSDictionary *)c video:(const RMVideoEncoding *)video audio:(const RMAudioEncoding *)audio {
     NSString *mode = c[@"mode"] ?: @"display"; size_t w = [c[@"width"] unsignedLongValue], h = [c[@"height"] unsignedLongValue];
     self.outPath = c[@"output_path"] ?: @""; if (w < 2 || h < 2 || !self.outPath.length) return NO;
     _pad = [c[@"pad"] doubleValue]; _cornerR = [c[@"corner_radius"] doubleValue]; _shadow = [c[@"shadow_blur"] doubleValue];
     _r0 = [c[@"bg_r0"] doubleValue]; _g0 = [c[@"bg_g0"] doubleValue]; _b0 = [c[@"bg_b0"] doubleValue];
     _r1 = [c[@"bg_r1"] doubleValue]; _g1 = [c[@"bg_g1"] doubleValue]; _b1 = [c[@"bg_b1"] doubleValue]; _bgGrad = [c[@"bg_gradient"] boolValue];
-    _outW = (w + (size_t)llround(_pad * 2)) & ~(size_t)1; _outH = (h + (size_t)llround(_pad * 2)) & ~(size_t)1;
+    _outW = video->width; _outH = video->height;
     _camX = [c[@"cam_x"] doubleValue]; _camY = [c[@"cam_y"] doubleValue]; _camSz = [c[@"cam_size_px"] doubleValue];
     _camShape = [c[@"cam_shape"] unsignedIntValue]; _camVis = [c[@"cam_visible"] boolValue]; _camMir = [c[@"cam_mirrored"] boolValue];
     _hlClicks = [c[@"highlight_clicks"] boolValue]; self.wmText = c[@"watermark_text"] ?: @""; _wmPos = [c[@"watermark_pos"] unsignedIntValue];
-    SCShareableContent *sc = rm_shareable(); SCContentFilter *f = sc ? rm_filter(sc, [mode isEqualToString:@"window"], [c[@"target_id"] unsignedIntValue], NULL) : nil;
+    SCShareableContent *sc = rm_shareable(NO); SCContentFilter *f = sc ? rm_filter(sc, [mode isEqualToString:@"window"], [c[@"target_id"] unsignedIntValue], NULL) : nil;
     if (!f) return NO;
     SCStreamConfiguration *scfg = [SCStreamConfiguration new];
-    scfg.width = w; scfg.height = h; scfg.minimumFrameInterval = CMTimeMake(1, MAX(1, [c[@"fps"] intValue]));
+    scfg.width = w; scfg.height = h; scfg.minimumFrameInterval = CMTimeMake(1, video->fps);
     scfg.pixelFormat = kCVPixelFormatType_32BGRA; scfg.showsCursor = [c[@"show_cursor"] boolValue];
     if ([mode isEqualToString:@"area"]) scfg.sourceRect = CGRectMake([c[@"crop_x"] doubleValue], [c[@"crop_y"] doubleValue], [c[@"crop_w"] doubleValue], [c[@"crop_h"] doubleValue]);
     BOOL capSys = [c[@"capture_system_audio"] boolValue];
-    if (capSys) { scfg.capturesAudio = YES; scfg.excludesCurrentProcessAudio = YES; scfg.sampleRate = 48000; scfg.channelCount = 2; }
+    if (capSys) { scfg.capturesAudio = YES; scfg.excludesCurrentProcessAudio = YES; scfg.sampleRate = audio->sampleRate; scfg.channelCount = audio->channels; }
     [NSFileManager.defaultManager removeItemAtPath:self.outPath error:nil];
     if (!(self.writer = [AVAssetWriter assetWriterWithURL:[NSURL fileURLWithPath:self.outPath] fileType:AVFileTypeMPEG4 error:nil])) return NO;
     AVVideoCodecType codec = [[c[@"codec"] lowercaseString] isEqualToString:@"hevc"] ? AVVideoCodecTypeHEVC : AVVideoCodecTypeH264;
-    double q = [c[@"quality"] doubleValue]; NSInteger bps = [c[@"bitrate"] integerValue];
-    NSDictionary *vs = @{AVVideoCodecKey: codec, AVVideoWidthKey: @(_outW), AVVideoHeightKey: @(_outH), AVVideoCompressionPropertiesKey: @{AVVideoQualityKey: @(q > 0 ? q : 0.7)}};
+    NSDictionary *vs = @{AVVideoCodecKey: codec, AVVideoWidthKey: @(_outW), AVVideoHeightKey: @(_outH), AVVideoCompressionPropertiesKey: @{AVVideoQualityKey: @(video->quality)}};
     if (![self.writer canApplyOutputSettings:vs forMediaType:AVMediaTypeVideo])
-        vs = @{AVVideoCodecKey: codec, AVVideoWidthKey: @(_outW), AVVideoHeightKey: @(_outH), AVVideoCompressionPropertiesKey: @{AVVideoAverageBitRateKey: @(bps > 0 ? bps : 8000000)}};
+        vs = @{AVVideoCodecKey: codec, AVVideoWidthKey: @(_outW), AVVideoHeightKey: @(_outH), AVVideoCompressionPropertiesKey: @{AVVideoAverageBitRateKey: @(video->bitrate)}};
     if (!(self.vidIn = rm_add_in(self.writer, AVMediaTypeVideo, vs, NULL))) return NO;
     self.adaptor = [AVAssetWriterInputPixelBufferAdaptor assetWriterInputPixelBufferAdaptorWithAssetWriterInput:self.vidIn
         sourcePixelBufferAttributes:@{(id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA), (id)kCVPixelBufferWidthKey: @(_outW), (id)kCVPixelBufferHeightKey: @(_outH)}];
@@ -738,10 +724,10 @@ static AVAssetWriterInput *rm_add_in(AVAssetWriter *w, AVMediaType mt, NSDiction
     if ([c[@"capture_mic"] boolValue]) {
         AVCaptureAudioDataOutput *mo = [AVCaptureAudioDataOutput new];
         if ((self.micSess = rm_cap(AVMediaTypeAudio, c[@"mic_uid"] ?: @"", mo, self, self.q, nil)))
-            self.micIn = rm_add_in(self.writer, AVMediaTypeAudio, [mo recommendedAudioSettingsForAssetWriterWithOutputFileType:AVFileTypeMPEG4] ?: rm_aac(), NULL);
+            self.micIn = rm_add_in(self.writer, AVMediaTypeAudio, [mo recommendedAudioSettingsForAssetWriterWithOutputFileType:AVFileTypeMPEG4] ?: rm_aac(audio), NULL);
     }
-    if (capSys) self.sysIn = rm_add_in(self.writer, AVMediaTypeAudio, rm_aac(), NULL);
-    CMFormatDescriptionRef mfd = [rm_cursor_grp(NO, 0, 0, 0, kCMTimeZero) copyFormatDescription];
+    if (capSys) self.sysIn = rm_add_in(self.writer, AVMediaTypeAudio, rm_aac(audio), NULL);
+    CMFormatDescriptionRef mfd = [rm_cursor_grp(@{}, kCMTimeZero) copyFormatDescription];
     if (mfd) { self.metaIn = rm_add_in(self.writer, AVMediaTypeMetadata, nil, mfd); CFRelease(mfd); if (self.metaIn) self.metaAdaptor = [AVAssetWriterInputMetadataAdaptor assetWriterInputMetadataAdaptorWithAssetWriterInput:self.metaIn]; }
     if ([c[@"capture_camera"] boolValue]) self.camSess = rm_cap(AVMediaTypeVideo, c[@"camera_uid"] ?: @"", [AVCaptureVideoDataOutput new], self, self.q, AVCaptureSessionPresetHigh);
     if (![self.writer startWriting]) return NO;
@@ -756,14 +742,18 @@ static AVAssetWriterInput *rm_add_in(AVAssetWriter *w, AVMediaType mt, NSDiction
 }
 @end
 
-uint64_t reel_mac_recorder_start(const uint8_t *cfg, size_t len) {
+uint64_t reel_mac_recorder_start(const uint8_t *cfg, size_t len, const RMVideoEncoding *video, const RMAudioEncoding *audio) {
     id p = rm_from_json(cfg, len); if (![p isKindOfClass:NSDictionary.class]) return 0;
     RMRecorder *r = [RMRecorder new]; uint64_t h = rm_put(r); r.handle = h;
-    if (![r startWith:p]) { (void)rm_take(h); return 0; } return h;
+    if (![r startWith:p video:video audio:audio]) { (void)rm_take(h); return 0; } return h;
 }
 int32_t reel_mac_recorder_set_paused(uint64_t h, uint32_t p) { RMRecorder *r = rm_get(h); if (!r) return -1; [r setPaused:p != 0]; return 0; }
 int32_t reel_mac_recorder_update_camera(uint64_t h, double nx, double ny, double sz, uint32_t sh, uint32_t vis) { RMRecorder *r = rm_get(h); if (!r) return -1; [r updateCamX:nx y:ny sz:sz sh:sh vis:vis != 0]; return 0; }
-int32_t reel_mac_recorder_push_cursor(uint64_t h, double t, double nx, double ny, uint32_t ib, uint64_t btn) { RMRecorder *r = rm_get(h); if (!r) return -1; [r pushCursor:t x:nx y:ny ib:ib != 0 btn:btn]; return 0; }
+int32_t reel_mac_recorder_push_cursor(uint64_t h, double t, double nx, double ny, uint32_t click, const uint8_t *data, size_t len) {
+    RMRecorder *r = rm_get(h); if (!r) return -1;
+    id payload = rm_from_json(data, len); if (![payload isKindOfClass:NSDictionary.class]) return -1;
+    [r pushCursor:t x:nx y:ny click:click != 0 payload:payload]; return 0;
+}
 int32_t reel_mac_recorder_stop(uint64_t h, uint32_t disc, uint8_t *out, size_t cap) { RMRecorder *r = rm_take(h); return r ? [r stopDiscard:disc != 0 outPath:out cap:cap] : -1; }
 
 static NSArray<AVAssetTrack *> *rm_tracks(AVAsset *a, AVMediaType mt) {
@@ -782,7 +772,7 @@ static void rm_pipe_track(AVAssetReaderOutput *ro, AVAssetWriterInput *wi, AVAss
         }
     }]);
 }
-int32_t reel_mac_mix_audio(const uint8_t *in_p, size_t in_n, const uint8_t *out_p, size_t out_n, float mg, float sg, uint8_t *err, size_t cap) {
+int32_t reel_mac_mix_audio(const uint8_t *in_p, size_t in_n, const uint8_t *out_p, size_t out_n, float mg, float sg, const RMAudioEncoding *audio, uint8_t *err, size_t cap) {
     NSURL *inURL = [NSURL fileURLWithPath:rm_str(in_p, in_n)], *outURL = [NSURL fileURLWithPath:rm_str(out_p, out_n)];
     AVURLAsset *asset = [AVURLAsset assetWithURL:inURL]; NSArray<AVAssetTrack *> *at = rm_tracks(asset, AVMediaTypeAudio);
     if (at.count <= 1) return 0;
@@ -798,14 +788,14 @@ int32_t reel_mac_mix_audio(const uint8_t *in_p, size_t in_n, const uint8_t *out_
         [rd addOutput:ro]; [wr addInput:wi]; [pairs addObject:@[ro, wi]];
     }
     AVAssetReaderAudioMixOutput *mo = [AVAssetReaderAudioMixOutput assetReaderAudioMixOutputWithAudioTracks:at audioSettings:@{
-        AVFormatIDKey: @(kAudioFormatLinearPCM), AVSampleRateKey: @48000, AVNumberOfChannelsKey: @2, AVLinearPCMBitDepthKey: @32, AVLinearPCMIsFloatKey: @YES, AVLinearPCMIsBigEndianKey: @NO, AVLinearPCMIsNonInterleaved: @NO}];
+        AVFormatIDKey: @(kAudioFormatLinearPCM), AVSampleRateKey: @(audio->sampleRate), AVNumberOfChannelsKey: @(audio->channels), AVLinearPCMBitDepthKey: @32, AVLinearPCMIsFloatKey: @YES, AVLinearPCMIsBigEndianKey: @NO, AVLinearPCMIsNonInterleaved: @NO}];
     AVMutableAudioMix *mix = [AVMutableAudioMix audioMix]; NSMutableArray *ps = [NSMutableArray new];
     for (NSUInteger i = 0; i < at.count; i++) {
         AVMutableAudioMixInputParameters *ip = [AVMutableAudioMixInputParameters audioMixInputParametersWithTrack:at[i]];
-        float g = i == 0 ? mg : sg; [ip setVolume:isfinite(g) ? fminf(fmaxf(g, 0.f), 2.f) : 1.f atTime:kCMTimeZero]; [ps addObject:ip];
+        [ip setVolume:(i == 0 ? mg : sg) atTime:kCMTimeZero]; [ps addObject:ip];
     }
     mix.inputParameters = ps; mo.audioMix = mix;
-    AVAssetWriterInput *ai = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeAudio outputSettings:rm_aac()];
+    AVAssetWriterInput *ai = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeAudio outputSettings:rm_aac(audio)];
     if (![rd canAddOutput:mo] || ![wr canAddInput:ai]) return rm_err(@"Cannot add audio mix", err, cap);
     [rd addOutput:mo]; [wr addInput:ai]; [pairs addObject:@[mo, ai]];
     if (![rd startReading] || ![wr startWriting]) { [rd cancelReading]; return rm_err(@"Cannot start mix", err, cap); }
@@ -842,6 +832,7 @@ static CGImageRef rm_gen_frame(AVAssetImageGenerator *g, double t_s) {
 }
 
 @interface RMPlayer : NSObject
+@property (nonatomic, strong) NSData *metadata;
 @property (nonatomic, strong) AVAssetImageGenerator *gen; @property (nonatomic, strong) AVPlayer *player; @property (nonatomic, strong) CIContext *ci;
 @end
 @implementation RMPlayer @end
@@ -857,14 +848,13 @@ static NSArray *rm_load_cursor(AVURLAsset *asset) {
         for (AVTimedMetadataGroup *g = [ad nextTimedMetadataGroup]; g; g = [ad nextTimedMetadataGroup])
             for (AVMetadataItem *it in g.items) {
                 if (![it.identifier isEqualToString:@"mdta/com.rselbach.reel.cursor.v1"] || ![it.value isKindOfClass:NSDictionary.class]) continue;
-                NSDictionary *dv = (NSDictionary *)it.value; double ts = CMTimeGetSeconds(g.timeRange.start); if (!isfinite(ts)) continue;
-                id pos = dv[@"position"]; BOOL ib = [pos isKindOfClass:NSDictionary.class];
-                [out addObject:@{@"t_s": @(ts), @"in_bounds": @(ib), @"x": ib ? (pos[@"x"] ?: @0.5) : @0.0, @"y": ib ? (pos[@"y"] ?: @0.5) : @0.0, @"buttons": dv[@"pressedButtons"] ?: @0}];
+                double ts = CMTimeGetSeconds(g.timeRange.start); if (!isfinite(ts)) continue;
+                [out addObject:@{@"t_s": @(ts), @"payload": it.value}];
             }
     }
     return out;
 }
-uint64_t reel_mac_player_open(const uint8_t *p, size_t n, uint8_t *out_meta, size_t cap, uint64_t *out_meta_len) {
+uint64_t reel_mac_player_open(const uint8_t *p, size_t n, uint64_t *out_meta_len) {
     NSURL *url = [NSURL fileURLWithPath:rm_str(p, n)];
     if (![NSFileManager.defaultManager fileExistsAtPath:url.path]) return 0;
     AVURLAsset *asset = [AVURLAsset assetWithURL:url]; AVAssetTrack *vt = rm_tracks(asset, AVMediaTypeVideo).firstObject;
@@ -872,11 +862,18 @@ uint64_t reel_mac_player_open(const uint8_t *p, size_t n, uint8_t *out_meta, siz
     CGSize nat = CGSizeApplyAffineTransform(vt.naturalSize, vt.preferredTransform); double dur = CMTimeGetSeconds(asset.duration);
     RMPlayer *pl = [RMPlayer new]; pl.gen = rm_gen(asset); pl.player = [AVPlayer playerWithURL:url];
     pl.ci = [CIContext contextWithOptions:@{kCIContextCacheIntermediates: @NO}];
-    uint64_t ml = rm_copy(rm_to_json(@{@"duration_s": @(isfinite(dur) ? dur : 0.0), @"width": @((uint32_t)llround(fabs(nat.width))),
-        @"height": @((uint32_t)llround(fabs(nat.height))), @"fps": @(vt.nominalFrameRate > 0 ? vt.nominalFrameRate : 30.0),
-        @"has_audio": @((BOOL)(rm_tracks(asset, AVMediaTypeAudio).count > 0)), @"cursor_samples": rm_load_cursor(asset)}), out_meta, cap);
-    if (out_meta_len) *out_meta_len = ml;
+    pl.metadata = rm_to_json(@{@"duration_s": @(isfinite(dur) ? dur : 0.0), @"width": @((uint32_t)llround(fabs(nat.width))),
+        @"height": @((uint32_t)llround(fabs(nat.height))), @"fps": @(vt.nominalFrameRate),
+        @"has_audio": @((BOOL)(rm_tracks(asset, AVMediaTypeAudio).count > 0)), @"cursor_samples": rm_load_cursor(asset)});
+    if (!pl.metadata || !out_meta_len) return 0;
+    *out_meta_len = pl.metadata.length;
     return rm_put(pl);
+}
+uint64_t reel_mac_player_read_meta(uint64_t h, uint8_t *out, size_t cap) {
+    RMPlayer *pl = rm_get(h);
+    uint64_t len = rm_copy(pl.metadata, out, cap);
+    pl.metadata = nil;
+    return len;
 }
 int32_t reel_mac_player_seek_and_frame(uint64_t h, double t_s, double zx, double zy, double zw, double zh, uint8_t *out, size_t cap, uint32_t *ow, uint32_t *oh) {
     RMPlayer *pl = rm_get(h); CGImageRef cgi = (pl && ow && oh) ? rm_gen_frame(pl.gen, t_s) : NULL;
@@ -898,22 +895,19 @@ int32_t reel_mac_player_set_audio(uint64_t h, uint32_t play, float rate, float v
 }
 int32_t reel_mac_player_close(uint64_t h) { RMPlayer *pl = rm_take(h); if (!pl) return -1; [pl.player pause]; [pl.gen cancelAllCGImageGeneration]; return 0; }
 
-static CIImage *rm_zoom_ci(CIImage *src, double t, NSArray *spans, CGSize target) {
-    CGSize sz = src.extent.size; CGRect outR = CGRectMake(0, 0, target.width, target.height);
-    CIImage *norm = rm_tx(src, -src.extent.origin.x, -src.extent.origin.y);
-    for (NSDictionary *sp in spans) {
-        double os = [sp[@"out_start"] doubleValue], oe = [sp[@"out_end"] doubleValue]; if (t < os || t >= oe) continue;
-        double ss = [sp[@"src_start"] doubleValue], se = [sp[@"src_end"] doubleValue], dur = se - ss; if (dur <= 0) continue;
-        double st = [sp[@"src_at_start"] doubleValue] + (t - os), ramp = fmin([sp[@"ramp_s"] doubleValue], dur / 2.0);
-        double p = fmax(0, fmin(1, fmin((st - ss) / fmax(ramp, 1e-4), (se - st) / fmax(ramp, 1e-4))));
-        double sc = 1.0 + ([sp[@"scale"] doubleValue] - 1.0) * (p * p * (3.0 - 2.0 * p));
-        double cw = sz.width / sc, ch = sz.height / sc;
-        double cx = fmin(fmax([sp[@"focus_x"] doubleValue] * sz.width - cw / 2.0, 0.0), sz.width - cw);
-        double cy = fmin(fmax([sp[@"focus_y"] doubleValue] * sz.height - ch / 2.0, 0.0), sz.height - ch);
-        CGAffineTransform tr = CGAffineTransformConcat(CGAffineTransformMakeTranslation(-cx, -cy), CGAffineTransformMakeScale(target.width / cw, target.height / ch));
-        return [[[norm imageByClampingToExtent] imageByApplyingTransform:tr] imageByCroppingToRect:outR];
-    }
-    return [[[norm imageByClampingToExtent] imageByApplyingTransform:CGAffineTransformMakeScale(target.width / fmax(1, sz.width), target.height / fmax(1, sz.height))] imageByCroppingToRect:outR];
+// Immutable copies of Blood's @repr(C) slices live through the async export.
+// Only Blood interprets zoom scenes, including cut and transition timing.
+typedef struct { double start, end; } RMRange;
+typedef struct { double timesAndFocus[8]; uint32_t speed; } RMZoomScene;
+typedef struct { double source, output, progress; } RMGifFrame;
+extern CGRect reel_mac_zoom_crop(const RMZoomScene *, size_t, double, double, double);
+
+static CIImage *rm_zoom_ci(CIImage *src, double t, NSData *spans, CGSize target) {
+    CGSize sz = src.extent.size;
+    CGRect crop = reel_mac_zoom_crop(spans.bytes, spans.length / sizeof(RMZoomScene), t, sz.width, sz.height);
+    CIImage *norm = rm_tx(src, -src.extent.origin.x - crop.origin.x, -src.extent.origin.y - crop.origin.y);
+    CGAffineTransform tr = CGAffineTransformMakeScale(target.width / crop.size.width, target.height / crop.size.height);
+    return [[[norm imageByClampingToExtent] imageByApplyingTransform:tr] imageByCroppingToRect:(CGRect){CGPointZero, target}];
 }
 
 @interface RMExporter : NSObject { @public atomic_bool _cancelled; }
@@ -921,39 +915,39 @@ static CIImage *rm_zoom_ci(CIImage *src, double t, NSArray *spans, CGSize target
 @end
 @implementation RMExporter @end
 
-uint64_t reel_mac_export_start(const uint8_t *pj, size_t n) {
-    id parsed = rm_from_json(pj, n); if (![parsed isKindOfClass:NSDictionary.class]) return 0;
-    NSDictionary *plan = parsed;
-    NSString *srcP = plan[@"source_path"] ?: @"", *outP = plan[@"output_path"] ?: @"", *mode = plan[@"mode"] ?: @"edited";
-    if (!srcP.length || !outP.length) return 0;
+uint64_t reel_mac_export_start(const uint8_t *src, size_t sn, const uint8_t *dstPath, size_t dn, uint32_t mode,
+        const RMRange *ranges, size_t rangeCount, const RMZoomScene *zooms, size_t zoomCount,
+        const RMGifFrame *frames, size_t frameCount, double delay, uint64_t width, uint64_t height) {
+    NSString *srcP = rm_str(src, sn), *outP = rm_str(dstPath, dn);
+    if (!srcP.length || !outP.length || !rangeCount || (mode == 4 && !frameCount)) return 0;
+    NSData *cuts = [NSData dataWithBytes:ranges length:rangeCount * sizeof(*ranges)];
+    NSData *spans = [NSData dataWithBytes:zooms length:zoomCount * sizeof(*zooms)];
+    NSData *samples = [NSData dataWithBytes:frames length:frameCount * sizeof(*frames)];
     RMExporter *ex = [RMExporter new]; uint64_t h = rm_put(ex); ex.handle = h;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSURL *srcURL = [NSURL fileURLWithPath:srcP], *outURL = [NSURL fileURLWithPath:outP];
         AVURLAsset *asset = [AVURLAsset assetWithURL:srcURL];
-        NSArray *spans = [plan[@"zoom_spans"] isKindOfClass:NSArray.class] ? plan[@"zoom_spans"] : @[];
-        if ([mode isEqualToString:@"gif"]) {
-            NSArray *times = [plan[@"gif_times"] isKindOfClass:NSArray.class] ? plan[@"gif_times"] : @[];
-            double delay = [plan[@"gif_delay_s"] doubleValue] > 0 ? [plan[@"gif_delay_s"] doubleValue] : 1.0 / 12.0;
-            double maxDim = [plan[@"gif_max_dim"] doubleValue] > 0 ? [plan[@"gif_max_dim"] doubleValue] : 800.0;
-            AVAssetImageGenerator *gen = rm_gen(asset); if (!spans.count) gen.maximumSize = CGSizeMake(maxDim, maxDim);
+        if (mode == 4) {
+            CGSize target = CGSizeMake(width, height);
+            AVAssetImageGenerator *gen = rm_gen(asset); if (!zoomCount) gen.maximumSize = target;
             CIContext *ci = [CIContext contextWithOptions:@{kCIContextCacheIntermediates: @NO}]; NSMutableData *buf = [NSMutableData new];
-            CGImageDestinationRef dst = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)buf, (__bridge CFStringRef)UTTypeGIF.identifier, times.count, NULL);
+            CGImageDestinationRef dst = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)buf, (__bridge CFStringRef)UTTypeGIF.identifier, frameCount, NULL);
             if (!dst) { rm_push(@{@"kind": @"export_failed", @"handle": @(h), @"message": @"Cannot create GIF"}); return; }
             CGImageDestinationSetProperties(dst, (__bridge CFDictionaryRef)@{(id)kCGImagePropertyGIFDictionary: @{(id)kCGImagePropertyGIFLoopCount: @0}});
             NSDictionary *fp = @{(id)kCGImagePropertyGIFDictionary: @{(id)kCGImagePropertyGIFDelayTime: @(delay)}};
-            for (NSUInteger i = 0; i < times.count; i++) {
+            for (NSUInteger i = 0; i < frameCount; i++) {
                 if (atomic_load(&ex->_cancelled)) { CFRelease(dst); rm_push(@{@"kind": @"export_cancelled", @"handle": @(h)}); return; }
-                double ts = [times[i] doubleValue]; CGImageRef cgi = rm_gen_frame(gen, ts);
+                const RMGifFrame frame = ((const RMGifFrame *)samples.bytes)[i];
+                CGImageRef cgi = rm_gen_frame(gen, frame.source);
                 if (!cgi) { CFRelease(dst); rm_push(@{@"kind": @"export_failed", @"handle": @(h), @"message": @"GIF frame failed"}); return; }
-                if (spans.count) {
+                if (zoomCount) {
                     CIImage *im = [CIImage imageWithCGImage:cgi];
-                    double sc = fmin(1.0, fmin(maxDim / fmax(1, im.extent.size.width), maxDim / fmax(1, im.extent.size.height)));
-                    CGSize tsz = CGSizeMake(fmax(1, round(im.extent.size.width * sc)), fmax(1, round(im.extent.size.height * sc)));
-                    CGImageRef zi = [ci createCGImage:rm_zoom_ci(im, ts, spans, tsz) fromRect:CGRectMake(0, 0, tsz.width, tsz.height)];
+                    CGImageRef zi = [ci createCGImage:rm_zoom_ci(im, frame.output, spans, target) fromRect:(CGRect){CGPointZero, target}];
                     CGImageRelease(cgi); cgi = zi;
                 }
-                if (cgi) { CGImageDestinationAddImage(dst, cgi, (__bridge CFDictionaryRef)fp); CGImageRelease(cgi); }
-                rm_push(@{@"kind": @"export_progress", @"handle": @(h), @"fraction": @(0.95 * (double)(i + 1) / fmax(1, (double)times.count))});
+                if (!cgi) { CFRelease(dst); rm_push(@{@"kind": @"export_failed", @"handle": @(h), @"message": @"GIF zoom failed"}); return; }
+                CGImageDestinationAddImage(dst, cgi, (__bridge CFDictionaryRef)fp); CGImageRelease(cgi);
+                rm_push(@{@"kind": @"export_progress", @"handle": @(h), @"fraction": @(frame.progress)});
             }
             BOOL ok = !atomic_load(&ex->_cancelled) && CGImageDestinationFinalize(dst) && [buf writeToURL:outURL atomically:YES]; CFRelease(dst);
             if (atomic_load(&ex->_cancelled)) rm_push(@{@"kind": @"export_cancelled", @"handle": @(h)});
@@ -961,29 +955,29 @@ uint64_t reel_mac_export_start(const uint8_t *pj, size_t n) {
             else rm_push(@{@"kind": @"export_failed", @"handle": @(h), @"message": @"GIF write failed"});
             return;
         }
-        NSArray *ranges = [plan[@"kept_ranges"] isKindOfClass:NSArray.class] ? plan[@"kept_ranges"] : @[];
+        const RMRange *keep = cuts.bytes;
         AVAsset *ea = asset; CMTimeRange single = kCMTimeRangeInvalid;
-        if (ranges.count == 1 && !spans.count) single = CMTimeRangeFromTimeToTime(CMTimeMakeWithSeconds([ranges[0][0] doubleValue], 600), CMTimeMakeWithSeconds([ranges[0][1] doubleValue], 600));
-        else if (ranges.count > 0) {
-            AVMutableComposition *comp = [AVMutableComposition composition]; CMTime cur = kCMTimeZero;
-            for (NSArray *r in ranges) {
-                CMTimeRange tr = CMTimeRangeFromTimeToTime(CMTimeMakeWithSeconds([r[0] doubleValue], 600), CMTimeMakeWithSeconds([r[1] doubleValue], 600));
-                RM_WAIT(10, [comp insertTimeRange:tr ofAsset:asset atTime:cur completionHandler:^(NSError *e) { (void)e; dispatch_semaphore_signal(_sem); }]);
-                cur = CMTimeAdd(cur, tr.duration);
-            }
-            ea = comp;
+        AVMutableComposition *comp = rangeCount == 1 && !zoomCount ? nil : [AVMutableComposition composition];
+        for (size_t i = 0; i < rangeCount; i++) {
+            CMTimeRange tr = CMTimeRangeFromTimeToTime(CMTimeMakeWithSeconds(keep[i].start, 600), CMTimeMakeWithSeconds(keep[i].end, 600));
+            if (!comp) { single = tr; break; }
+            __block BOOL inserted = NO;
+            RM_WAIT(10, [comp insertTimeRange:tr ofAsset:asset atTime:comp.duration completionHandler:^(NSError *e) { inserted = !e; dispatch_semaphore_signal(_sem); }]);
+            if (!inserted) { rm_push(@{@"kind": @"export_failed", @"handle": @(h), @"message": @"Cannot insert clip"}); return; }
         }
-        NSString *preset = [mode isEqualToString:@"passthrough"] ? AVAssetExportPresetPassthrough : ([mode isEqualToString:@"1080p"] ? AVAssetExportPreset1920x1080 : ([mode isEqualToString:@"720p"] ? AVAssetExportPreset1280x720 : AVAssetExportPresetHighestQuality));
+        if (comp) ea = comp;
+        NSString *preset = mode == 0 ? AVAssetExportPresetPassthrough : (mode == 2 ? AVAssetExportPreset1920x1080 : (mode == 3 ? AVAssetExportPreset1280x720 : AVAssetExportPresetHighestQuality));
         AVAssetExportSession *sess = [AVAssetExportSession exportSessionWithAsset:ea presetName:preset];
         if (!sess) { rm_push(@{@"kind": @"export_failed", @"handle": @(h), @"message": @"Preset unavailable"}); return; }
         ex.session = sess; [NSFileManager.defaultManager removeItemAtURL:outURL error:nil];
         sess.outputURL = outURL; sess.outputFileType = AVFileTypeMPEG4;
         if (CMTIMERANGE_IS_VALID(single)) sess.timeRange = single;
-        if (spans.count) {
+        if (zoomCount) {
             __block AVVideoComposition *vc = nil;
             RM_WAIT(10, [AVVideoComposition videoCompositionWithAsset:ea applyingCIFiltersWithHandler:^(AVAsynchronousCIImageFilteringRequest *req) {
                 [req finishWithImage:rm_zoom_ci(req.sourceImage, CMTimeGetSeconds(req.compositionTime), spans, req.sourceImage.extent.size) context:nil];
             } completionHandler:^(AVVideoComposition *v, NSError *e) { (void)e; vc = v; dispatch_semaphore_signal(_sem); }]);
+            if (!vc) { rm_push(@{@"kind": @"export_failed", @"handle": @(h), @"message": @"Cannot render zooms"}); return; }
             sess.videoComposition = vc;
         }
         dispatch_semaphore_t dsem = dispatch_semaphore_create(0);

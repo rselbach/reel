@@ -668,6 +668,7 @@ pub fn WindowBackdrop.from_stored(raw: str) -> Option<WindowBackdrop> {
 }
 
 @derive(Copy, Eq, Hash, Show, std.Json)
+@repr(u32)
 pub enum WatermarkPosition {
     TopLeft,
     Top,

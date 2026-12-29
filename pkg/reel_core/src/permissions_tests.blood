@@ -1,18 +1,11 @@
 namespace reel_core
 
-test "privacy permissions deep links order and recovery copy" {
+test "privacy permissions order and recovery copy" {
     let all = PrivacyPermission.all()
     assert all.len() == 3
     assert all[0] == .Microphone
     assert all[1] == .Camera
     assert all[2] == .ScreenRecording
-
-    assert PrivacyPermission.ScreenRecording.settings_url()
-        == "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
-    assert PrivacyPermission.Microphone.settings_url()
-        == "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
-    assert PrivacyPermission.Camera.settings_url()
-        == "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera"
 
     assert PrivacyPermission.ScreenRecording.accepts_dropped_app()
     assert !PrivacyPermission.Microphone.accepts_dropped_app()
@@ -129,10 +122,4 @@ test "system settings side-by-side guide placement and abandon rules" {
 
     let drop = guide_drop_target(ScreenRect { x: 100.0, y: 100.0, width: 1000.0, height: 1000.0 })
     assert drop == ScreenPoint { x: 720.0, y: 650.0 }
-
-    assert !guide_should_end_on_activate(SYSTEM_SETTINGS_BUNDLE_ID, "com.rselbach.reel")
-    assert !guide_should_end_on_activate("com.rselbach.reel", "com.rselbach.reel")
-    assert guide_should_end_on_activate("com.greendale.studyroom", "com.rselbach.reel")
-    assert guide_should_end_on_terminate(SYSTEM_SETTINGS_BUNDLE_ID)
-    assert !guide_should_end_on_terminate("com.greendale.studyroom")
 }

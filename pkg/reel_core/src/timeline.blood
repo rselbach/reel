@@ -31,6 +31,7 @@ pub const TIMELINE_COALESCING_WINDOW_S: f64 = 1.0
 
 /// A contiguous retained source-time span `[start_s, end_s]`.
 @derive(Copy, Eq, Show)
+@repr(C)
 pub struct KeptRange {
     pub start_s: f64,
     pub end_s: f64,

@@ -1,0 +1,14 @@
+namespace reel_app
+
+/// CLI dispatch shared by `main()` and headless tests.
+/// Handles `--probe-screen-recording` without initializing the status bar or UI windows.
+pub fn run_cli(
+    args: [str], home_dir: str,
+) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, ui.WindowHost, reel_platform.Platform } {
+    for arg in args {
+        if arg == reel_core.SCREEN_RECORDING_PROBE_ARG {
+            return if reel_platform.Platform.probe_screen_capture() { 0u8 } else { 1u8 }
+        }
+    }
+    run_reel_app(home_dir)
+}

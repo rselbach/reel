@@ -1,0 +1,90 @@
+namespace reel_mac
+
+test "decode_platform_event handles all event variants and errors" {
+    let e1 = decode_platform_event(std.bytes.of_str("{\"kind\":\"menu_action\",\"id\":\"record_greendale\"}"))?
+    assert e1 is .MenuAction { id } && id == "record_greendale"
+
+    let e2 = decode_platform_event(std.bytes.of_str("{\"kind\":\"status_left_click\"}"))?
+    assert e2 is .StatusLeftClick
+
+    let e3 = decode_platform_event(std.bytes.of_str("{\"kind\":\"perm_changed\",\"perm\":\"mic\",\"granted\":true}"))?
+    assert e3 is .PermChanged { perm, granted } && perm == "mic" && granted
+
+    let e4 = decode_platform_event(std.bytes.of_str("{\"kind\":\"stream_stopped\",\"handle\":7,\"error\":\"Study Room F closed\"}"))?
+    assert e4 is .StreamStopped { handle, error } && handle == 7u64 && error == "Study Room F closed"
+
+    let e5 = decode_platform_event(std.bytes.of_str("{\"kind\":\"audio_level\",\"handle\":3,\"db\":-30.0}"))?
+    assert e5 is .AudioLevel { handle, db } && handle == 3u64 && db == -30.0
+
+    let e6 = decode_platform_event(std.bytes.of_str("{\"kind\":\"camera_frame\",\"handle\":9,\"width\":1280,\"height\":720}"))?
+    assert e6 is .CameraFrameReady { handle, width, height } && handle == 9u64 && width == 1280u32 && height == 720u32
+
+    let e7 = decode_platform_event(std.bytes.of_str("{\"kind\":\"export_progress\",\"handle\":11,\"fraction\":0.5}"))?
+    assert e7 is .ExportProgress { handle, fraction } && handle == 11u64 && fraction == 0.5
+
+    let e8 = decode_platform_event(std.bytes.of_str("{\"kind\":\"export_done\",\"handle\":11,\"path\":\"/Users/troy/Movies/Reel/Greendale.mp4\"}"))?
+    assert e8 is .ExportDone { handle, path } && handle == 11u64 && path == "/Users/troy/Movies/Reel/Greendale.mp4"
+
+    let e9 = decode_platform_event(std.bytes.of_str("{\"kind\":\"export_failed\",\"handle\":11,\"message\":\"disk full\"}"))?
+    assert e9 is .ExportFailed { handle, message } && handle == 11u64 && message == "disk full"
+
+    let e10 = decode_platform_event(std.bytes.of_str("{\"kind\":\"export_cancelled\",\"handle\":11}"))?
+    assert e10 is .ExportCancelled { handle } && handle == 11u64
+
+    let e11 = decode_platform_event(std.bytes.of_str("{\"kind\":\"future_event\"}"))?
+    assert e11 is .Unknown { kind } && kind == "future_event"
+
+    let bad = try decode_platform_event(std.bytes.of_str("{not json"))
+    assert bad is .Err(.DecodeError { .. })
+}
+
+test "wire codecs round-trip sources, bundle, recorder, and player" {
+    let info_json = "{\"version\":\"0.8.0\",\"git_commit\":\"abc1234\",\"bundle_path\":\"/Applications/Reel.app\",\"bundle_id\":\"com.rselbach.reel\",\"uses_24h_clock\":true,\"reduce_motion\":false}"
+    let info = decode_bundle_info(std.bytes.of_str(info_json))?
+    assert info.version == "0.8.0"
+    assert info.git_commit == "abc1234"
+    assert info.uses_24h_clock
+    assert !info.reduce_motion
+
+    let src_json = "{\"displays\":[{\"id\":1,\"name\":\"Built-in Retina Display\",\"width\":3024,\"height\":1964,\"x\":0,\"y\":0,\"frame_w\":1512,\"frame_h\":982,\"scale\":2.0}],\"windows\":[{\"id\":42,\"title\":\"Greendale Course Catalog\",\"app_name\":\"Safari\",\"bundle_id\":\"com.apple.Safari\",\"pid\":512,\"layer\":0,\"x\":100,\"y\":120,\"w\":1200,\"h\":800,\"on_screen\":true}],\"audio_devices\":[{\"uid\":\"mic-troy\",\"name\":\"Troy's Studio Mic\",\"is_default\":true}],\"cameras\":[{\"uid\":\"cam-abed\",\"name\":\"Abed's FaceTime HD\",\"is_front\":true,\"is_default\":true}]}"
+    let catalog = decode_source_catalog(std.bytes.of_str(src_json))?
+    assert catalog.displays.len() == 1u64
+    assert catalog.displays[0].name == "Built-in Retina Display"
+    assert catalog.windows.len() == 1u64
+    assert catalog.windows[0].title == "Greendale Course Catalog"
+    assert catalog.audio_devices[0].is_default
+    assert catalog.cameras[0].is_front
+
+    let meta_json = "{\"duration_s\":36.5,\"width\":1920,\"height\":1080,\"fps\":60.0,\"has_audio\":true,\"cursor_samples\":[{\"t_s\":1.25,\"payload\":{\"version\":1,\"position\":{\"x\":0.4,\"y\":0.6},\"pressedButtons\":1}}]}"
+    let meta = decode_player_meta(std.bytes.of_str(meta_json))?
+    assert meta.width == 1920u32
+    assert meta.height == 1080u32
+    assert meta.has_audio
+    assert meta.cursor_samples.len() == 1u64
+    assert meta.cursor_samples[0].position is .Some(p) && p.x == 0.4
+    assert meta.cursor_samples[0].pressed_buttons == 1u64
+
+    let rec = reel_platform.RecorderConfig {
+        mode: "window",
+        target_id: 42u32,
+        width: 1920u32,
+        height: 1080u32,
+        fps: 60u32,
+        codec: "hevc",
+        output_path: "/Users/annie/Movies/Reel/StudyGroup.mp4",
+        capture_system_audio: true,
+        capture_mic: true,
+        mic_uid: "mic-troy",
+        watermark_text: "Greendale Community College",
+    }
+    let rec_rt = std.json.decode<reel_platform.RecorderConfig>(std.json.encode(rec))?
+    assert rec_rt.codec == "hevc"
+    assert rec_rt.watermark_text == "Greendale Community College"
+}
+
+test "meter events keep decibels and map silent inputs to the audio floor" {
+    let reading = decode_platform_event(std.bytes.of_str("{\"kind\":\"audio_level\",\"handle\":3,\"db\":-18.5}"))?
+    assert reading is .AudioLevel { handle, db } && handle == 3u64 && db == -18.5
+    let silent = decode_platform_event(std.bytes.of_str("{\"kind\":\"audio_level\",\"handle\":3,\"db\":null}"))?
+    assert silent is .AudioLevel { handle, db } && handle == 3u64 && db == reel_core.AUDIO_FLOOR_DB
+}

@@ -1,0 +1,10 @@
+Package {
+    name: "reel_platform"
+    version: "0.8.0"
+    caps: [.Fs, .Env, .Clock, .Process]
+    test_caps: [.Fs, .Env, .Clock, .Process, .Stdio]
+    deps: [
+        Dep { name: "reel_core", source: .Path { path: "../reel_core" }, caps: [.Fs, .Env, .Clock] }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+    ]
+}

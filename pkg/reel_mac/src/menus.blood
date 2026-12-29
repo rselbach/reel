@@ -1,0 +1,101 @@
+namespace reel_mac
+
+@derive(Eq, Show, std.Json)
+pub struct MenuItemSpec {
+    pub id: str = ""
+    pub title: str = ""
+    pub shortcut: str = ""
+    pub modifiers: u64 = 0u64
+    pub enabled: bool = true
+    pub checked: bool = false
+    pub separator: bool = false
+    pub submenu: Vec<MenuItemSpec> = []
+}
+
+pub fn menu_separator() -> MenuItemSpec {
+    MenuItemSpec { separator: true }
+}
+
+pub fn menu_item_shortcut(id: str, title: str, shortcut: str, modifiers: u64) -> MenuItemSpec {
+    MenuItemSpec { id: id.clone(), title: title.clone(), shortcut: shortcut.clone(), modifiers }
+}
+
+pub fn menu_submenu(title: str, items: Vec<MenuItemSpec>) -> MenuItemSpec {
+    MenuItemSpec { title: title.clone(), submenu: items.clone() }
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn appkit_shortcut(shortcut: reel_core.MenuShortcut) -> (str, u64) {
+    match shortcut {
+        .None => ("", 0u64)
+        .Primary(key) => (key.clone(), reel_core.MOD_COMMAND.to_u64())
+        .ShiftPrimary(key) => (key.clone(), (reel_core.MOD_COMMAND | reel_core.MOD_SHIFT).to_u64())
+        .Global(binding) => {
+            let key = match binding.key_code {
+                reel_core.KEY_SPACE => " "
+                reel_core.KEY_RETURN => "\r"
+                reel_core.KEY_ESCAPE => "\u{001B}"
+                _ => {
+                    let name = reel_core.key_code_name(binding.key_code) ?? ""
+                    if name.len() != 1u64 { return ("", 0u64) }
+                    ascii_lower_str(name)
+                }
+            }
+            (key, (binding.modifiers & reel_core.MOD_MASK).to_u64())
+        }
+    }
+}
+
+pub fn menu_rows_to_specs(rows: [reel_core.MenuRow]) -> Vec<MenuItemSpec> {
+    let out: Vec<MenuItemSpec> = []
+    for row in rows {
+        match row {
+            .Separator => {
+                out.push(menu_separator())
+            }
+            .Item { id, label, shortcut, enabled, checked } => {
+                let (key_eq, mods) = appkit_shortcut(shortcut)
+                let id_str = if id == 0u32 { "" } else { "${id}" }
+                out.push(MenuItemSpec {
+                    id: id_str
+                    title: label.clone()
+                    shortcut: key_eq
+                    modifiers: mods
+                    enabled
+                    checked
+                    separator: false
+                    submenu: []
+                })
+            }
+            .Submenu { label, items } => {
+                out.push(MenuItemSpec {
+                    id: ""
+                    title: label.clone()
+                    shortcut: ""
+                    modifiers: 0u64
+                    enabled: true
+                    checked: false
+                    separator: false
+                    submenu: menu_rows_to_specs(items.view_of())
+                })
+            }
+        }
+    }
+    out
+}
+
+pub fn encode_menu_wire(items: Vec<MenuItemSpec>) -> Vec<u8> {
+    std.bytes.of_str(std.json.encode(items))
+}

@@ -1,0 +1,111 @@
+namespace reel_core
+
+/// Sample timestamps use the capture device's monotonic host clock, independent
+/// of the UI timer. All tracks share one pause offset in integer nanoseconds.
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct CaptureClock {
+    pub paused: u64 = 0u64
+    pub pause_start_ns: i64 = 0i64
+    pub resume_ns: i64 = 0i64
+    pub offset_ns: i64 = 0i64
+}
+
+pub fn CaptureClock.set_paused(mut clock: CaptureClock, paused: bool, now_ns: i64) {
+    if now_ns < clock.resume_ns || paused == (clock.paused != 0u64) { return }
+    if paused {
+        clock.pause_start_ns = now_ns
+        clock.paused = 1u64
+    } else if now_ns >= clock.pause_start_ns {
+        clock.offset_ns += now_ns - clock.pause_start_ns
+        clock.resume_ns = now_ns
+        clock.paused = 0u64
+    }
+}
+
+/// Reject queued samples captured before the most recent resume. Return the
+/// offset separately so native backends preserve the original sample timebase.
+pub fn CaptureClock.sample_offset_ns(clock: CaptureClock, pts_ns: i64) -> Option<i64> {
+    if clock.paused != 0u64 || pts_ns < clock.resume_ns { return .None }
+    .Some(clock.offset_ns)
+}
+
+@repr(C)
+@derive(Copy)
+pub struct AudioEncoding {
+    pub sample_rate: u64 = AUDIO_MIX_SAMPLE_RATE_HZ
+    pub channels: u64 = AUDIO_MIX_CHANNELS
+    pub bitrate: u64 = AUDIO_MIX_BITRATE_BPS
+}
+
+@repr(C)
+@derive(Copy)
+pub struct VideoEncoding {
+    pub width: u64
+    pub height: u64
+    pub bitrate: u64
+    pub quality: f64
+    pub fps: u32
+}
+
+pub fn video_encoding(w: u32, h: u32, padding: u32, bitrate: u64, quality: f64, fps: u32) -> VideoEncoding {
+    let pad = padding.to_u64() * 2u64
+    let width = w.to_u64() + pad
+    let height = h.to_u64() + pad
+    VideoEncoding {
+        width: width - width % 2u64
+        height: height - height % 2u64
+        bitrate: if bitrate > 0u64 { bitrate } else { 8_000_000u64 }
+        quality: if quality > 0.0 && quality <= 1.0 { quality } else { 0.7 }
+        fps: std.num.max(1u32, fps)
+    }
+}
+
+pub fn camera_destination(content: CompositorRect, x: f64, y: f64, side: f64) -> CompositorRect {
+    let size = std.f64.min(side, std.f64.min(content.width, content.height))
+    CompositorRect {
+        x: content.x + std.f64.clamp(x, 0.0, 1.0) * (content.width - size)
+        y: content.y + std.f64.clamp(y, 0.0, 1.0) * (content.height - size)
+        width: size, height: size
+    }
+}
+
+pub fn camera_radius(side: f64, shape: CameraPipShape) -> f64 {
+    match shape {
+        .Circle => side / 2.0
+        .RoundedSquare => std.f64.round(side * CAMERA_PIP_CORNER_RADIUS_FRACTION)
+    }
+}
+
+@repr(C)
+pub struct CameraLayout {
+    pub source: CompositorRect
+    pub destination: CompositorRect
+    pub radius: f64
+}
+
+pub fn camera_layout(content: CompositorRect, w: f64, h: f64, x: f64, y: f64,
+    side: f64, shape: CameraPipShape) -> CameraLayout {
+    let dest = camera_destination(content, x, y, side)
+    CameraLayout {
+        source: camera_square_crop(w, h) ?? CompositorRect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }
+        destination: CompositorRect { x: std.f64.round(dest.x), y: std.f64.round(dest.y), ..dest }
+        radius: camera_radius(dest.width, shape)
+    }
+}
+
+@repr(C)
+@derive(Copy)
+pub struct FramePlacement {
+    pub x: f64
+    pub y: f64
+    pub shadow_offset_y: f64
+}
+
+pub fn frame_placement(canvas_w: f64, canvas_h: f64, w: f64, h: f64, blur: f64) -> FramePlacement {
+    FramePlacement {
+        x: std.f64.round((canvas_w - w) / 2.0)
+        y: std.f64.round((canvas_h - h) / 2.0)
+        shadow_offset_y: -(blur * 0.4)
+    }
+}

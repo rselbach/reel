@@ -94,6 +94,15 @@ priv fn fs_parent_dir(path: str) -> str {
     }
 }
 
+/// Query the volume of the nearest existing directory for a future output path.
+pub fn existing_ancestor(path: str, exists: str -> bool) -> str {
+    let target = fs_trim_trailing_slash(path)
+    while !target.is_empty() && target != "/" && !exists(target) {
+        target = fs_parent_dir(target)
+    }
+    if target.is_empty() { "." } else { target }
+}
+
 priv fn fs_floor_u64(x: f64) -> u64 {
     if !std.f64.is_finite(x) || x <= 0.0 {
         return 0
@@ -179,10 +188,6 @@ pub fn next_available_recording_path(
 // Default Output Directory Resolution & Fallback
 // ============================================================================
 
-pub fn default_recordings_dir(home_dir: str) -> str {
-    fs_join_unix(fs_join_unix(home_dir, "Movies"), "Reel")
-}
-
 pub fn output_directory_fallback_warning(unavailable_path: str, fallback_path: str) -> str {
     let missing = fs_last_component(unavailable_path)
     let missing_label = if missing.is_empty() { unavailable_path.clone() } else { move missing }
@@ -200,13 +205,13 @@ pub struct OutputDirResolution {
 
 /// Resolves the output folder for the current take. If the user's configured
 /// directory is unavailable (e.g. an unmounted external drive), falls back to
-/// `<home>/Movies/Reel` while preserving the stored choice verbatim.
+/// the platform default while preserving the stored choice verbatim.
 pub fn resolve_output_dir(
     stored_dir: Option<str>,
-    home_dir: str,
+    fallback_dir: str,
     is_writable: str -> bool,
 ) -> OutputDirResolution {
-    let default_dir = default_recordings_dir(home_dir)
+    let default_dir = fallback_dir.clone()
     match stored_dir {
         .None => OutputDirResolution {
             effective_dir: move default_dir,

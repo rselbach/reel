@@ -27,7 +27,6 @@ pub const WELCOME_DRAG_ICON_HINT: str = "Drag icon into System Settings"
 pub const WELCOME_OPEN_PICKER: str = "Open Recording Picker"
 pub const WELCOME_SKIP_FOR_NOW: str = "Skip for Now"
 
-pub const SYSTEM_SETTINGS_BUNDLE_ID: str = "com.apple.systempreferences"
 pub const SCREEN_RECORDING_PROBE_ARG: str = "--probe-screen-recording"
 pub const GUIDE_GAP: f64 = 16.0
 
@@ -65,14 +64,6 @@ pub fn PrivacyPermission.detail(p: PrivacyPermission) -> str {
         .Microphone => "Records your voice along with the screen.",
         .Camera => "Optional. Shows you in a bubble over the recording.",
         .ScreenRecording => "Required to record your displays, windows, and the sound your Mac plays.",
-    }
-}
-
-pub fn PrivacyPermission.settings_url(p: PrivacyPermission) -> str {
-    match p {
-        .ScreenRecording => "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
-        .Microphone => "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone",
-        .Camera => "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera",
     }
 }
 
@@ -319,20 +310,4 @@ pub fn guide_drop_target(settings_frame: ScreenRect) -> ScreenPoint {
         x: settings_frame.min_x() + settings_frame.width * 0.62,
         y: settings_frame.min_y() + settings_frame.height * 0.55,
     }
-}
-
-/// Returns true when activating another application means the user left
-/// System Settings (and Reel), so the floating guide should end.
-pub fn guide_should_end_on_activate(activated_bundle_id: str, own_bundle_id: str) -> bool {
-    if activated_bundle_id == SYSTEM_SETTINGS_BUNDLE_ID {
-        return false
-    }
-    if !own_bundle_id.is_empty() && activated_bundle_id == own_bundle_id {
-        return false
-    }
-    true
-}
-
-pub fn guide_should_end_on_terminate(terminated_bundle_id: str) -> bool {
-    terminated_bundle_id == SYSTEM_SETTINGS_BUNDLE_ID
 }

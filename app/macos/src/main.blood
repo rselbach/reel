@@ -1,0 +1,14 @@
+namespace reel
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host
+        ui.WindowHost
+        ui.desktop.Host.Live
+        reel_mac.MacBridge
+        reel_mac.Live
+    } {
+        let args = std.os.args()
+        reel_app.run_cli(args.view_of(), reel_mac.resolve_home_dir())
+    }
+}

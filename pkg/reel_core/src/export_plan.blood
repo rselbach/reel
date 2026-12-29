@@ -135,11 +135,21 @@ pub enum ExportStrategy {
     AnimatedGif,
 }
 
+/// Decode from source time, but evaluate zoom on the compacted output timeline.
+/// Leave the last 5% of progress for encoder finalization and the file write.
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct GifFrame {
+    pub source_s: f64
+    pub output_s: f64
+    pub progress: f64
+}
+
 /// Sampling schedule and warning metadata for an animated GIF export.
 @derive(Eq, Show)
 pub struct GifSamplingPlan {
     pub output_dimensions: ExportDimensions,
-    pub frame_times_s: Vec<f64>,
+    pub frames: Vec<GifFrame>,
     pub frame_delay_s: f64,
     pub effective_fps: f64,
     pub warning: Option<str>,
@@ -178,12 +188,15 @@ pub fn plan_gif_sampling(
     }
     let spacing = duration / count.to_f64()
     let effective_fps = count.to_f64() / duration
-    let times = Vec.with_capacity<f64>(count)
+    let frames = Vec.with_capacity<GifFrame>(count)
     for i in 0u64..count {
         let edited_t = spacing * i.to_f64()
-        if edit.source_time_for_edited_time(edited_t) is .Some(src_t) {
-            times.push(src_t)
-        }
+        let .Some(src_t) = edit.source_time_for_edited_time(edited_t) else { return .None }
+        frames.push(GifFrame {
+            source_s: src_t
+            output_s: edited_t
+            progress: 0.95 * (i + 1u64).to_f64() / count.to_f64()
+        })
     }
     let warning: Option<str> = if duration > GIF_WARN_DURATION_S {
         let fps_str = format_one_decimal(effective_fps)
@@ -193,7 +206,7 @@ pub fn plan_gif_sampling(
     }
     .Some(GifSamplingPlan {
         output_dimensions: dims,
-        frame_times_s: times,
+        frames,
         frame_delay_s: spacing,
         effective_fps,
         warning,

@@ -4,11 +4,12 @@ Package {
     caps: [.Fs, .Env, .Clock, .Process]
     test_caps: [.Fs, .Env, .Clock, .Process, .Stdio]
     deps: [
+        Dep { name: "reel_platform", source: .Path { path: "../reel_platform" }, caps: [.Fs, .Env, .Clock, .Process], allow_ffi: true }
         Dep { name: "reel_core", source: .Path { path: "../reel_core" }, caps: [.Fs, .Env, .Clock] }
         Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
     ]
     ffi: .Some { value: Ffi {
-        symbols: ["reel_mac_*"]
+        symbols: ["reel_mac_*", "CGPreflightScreenCaptureAccess", "getxattr", "setxattr", "removexattr"]
         macos: Link {
             c_sources: ["native/reel_mac.m"]
             include_dirs: ["native"]

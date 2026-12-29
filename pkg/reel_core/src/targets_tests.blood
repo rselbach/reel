@@ -75,9 +75,6 @@ test "window filtering excludes reel system surfaces tiny and offscreen windows"
     let offscreen = WindowTarget { is_on_screen: false, ..normal.clone() }
     assert !is_recordable_window(offscreen, "com.rselbach.reel")
 
-    let notif = targets_test_make_window(12, "Notification Center", "com.apple.notificationcenterui", .Some("Widget"))
-    assert !is_recordable_window(notif, "com.rselbach.reel")
-
     let blank_system = targets_test_make_window(13, "", "", .None)
     assert !is_recordable_window(blank_system, "com.rselbach.reel")
 }

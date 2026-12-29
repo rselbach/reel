@@ -1,0 +1,718 @@
+namespace reel_platform
+
+// ============================================================================
+// Errors & Typed Handles
+// ============================================================================
+
+@derive(Eq, Show)
+pub enum PlatformError {
+    Failed { pub message: str }
+    InvalidHandle
+    BufferTooSmall { pub needed: u64 }
+    DecodeError { pub message: str }
+    Unsupported
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct MeterHandle { pub raw: u64 }
+
+@derive(Copy, Eq, Hash, Show)
+pub struct CameraHandle { pub raw: u64 }
+
+@derive(Copy, Eq, Hash, Show)
+pub struct RecorderHandle { pub raw: u64 }
+
+@derive(Copy, Eq, Hash, Show)
+pub struct PlayerHandle { pub raw: u64 }
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ExportHandle { pub raw: u64 }
+
+// ============================================================================
+// Status Bar, Menus, Permissions & System Types
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum StatusBarState {
+    Idle
+    Recording
+    Paused
+}
+
+@derive(Copy, Eq, Show)
+pub enum SoundCue {
+    Countdown
+    Start
+    Stop
+    Discard
+    Pause
+    Resume
+}
+
+@derive(Copy, Eq, Show)
+pub enum AuthStatus {
+    NotDetermined
+    Restricted
+    Denied
+    Authorized
+}
+
+@derive(Copy, Eq, Show)
+pub enum LaunchAtLoginStatus {
+    NotRegistered
+    Enabled
+    RequiresApproval
+    NotFound
+}
+
+@derive(Eq, Show, std.Json)
+pub struct BundleInfo {
+    pub version: str = "0.8.0"
+    pub git_commit: str = "dev"
+    pub bundle_path: str = ""
+    pub bundle_id: str = ""
+    pub uses_24h_clock: bool = false
+    pub reduce_motion: bool = false
+}
+
+// ============================================================================
+// Source Enumeration, Frames & Media Payloads
+// ============================================================================
+
+@derive(Show, std.Json)
+pub struct DisplayDesc {
+    pub id: u32 = 0u32
+    pub name: str = ""
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub frame_w: f64 = 0.0
+    pub frame_h: f64 = 0.0
+    pub scale: f64 = 1.0
+}
+
+@derive(Show, std.Json)
+pub struct WindowDesc {
+    pub id: u32 = 0u32
+    pub title: str = ""
+    pub app_name: str = ""
+    pub bundle_id: str = ""
+    pub pid: i32 = 0i32
+    pub layer: i32 = 0i32
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub w: f64 = 0.0
+    pub h: f64 = 0.0
+    pub on_screen: bool = true
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AudioDeviceDesc {
+    pub uid: str = ""
+    pub name: str = ""
+    pub is_default: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CameraDeviceDesc {
+    pub uid: str = ""
+    pub name: str = ""
+    pub is_front: bool = false
+    pub is_default: bool = false
+}
+
+@derive(Show, std.Json)
+pub struct SourceCatalog {
+    pub displays: Vec<DisplayDesc> = []
+    pub windows: Vec<WindowDesc> = []
+    pub audio_devices: Vec<AudioDeviceDesc> = []
+    pub cameras: Vec<CameraDeviceDesc> = []
+}
+
+/// Packed rows with four bytes per pixel. Thumbnails use RGBA, camera
+/// and player frames use BGRA. Backends remove any row padding.
+@derive(Eq, Show)
+pub struct ImageFrame {
+    pub width: u32
+    pub height: u32
+    pub bytes: Vec<u8>
+}
+
+/// Fraction of the full frame, measured from its bottom left.
+@derive(Copy, Show)
+pub struct ZoomCropRect {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub w: f64 = 1.0
+    pub h: f64 = 1.0
+}
+
+pub fn full_frame_crop() -> ZoomCropRect {
+    ZoomCropRect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }
+}
+
+@derive(Show, std.Json)
+pub struct RecorderConfig {
+    pub mode: str = "display"
+    pub target_id: u32 = 0u32
+    pub crop_x: f64 = 0.0
+    pub crop_y: f64 = 0.0
+    pub crop_w: f64 = 0.0
+    pub crop_h: f64 = 0.0
+    pub width: u32 = 1920u32
+    pub height: u32 = 1080u32
+    pub fps: u32 = 30u32
+    pub codec: str = "h264"
+    pub quality: f64 = 0.7
+    pub bitrate: u64 = 8000000u64
+    pub show_cursor: bool = true
+    pub highlight_clicks: bool = false
+    pub output_path: str = ""
+    pub capture_system_audio: bool = false
+    pub capture_mic: bool = false
+    pub mic_uid: str = ""
+    pub capture_camera: bool = false
+    pub camera_uid: str = ""
+    pub cam_x: f64 = 0.85
+    pub cam_y: f64 = 0.15
+    pub cam_size_px: f64 = 180.0
+    pub cam_shape: u32 = 0u32
+    pub cam_mirrored: bool = true
+    pub cam_visible: bool = false
+    pub pad: u32 = 0u32
+    pub corner_radius: f64 = 0.0
+    pub shadow_blur: f64 = 0.0
+    pub bg_r0: f64 = 0.14
+    pub bg_g0: f64 = 0.14
+    pub bg_b0: f64 = 0.16
+    pub bg_r1: f64 = 0.14
+    pub bg_g1: f64 = 0.14
+    pub bg_b1: f64 = 0.16
+    pub bg_gradient: bool = false
+    pub watermark_text: str = ""
+    pub watermark_pos: u32 = 6u32
+}
+
+@derive(Copy, Show)
+pub struct CameraOverlayUpdate {
+    pub norm_x: f64
+    pub norm_y: f64
+    pub size_px: f64
+    pub shape: u32
+    pub visible: bool
+}
+
+@derive(Show)
+pub struct PlayerMeta {
+    pub duration_s: f64 = 0.0
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub fps: f64 = 30.0
+    pub has_audio: bool = false
+    pub cursor_samples: Vec<reel_core.CursorSample> = []
+}
+
+@derive(Show)
+pub struct OpenedPlayer {
+    pub handle: PlayerHandle
+    pub meta: PlayerMeta
+}
+
+@derive(Copy, Show)
+pub struct PlayerAudioState {
+    pub playing: bool = false
+    pub rate: f32 = 1.0f32
+    pub volume: f32 = 1.0f32
+    pub muted: bool = false
+    pub seek_t_s: f64 = -1.0
+}
+
+@derive(Show)
+pub struct ExportPlanRequest {
+    pub source_path: str
+    pub output_path: str
+    pub plan: reel_core.ExportPlan
+}
+
+// ============================================================================
+// Events delivered by the active backend
+// ============================================================================
+
+@derive(Show)
+pub enum PlatformEvent {
+    MenuAction { pub id: str }
+    StatusLeftClick
+    PermChanged { pub perm: str, pub granted: bool }
+    StreamStopped { pub handle: u64, pub error: str }
+    // Raw decibels. The shared meter performs normalization and smoothing.
+    AudioLevel { pub handle: u64, pub db: f64 }
+    CameraFrameReady { pub handle: u64, pub width: u32, pub height: u32 }
+    ExportProgress { pub handle: u64, pub fraction: f64 }
+    ExportDone { pub handle: u64, pub path: str }
+    ExportFailed { pub handle: u64, pub message: str }
+    ExportCancelled { pub handle: u64 }
+    Unknown { pub kind: str }
+}
+
+// ============================================================================
+// High-Level Platform Service
+// ============================================================================
+
+pub struct AppDirectories {
+    pub settings: str
+    pub exports: str
+    pub recordings: str
+}
+
+pub service Platform {
+    fn directories(home: str) -> AppDirectories
+    // Signal this descriptor when events arrive. The runner polls until .None.
+    fn wake_fd() -> i32
+    fn poll_event() -> Option<PlatformEvent> fails { PlatformError }
+
+    fn status_init() fails { PlatformError }
+    fn status_set_state(state: StatusBarState, title: str) fails { PlatformError }
+    fn status_set_menu(items: Vec<reel_core.MenuRow>) fails { PlatformError }
+    fn app_set_menu(items: Vec<reel_core.MenuRow>) fails { PlatformError }
+    fn play_sound(cue: SoundCue) fails { PlatformError }
+
+    fn perm_screen_preflight() -> bool
+    fn perm_mic_status() -> AuthStatus
+    fn perm_cam_status() -> AuthStatus
+    fn perm_request_mic() fails { PlatformError }
+    fn perm_request_cam() fails { PlatformError }
+    fn probe_screen_capture() -> bool
+    fn relaunch_self() -> bool
+    fn trash_file(path: str) fails { PlatformError }
+    fn xattr_get(path: str, name: str) -> Option<Vec<u8>> fails { PlatformError }
+    fn xattr_set(path: str, name: str, val: [u8]) fails { PlatformError }
+    fn xattr_remove(path: str, name: str) fails { PlatformError }
+    fn disk_free_bytes(path: str) -> Option<u64>
+    fn launch_at_login_status() -> LaunchAtLoginStatus
+    fn launch_at_login_set(enabled: bool) fails { PlatformError }
+    fn share_file(window_handle: u64, path: str) fails { PlatformError }
+    fn begin_file_drag(ui_host: u64, path: str) fails { PlatformError }
+    fn check_updates() -> bool
+    fn bundle_info() -> BundleInfo fails { PlatformError }
+
+    fn enum_sources() -> SourceCatalog fails { PlatformError }
+    fn window_bounds(id: u32) -> Option<reel_core.ScreenRect>
+    fn capture_thumbnail(is_display: bool, target_id: u32, max_w: u32, max_h: u32) -> ImageFrame fails { PlatformError }
+
+    fn meter_start(device_uid: str) -> MeterHandle fails { PlatformError }
+    fn meter_stop(handle: MeterHandle) fails { PlatformError }
+    fn camera_start(device_uid: str) -> CameraHandle fails { PlatformError }
+    fn camera_copy_frame(handle: CameraHandle) -> Option<ImageFrame> fails { PlatformError }
+    fn camera_stop(handle: CameraHandle) fails { PlatformError }
+
+    fn recorder_start(config: RecorderConfig) -> RecorderHandle fails { PlatformError }
+    fn recorder_set_paused(handle: RecorderHandle, paused: bool) fails { PlatformError }
+    fn recorder_update_camera(handle: RecorderHandle, update: CameraOverlayUpdate) fails { PlatformError }
+    fn recorder_push_cursor(handle: RecorderHandle, sample: reel_core.CursorSample) fails { PlatformError }
+    fn recorder_stop(handle: RecorderHandle, discard: bool) -> Option<str> fails { PlatformError }
+    fn mix_audio(in_path: str, out_path: str, mic_gain: f32, sys_gain: f32) fails { PlatformError }
+
+    fn player_open(path: str) -> OpenedPlayer fails { PlatformError }
+    fn player_seek_and_frame(handle: PlayerHandle, t_s: f64, crop: ZoomCropRect) -> ImageFrame fails { PlatformError }
+    fn player_set_audio(handle: PlayerHandle, audio: PlayerAudioState) fails { PlatformError }
+    fn player_close(handle: PlayerHandle) fails { PlatformError }
+
+    // Retain any plan data needed after this call until async export finishes.
+    fn export_start(plan: ExportPlanRequest) -> ExportHandle fails { PlatformError }
+    fn export_cancel(handle: ExportHandle) fails { PlatformError }
+    fn export_close(handle: ExportHandle) fails { PlatformError }
+
+    // Desktop integrations
+    fn open_files(options: ui.desktop.OpenFileOptions) -> Option<Vec<str>> fails { PlatformError }
+    fn save_file(options: ui.desktop.SaveFileOptions) -> Option<str> fails { PlatformError }
+    fn open_privacy_settings(permission: reel_core.PrivacyPermission) fails { PlatformError }
+    fn open_url(url: str) fails { PlatformError }
+    fn reveal_file(path: str) fails { PlatformError }
+    fn clipboard_write_files(paths: [str]) fails { PlatformError }
+    fn clipboard_write_png(png: [u8]) fails { PlatformError }
+    fn notify(note: ui.desktop.Notification) fails { PlatformError }
+    fn set_dock_badge(label: Option<str>) fails { PlatformError }
+}
+
+// ============================================================================
+// Fake Layer for Deterministic Headless Testing
+// ============================================================================
+
+pub struct FakeState {
+    pub next_handle: u64 = 1u64
+    pub wake_fd: i32 = 42i32
+    pub events: Vec<PlatformEvent> = []
+    pub status_inited: bool = false
+    pub status_state: StatusBarState = StatusBarState.Idle
+    pub status_title: str = ""
+    pub status_menu: Vec<reel_core.MenuRow> = []
+    pub app_menu: Vec<reel_core.MenuRow> = []
+    pub played_sounds: Vec<SoundCue> = []
+    pub screen_preflight: bool = true
+    pub screen_probe: bool = true
+    pub mic_status: AuthStatus = AuthStatus.Authorized
+    pub cam_status: AuthStatus = AuthStatus.Authorized
+    pub mic_requests: u64 = 0u64
+    pub cam_requests: u64 = 0u64
+    pub relaunch_ok: bool = true
+    pub relaunch_calls: u64 = 0u64
+    pub trashed_files: Vec<str> = []
+    pub xattrs: Map<str, Vec<u8>> = Map.new()
+    pub disk_free: Option<u64> = .Some(10737418240u64)
+    pub login_status: LaunchAtLoginStatus = LaunchAtLoginStatus.NotRegistered
+    pub shared_files: Vec<str> = []
+    pub dragged_files: Vec<str> = []
+    pub updates_available: bool = true
+    pub update_checks: u64 = 0u64
+    pub bundle: BundleInfo = BundleInfo {}
+    pub sources: SourceCatalog = SourceCatalog {}
+    pub active_meters: Vec<u64> = []
+    pub active_cameras: Vec<u64> = []
+    pub camera_frame: Option<ImageFrame> = .None
+    pub active_recorders: Map<u64, RecorderConfig> = Map.new()
+    pub paused_recorders: Map<u64, bool> = Map.new()
+    pub last_camera_update: Option<CameraOverlayUpdate> = .None
+    pub pushed_cursors: Vec<reel_core.CursorSample> = []
+    pub mixed_pairs: Vec<str> = []
+    pub active_players: Map<u64, PlayerMeta> = Map.new()
+    pub player_meta_template: PlayerMeta = PlayerMeta { duration_s: 12.0, width: 1280u32, height: 720u32, fps: 30.0, has_audio: true }
+    pub last_player_audio: Option<PlayerAudioState> = .None
+    pub active_exports: Map<u64, ExportPlanRequest> = Map.new()
+    pub cancelled_exports: Vec<u64> = []
+    pub opened_privacy_settings: Vec<reel_core.PrivacyPermission> = []
+    pub opened_urls: Vec<str> = []
+    pub revealed_files: Vec<str> = []
+    pub clipboard_files: Vec<Vec<str>> = []
+    pub clipboard_pngs: Vec<Vec<u8>> = []
+    pub notifications: Vec<str> = []
+    pub dock_badge: Option<str> = .None
+    pub next_open_reply: Option<Vec<str>> = .None
+    pub next_save_reply: Option<str> = .None
+    pub next_error: Option<PlatformError> = .None
+}
+
+pub service FakePlatformCtrl {
+    fn push_event(ev: PlatformEvent)
+    fn set_permissions(screen: bool, probe: bool, mic: AuthStatus, cam: AuthStatus)
+    fn set_sources(sources: SourceCatalog)
+    fn set_bundle_info(info: BundleInfo)
+    fn set_disk_free(bytes: Option<u64>)
+    fn set_camera_frame(frame: Option<ImageFrame>)
+    fn set_player_meta(meta: PlayerMeta)
+    fn set_next_open_reply(reply: Option<Vec<str>>)
+    fn set_next_save_reply(reply: Option<str>)
+    fn set_next_error(err: Option<PlatformError>)
+    fn snapshot() -> FakeState
+}
+
+priv fn fake_take_error(mut s: FakeState) fails { PlatformError } {
+    if std.mem.take(mut s.next_error) is .Some(err) {
+        fail err
+    }
+}
+
+priv fn xattr_key(path: str, name: str) -> str {
+    "$path\u{0000}$name"
+}
+
+pub layer Platform.Fake: Platform, FakePlatformCtrl {
+    let state: std.sync.Mutex<FakeState> = std.sync.Mutex.new(FakeState {})
+
+    fn push_event(ev: PlatformEvent) {
+        state.with { mut s => s.events.push(ev.clone()) }
+    }
+    fn set_permissions(screen: bool, probe: bool, mic: AuthStatus, cam: AuthStatus) {
+        state.with { mut s =>
+            s.screen_preflight = screen
+            s.screen_probe = probe
+            s.mic_status = mic
+            s.cam_status = cam
+        }
+    }
+    fn set_sources(sources: SourceCatalog) { state.with { mut s => s.sources = sources.clone() } }
+    fn set_bundle_info(info: BundleInfo) { state.with { mut s => s.bundle = info.clone() } }
+    fn set_disk_free(bytes: Option<u64>) { state.with { mut s => s.disk_free = bytes } }
+    fn set_camera_frame(frame: Option<ImageFrame>) { state.with { mut s => s.camera_frame = frame.clone() } }
+    fn set_player_meta(meta: PlayerMeta) { state.with { mut s => s.player_meta_template = meta.clone() } }
+    fn set_next_open_reply(reply: Option<Vec<str>>) { state.with { mut s => s.next_open_reply = reply.clone() } }
+    fn set_next_save_reply(reply: Option<str>) { state.with { mut s => s.next_save_reply = reply.clone() } }
+    fn set_next_error(err: Option<PlatformError>) { state.with { mut s => s.next_error = err.clone() } }
+    fn snapshot() -> FakeState { state.with { mut s => s.clone() } }
+
+    fn directories(home: str) -> AppDirectories {
+        AppDirectories { settings: "${home}/config", exports: "${home}/cache/exports", recordings: "${home}/Movies/Reel" }
+    }
+    fn wake_fd() -> i32 { state.with { mut s => s.wake_fd } }
+
+    fn poll_event() -> Option<PlatformEvent> fails { PlatformError } {
+        state.with { mut s =>
+            fake_take_error(mut s)?
+            if s.events.is_empty() { return .None }
+            let ev = s.events[0].clone()
+            let rest = Vec.new<PlatformEvent>()
+            for i in 1u64..s.events.len() { rest.push(s.events[i].clone()) }
+            s.events = move rest
+            .Some(ev)
+        }
+    }
+
+    fn status_init() fails { PlatformError } {
+        state.with { mut s => fake_take_error(mut s)?; s.status_inited = true }
+    }
+    fn status_set_state(st: StatusBarState, title: str) fails { PlatformError } {
+        state.with { mut s => fake_take_error(mut s)?; s.status_state = st; s.status_title = title.clone() }
+    }
+    fn status_set_menu(items: Vec<reel_core.MenuRow>) fails { PlatformError } {
+        state.with { mut s => fake_take_error(mut s)?; s.status_menu = items.clone() }
+    }
+    fn app_set_menu(items: Vec<reel_core.MenuRow>) fails { PlatformError } {
+        state.with { mut s => fake_take_error(mut s)?; s.app_menu = items.clone() }
+    }
+    fn play_sound(cue: SoundCue) fails { PlatformError } {
+        state.with { mut s => fake_take_error(mut s)?; s.played_sounds.push(cue) }
+    }
+
+    fn perm_screen_preflight() -> bool { state.with { mut s => s.screen_preflight } }
+    fn perm_mic_status() -> AuthStatus { state.with { mut s => s.mic_status } }
+    fn perm_cam_status() -> AuthStatus { state.with { mut s => s.cam_status } }
+    fn perm_request_mic() fails { PlatformError } { state.with { mut s => fake_take_error(mut s)?; s.mic_requests += 1u64 } }
+    fn perm_request_cam() fails { PlatformError } { state.with { mut s => fake_take_error(mut s)?; s.cam_requests += 1u64 } }
+    fn probe_screen_capture() -> bool { state.with { mut s => s.screen_probe } }
+    fn relaunch_self() -> bool { state.with { mut s => s.relaunch_calls += 1u64; s.relaunch_ok } }
+
+    fn trash_file(path: str) fails { PlatformError } {
+        state.with { mut s => fake_take_error(mut s)?; s.trashed_files.push(path.clone()) }
+    }
+    fn xattr_get(path: str, name: str) -> Option<Vec<u8>> fails { PlatformError } {
+        state.with { mut s => fake_take_error(mut s)?; s.xattrs.lookup(xattr_key(path, name)) }
+    }
+    fn xattr_set(path: str, name: str, val: [u8]) fails { PlatformError } {
+        state.with { mut s =>
+            fake_take_error(mut s)?
+            let v = Vec.with_capacity<u8>(val.len())
+            for b in val { v.push(b) }
+            s.xattrs.insert(xattr_key(path, name), move v)
+        }
+    }
+    fn xattr_remove(path: str, name: str) fails { PlatformError } {
+        state.with { mut s => fake_take_error(mut s)?; let _ = s.xattrs.remove(xattr_key(path, name)) }
+    }
+    fn disk_free_bytes(_path: str) -> Option<u64> { state.with { mut s => s.disk_free } }
+    fn launch_at_login_status() -> LaunchAtLoginStatus { state.with { mut s => s.login_status } }
+    fn launch_at_login_set(enabled: bool) fails { PlatformError } {
+        state.with { mut s =>
+            fake_take_error(mut s)?
+            s.login_status = if enabled { LaunchAtLoginStatus.Enabled } else { LaunchAtLoginStatus.NotRegistered }
+        }
+    }
+    fn share_file(_window_handle: u64, path: str) fails { PlatformError } {
+        state.with { mut s => fake_take_error(mut s)?; s.shared_files.push(path.clone()) }
+    }
+    fn begin_file_drag(_ui_host: u64, path: str) fails { PlatformError } {
+        state.with { mut s => fake_take_error(mut s)?; s.dragged_files.push(path.clone()) }
+    }
+    fn check_updates() -> bool { state.with { mut s => s.update_checks += 1u64; s.updates_available } }
+    fn bundle_info() -> BundleInfo fails { PlatformError } {
+        state.with { mut s => fake_take_error(mut s)?; s.bundle.clone() }
+    }
+
+    fn enum_sources() -> SourceCatalog fails { PlatformError } {
+        state.with { mut s => fake_take_error(mut s)?; s.sources.clone() }
+    }
+    fn window_bounds(id: u32) -> Option<reel_core.ScreenRect> {
+        state.with { mut s =>
+            let bounds: Option<reel_core.ScreenRect> = .None
+            for w in s.sources.windows {
+                if w.id == id {
+                    bounds = .Some(reel_core.ScreenRect { x: w.x, y: w.y, width: w.w, height: w.h })
+                    break
+                }
+            }
+            bounds
+        }
+    }
+    fn capture_thumbnail(_is_display: bool, _target_id: u32, max_w: u32, max_h: u32) -> ImageFrame fails { PlatformError } {
+        state.with { mut s =>
+            fake_take_error(mut s)?
+            let w = std.num.max(1u32, std.num.min(max_w, 16u32))
+            let h = std.num.max(1u32, std.num.min(max_h, 9u32))
+            ImageFrame { width: w, height: h, bytes: Vec.filled<u8>(w.to_u64() * h.to_u64() * 4u64, 0x80u8) }
+        }
+    }
+
+    fn meter_start(_device_uid: str) -> MeterHandle fails { PlatformError } {
+        state.with { mut s =>
+            fake_take_error(mut s)?
+            let h = s.next_handle
+            s.next_handle += 1u64
+            s.active_meters.push(h)
+            MeterHandle { raw: h }
+        }
+    }
+    fn meter_stop(handle: MeterHandle) fails { PlatformError } {
+        state.with { mut s =>
+            fake_take_error(mut s)?
+            if !s.active_meters.contains(handle.raw) { fail PlatformError.InvalidHandle }
+            s.active_meters.retain { x => x != handle.raw }
+        }
+    }
+    fn camera_start(_device_uid: str) -> CameraHandle fails { PlatformError } {
+        state.with { mut s =>
+            fake_take_error(mut s)?
+            let h = s.next_handle
+            s.next_handle += 1u64
+            s.active_cameras.push(h)
+            CameraHandle { raw: h }
+        }
+    }
+    fn camera_copy_frame(handle: CameraHandle) -> Option<ImageFrame> fails { PlatformError } {
+        state.with { mut s =>
+            fake_take_error(mut s)?
+            if !s.active_cameras.contains(handle.raw) { fail PlatformError.InvalidHandle }
+            s.camera_frame.clone()
+        }
+    }
+    fn camera_stop(handle: CameraHandle) fails { PlatformError } {
+        state.with { mut s =>
+            fake_take_error(mut s)?
+            if !s.active_cameras.contains(handle.raw) { fail PlatformError.InvalidHandle }
+            s.active_cameras.retain { x => x != handle.raw }
+        }
+    }
+
+    fn recorder_start(config: RecorderConfig) -> RecorderHandle fails { PlatformError } {
+        state.with { mut s =>
+            fake_take_error(mut s)?
+            let h = s.next_handle
+            s.next_handle += 1u64
+            s.active_recorders.insert(h, config.clone())
+            s.paused_recorders.insert(h, false)
+            RecorderHandle { raw: h }
+        }
+    }
+    fn recorder_set_paused(handle: RecorderHandle, paused: bool) fails { PlatformError } {
+        state.with { mut s =>
+            fake_take_error(mut s)?
+            if !s.active_recorders.contains(handle.raw) { fail PlatformError.InvalidHandle }
+            s.paused_recorders.insert(handle.raw, paused)
+        }
+    }
+    fn recorder_update_camera(handle: RecorderHandle, update: CameraOverlayUpdate) fails { PlatformError } {
+        state.with { mut s =>
+            fake_take_error(mut s)?
+            if !s.active_recorders.contains(handle.raw) { fail PlatformError.InvalidHandle }
+            s.last_camera_update = .Some(update)
+        }
+    }
+    fn recorder_push_cursor(handle: RecorderHandle, sample: reel_core.CursorSample) fails { PlatformError } {
+        state.with { mut s =>
+            fake_take_error(mut s)?
+            if !s.active_recorders.contains(handle.raw) { fail PlatformError.InvalidHandle }
+            s.pushed_cursors.push(sample)
+        }
+    }
+    fn recorder_stop(handle: RecorderHandle, discard: bool) -> Option<str> fails { PlatformError } {
+        state.with { mut s =>
+            fake_take_error(mut s)?
+            let .Some(cfg) = s.active_recorders.remove(handle.raw) else { fail PlatformError.InvalidHandle }
+            let _ = s.paused_recorders.remove(handle.raw)
+            if discard || cfg.output_path.is_empty() { .None } else { .Some(cfg.output_path) }
+        }
+    }
+    fn mix_audio(in_path: str, out_path: str, _mic_gain: f32, _sys_gain: f32) fails { PlatformError } {
+        state.with { mut s => fake_take_error(mut s)?; s.mixed_pairs.push("$in_path->$out_path") }
+    }
+
+    fn player_open(_path: str) -> OpenedPlayer fails { PlatformError } {
+        state.with { mut s =>
+            fake_take_error(mut s)?
+            let h = s.next_handle
+            s.next_handle += 1u64
+            let meta = s.player_meta_template.clone()
+            s.active_players.insert(h, meta.clone())
+            OpenedPlayer { handle: PlayerHandle { raw: h }, meta }
+        }
+    }
+    fn player_seek_and_frame(handle: PlayerHandle, _t_s: f64, _crop: ZoomCropRect) -> ImageFrame fails { PlatformError } {
+        state.with { mut s =>
+            fake_take_error(mut s)?
+            if !s.active_players.contains(handle.raw) { fail PlatformError.InvalidHandle }
+            ImageFrame { width: 4u32, height: 4u32, bytes: Vec.filled<u8>(64u64, 0xFFu8) }
+        }
+    }
+    fn player_set_audio(handle: PlayerHandle, audio: PlayerAudioState) fails { PlatformError } {
+        state.with { mut s =>
+            fake_take_error(mut s)?
+            if !s.active_players.contains(handle.raw) { fail PlatformError.InvalidHandle }
+            s.last_player_audio = .Some(audio)
+        }
+    }
+    fn player_close(handle: PlayerHandle) fails { PlatformError } {
+        state.with { mut s =>
+            fake_take_error(mut s)?
+            if s.active_players.remove(handle.raw).is_none() { fail PlatformError.InvalidHandle }
+        }
+    }
+
+    fn export_start(plan: ExportPlanRequest) -> ExportHandle fails { PlatformError } {
+        state.with { mut s =>
+            fake_take_error(mut s)?
+            let h = s.next_handle
+            s.next_handle += 1u64
+            s.active_exports.insert(h, plan.clone())
+            ExportHandle { raw: h }
+        }
+    }
+    fn export_cancel(handle: ExportHandle) fails { PlatformError } {
+        state.with { mut s =>
+            fake_take_error(mut s)?
+            if !s.active_exports.contains(handle.raw) { fail PlatformError.InvalidHandle }
+            s.cancelled_exports.push(handle.raw)
+        }
+    }
+    fn export_close(handle: ExportHandle) fails { PlatformError } {
+        state.with { mut s =>
+            fake_take_error(mut s)?
+            if s.active_exports.remove(handle.raw).is_none() { fail PlatformError.InvalidHandle }
+        }
+    }
+
+    fn open_files(_options: ui.desktop.OpenFileOptions) -> Option<Vec<str>> fails { PlatformError } {
+        state.with { mut s => fake_take_error(mut s)?; std.mem.take(mut s.next_open_reply) }
+    }
+    fn save_file(_options: ui.desktop.SaveFileOptions) -> Option<str> fails { PlatformError } {
+        state.with { mut s => fake_take_error(mut s)?; std.mem.take(mut s.next_save_reply) }
+    }
+    fn open_privacy_settings(permission: reel_core.PrivacyPermission) fails { PlatformError } {
+        state.with { mut s => fake_take_error(mut s)?; s.opened_privacy_settings.push(permission) }
+    }
+    fn open_url(url: str) fails { PlatformError } {
+        state.with { mut s => fake_take_error(mut s)?; s.opened_urls.push(url.clone()) }
+    }
+    fn reveal_file(path: str) fails { PlatformError } {
+        state.with { mut s => fake_take_error(mut s)?; s.revealed_files.push(path.clone()) }
+    }
+    fn clipboard_write_files(paths: [str]) fails { PlatformError } {
+        state.with { mut s =>
+            fake_take_error(mut s)?
+            let v = Vec.with_capacity<str>(paths.len())
+            for p in paths { v.push(p.clone()) }
+            s.clipboard_files.push(move v)
+        }
+    }
+    fn clipboard_write_png(png: [u8]) fails { PlatformError } {
+        state.with { mut s =>
+            fake_take_error(mut s)?
+            let v = Vec.with_capacity<u8>(png.len())
+            for b in png { v.push(b) }
+            s.clipboard_pngs.push(move v)
+        }
+    }
+    fn notify(note: ui.desktop.Notification) fails { PlatformError } {
+        state.with { mut s => fake_take_error(mut s)?; s.notifications.push(note.title.clone()) }
+    }
+    fn set_dock_badge(label: Option<str>) fails { PlatformError } {
+        state.with { mut s => fake_take_error(mut s)?; s.dock_badge = label.clone() }
+    }
+}

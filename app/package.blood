@@ -1,10 +1,11 @@
 Package {
-    name: "reel"
+    name: "reel_app"
     version: "0.8.0"
-    entry: "reel.main"
+    caps: [.Fs, .Env, .Clock, .Process]
+    test_caps: [.Fs, .Env, .Clock, .Process, .Stdio]
     deps: [
+        Dep { name: "reel_platform", source: .Path { path: "../pkg/reel_platform" }, caps: [.Fs, .Env, .Clock, .Process], allow_ffi: true }
         Dep { name: "reel_core", source: .Path { path: "../pkg/reel_core" }, caps: [.Fs, .Env, .Clock] }
-        Dep { name: "reel_mac", source: .Path { path: "../pkg/reel_mac" }, caps: [.Fs, .Env, .Clock, .Process], allow_ffi: true }
         Dep { name: "reel_ui", source: .Path { path: "../pkg/reel_ui" }, caps: [.Fs, .Env, .Clock], allow_ffi: true }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }

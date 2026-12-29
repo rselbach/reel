@@ -1,11 +1,11 @@
-namespace reel
+namespace reel_app
 
 // ============================================================================
 // Runner Window Identity (Invisible Host Anchor + Every reel_core.WinId)
 // ============================================================================
 
 /// Identifies every `ui.app.Runner` slot: `Anchor` is an always-hidden,
-/// non-activating panel that keeps macOS global hotkeys, wake-pipe FD watching,
+/// non-activating panel that keeps global hotkeys, wake-pipe FD watching,
 /// and Dock icon activation policy alive even when zero user windows are open.
 @derive(Copy, Eq, Hash, Show)
 pub enum HostWin {
@@ -319,7 +319,7 @@ pub fn draw_window(win: HostWin, m: AppModel, mut v: ui.View<AppMsg>) {
         }
         .Core(.Settings) => {
             v.scope("settings", wrap_settings) { mut cv =>
-                reel_ui.draw_settings(project_settings(m.core, m.ui, m.rt.home_dir), mut cv)
+                reel_ui.draw_settings(project_settings(m.core, m.ui, m.rt.home_dir, m.rt.directories.recordings), mut cv)
             }
         }
         .Core(.Countdown) => {
@@ -359,7 +359,7 @@ priv fn handle_welcome_msg(
     mut m: AppModel,
     move msg: reel_ui.WelcomeMsg,
     now_s: f64,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, reel_mac.Platform } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, reel_platform.Platform } {
     match move msg {
         .Grant(kind) => {
             let perm = map_welcome_perm_to_core(kind)
@@ -367,7 +367,7 @@ priv fn handle_welcome_msg(
                 .Microphone => {
                     if m.core.permissions.microphone == .Denied {
                         m.core.permissions.begin_guide(.Microphone)
-                        execute_effects(mut m, [.OpenSystemSettings { url: perm.settings_url() }], now_s)
+                        execute_effects(mut m, [.OpenSystemSettings(perm)], now_s)
                     } else {
                         execute_effects(mut m, [.RequestPermission { permission: .Microphone }], now_s)
                     }
@@ -375,14 +375,14 @@ priv fn handle_welcome_msg(
                 .Camera => {
                     if m.core.permissions.camera == .Denied {
                         m.core.permissions.begin_guide(.Camera)
-                        execute_effects(mut m, [.OpenSystemSettings { url: perm.settings_url() }], now_s)
+                        execute_effects(mut m, [.OpenSystemSettings(perm)], now_s)
                     } else {
                         execute_effects(mut m, [.RequestPermission { permission: .Camera }], now_s)
                     }
                 }
                 .ScreenRecording => {
                     m.core.permissions.begin_guide(.ScreenRecording)
-                    execute_effects(mut m, [.OpenSystemSettings { url: perm.settings_url() }], now_s)
+                    execute_effects(mut m, [.OpenSystemSettings(perm)], now_s)
                 }
             }
         }
@@ -407,17 +407,17 @@ priv fn handle_about_msg(
     mut m: AppModel,
     move msg: reel_ui.AboutMsg,
     now_s: f64,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, reel_mac.Platform } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, reel_platform.Platform } {
     match move msg {
         .OpenGitHub => {
-            let _ = match try reel_mac.Platform.open_url(m.core.about.repository_url) {
+            let _ = match try reel_platform.Platform.open_url(m.core.about.repository_url) {
                 Ok(_) => true
                 Err(_) => false
             }
         }
         .OpenCommit => {
             if m.core.about.commit_url is .Some(url) {
-                let _ = match try reel_mac.Platform.open_url(url) {
+                let _ = match try reel_platform.Platform.open_url(url) {
                     Ok(_) => true
                     Err(_) => false
                 }
@@ -460,7 +460,7 @@ priv fn picker_selected_window(core: reel_core.AppState) -> Option<reel_core.Win
 priv fn start_from_picker(
     mut m: AppModel,
     now_s: f64,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, reel_mac.Platform } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, reel_platform.Platform } {
     let overrides = m.core.targets.overrides
     match m.core.targets.active_tab {
         .Display => {
@@ -508,7 +508,7 @@ priv fn handle_picker_msg(
     mut m: AppModel,
     move msg: reel_ui.PickerMsg,
     now_s: f64,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, reel_mac.Platform } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, reel_platform.Platform } {
     match move msg {
         .SelectTab(tab) => {
             m.core.targets.active_tab = map_picker_tab_to_core(tab)
@@ -538,7 +538,7 @@ priv fn handle_picker_msg(
         .GrantScreenPermission => {
             m.core.permissions.begin_guide(.ScreenRecording)
             let effs = m.core.apply_intent(.OpenWindow(.Welcome))
-            effs.push(.OpenSystemSettings { url: reel_core.PrivacyPermission.ScreenRecording.settings_url() })
+            effs.push(.OpenSystemSettings(.ScreenRecording))
             execute_effects(mut m, move effs, now_s)
         }
         .SelectDisplay(id) => {
@@ -709,7 +709,7 @@ priv fn handle_settings_msg(
     mut m: AppModel,
     move msg: reel_ui.SettingsMsg,
     now_s: f64,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, reel_mac.Platform } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, reel_platform.Platform } {
     match move msg {
         .SelectTab(tab) => {
             m.core.settings_pane = map_settings_tab_to_core(tab)
@@ -730,7 +730,7 @@ priv fn handle_settings_msg(
         }
         .ToggleLaunchAtLogin => {
             let next = !m.core.settings.launch_at_login
-            match try reel_mac.Platform.launch_at_login_set(next) {
+            match try reel_platform.Platform.launch_at_login_set(next) {
                 Ok(_) => {
                     m.ui.settings_launch_at_login_error = .None
                     let s = m.core.settings.clone()
@@ -768,26 +768,26 @@ priv fn handle_settings_msg(
                 can_choose_directories: true
                 allows_multiple: false
             }
-            if (try reel_mac.Platform.open_files(opts)) is Ok(.Some(paths)) {
+            if (try reel_platform.Platform.open_files(opts)) is Ok(.Some(paths)) {
                 if !paths.is_empty() {
                     let dir = paths[0u64].clone()
                     let s = m.core.settings.clone()
                     s.output_directory = dir.clone()
                     m.ui.settings_output_dir_error = .None
                     m.ui.settings_output_dir_warning = .None
-                    m.ui.available_disk_bytes = reel_mac.Platform.disk_free_bytes(dir)
+                    m.ui.available_disk_bytes = available_disk_bytes(dir)
                     let effs = m.core.apply_intent(.UpdateSettings(s))
                     execute_effects(mut m, move effs, now_s)
                 }
             }
         }
         .ResetOutputFolder => {
-            let dir = reel_core.default_recordings_dir(m.rt.home_dir)
+            let dir = m.rt.directories.recordings.clone()
             let s = m.core.settings.clone()
             s.output_directory = dir.clone()
             m.ui.settings_output_dir_error = .None
             m.ui.settings_output_dir_warning = .None
-            m.ui.available_disk_bytes = reel_mac.Platform.disk_free_bytes(dir)
+            m.ui.available_disk_bytes = available_disk_bytes(dir)
             let effs = m.core.apply_intent(.UpdateSettings(s))
             execute_effects(mut m, move effs, now_s)
         }
@@ -1040,27 +1040,27 @@ priv fn handle_settings_msg(
     }
 }
 
-priv fn push_camera_update_to_recorder(m: AppModel) needs { reel_mac.Platform } {
+priv fn push_camera_update_to_recorder(m: AppModel) needs { reel_platform.Platform } {
     let .Some(rh) = m.rt.recorder else { return }
     let camera = camera_layout(m.core, m.ui)
-    let update = reel_mac.CameraOverlayUpdate {
+    let update = reel_platform.CameraOverlayUpdate {
         norm_x: camera.nx
         norm_y: camera.ny
         size_px: camera.output_size(m.rt.capture_short_px)
         shape: camera_shape_u32(m.core.settings.camera_shape)
         visible: m.core.camera_overlay_visible
     }
-    let _ = match try reel_mac.Platform.recorder_update_camera(rh, update) {
+    let _ = match try reel_platform.Platform.recorder_update_camera(rh, update) {
         Ok(_) => true
         Err(_) => false
     }
 }
 
-priv fn refresh_camera_window(mut m: AppModel, now_s: f64) needs { reel_mac.Platform } {
+priv fn refresh_camera_window(mut m: AppModel, now_s: f64) needs { reel_platform.Platform } {
     let .Some(.Window(w)) = m.core.active_target else { return }
     if now_s - m.rt.last_window_check_s < 0.1 { return }
     m.rt.last_window_check_s = now_s
-    let .Some(frame) = reel_mac.Platform.window_bounds(w.window_id) else { return }
+    let .Some(frame) = reel_platform.Platform.window_bounds(w.window_id) else { return }
     if frame == w.frame { return }
     let resized = frame.width != w.frame.width || frame.height != w.frame.height
     m.core.active_target = .Some(.Window(reel_core.WindowTarget { frame, ..w.clone() }))
@@ -1072,7 +1072,7 @@ priv fn handle_camera_msg(
     mut m: AppModel,
     move msg: reel_ui.CameraOverlayMsg,
     now_s: f64,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, reel_mac.Platform } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, reel_platform.Platform } {
     match move msg {
         .Drag { kind, dx, dy } => {
             // Multiple move events can arrive before the panel has actually moved.
@@ -1114,7 +1114,7 @@ priv fn handle_region_msg(
     mut m: AppModel,
     move msg: reel_ui.RegionOverlayMsg,
     now_s: f64,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, reel_mac.Platform } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, reel_platform.Platform } {
     match move msg {
         .SelectAspect(aspect) => {
             m.core.region_state.select_preset(map_region_aspect_to_core(aspect))
@@ -1156,7 +1156,7 @@ priv fn persist_after_preview_edit(
     preview_id: u64,
     res: reel_core.PreviewEditResult,
     now_s: f64,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, reel_mac.Platform } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, reel_platform.Platform } {
     if !res.changed {
         return
     }
@@ -1179,7 +1179,7 @@ priv fn handle_editor_timeline_msg(
     preview_id: u64,
     move tmsg: reel_ui.EditorTimelineMsg,
     now_s: f64,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, reel_mac.Platform } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, reel_platform.Platform } {
     let .Some(idx) = m.core.preview_index(preview_id) else { return }
     match move tmsg {
         .ScrubTo(source_t) => {
@@ -1272,7 +1272,7 @@ priv fn handle_editor_msg(
     preview_id: u64,
     move msg: reel_ui.EditorMsg,
     now_s: f64,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, reel_mac.Platform } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, reel_platform.Platform } {
     let .Some(idx) = m.core.preview_index(preview_id) else { return }
     match move msg {
         .TogglePopover(pop) => {
@@ -1554,7 +1554,7 @@ pub fn handle_app_msg(
     move msg: AppMsg,
     mut cmds: ui.Cmds<AppMsg>,
     now_s: f64,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, reel_mac.Platform } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, reel_platform.Platform } {
     m.core.last_clock_s = now_s
     match move msg {
         .Welcome(wm) => handle_welcome_msg(mut m, move wm, now_s)
@@ -1656,7 +1656,7 @@ pub fn handle_app_msg(
                     .Some(t) => t.output_directory.clone()
                     .None => m.core.settings.output_directory.clone()
                 }
-                let free_bytes = reel_mac.Platform.disk_free_bytes(dir)
+                let free_bytes = available_disk_bytes(dir)
                 m.ui.available_disk_bytes = free_bytes
                 if reel_core.check_disk_poll(free_bytes, m.rt.active_recording_bitrate) is .StopCleanly { reason } {
                     m.core.banner_error = .Some("Recording stopped because ${reason}.")
@@ -1666,9 +1666,9 @@ pub fn handle_app_msg(
             }
         }
         .TickPermissionPoll => {
-            let screen_ok = reel_mac.Platform.perm_screen_preflight()
-            let mic = map_auth_status(reel_mac.Platform.perm_mic_status())
-            let cam = map_auth_status(reel_mac.Platform.perm_cam_status())
+            let screen_ok = reel_platform.Platform.perm_screen_preflight()
+            let mic = map_auth_status(reel_platform.Platform.perm_mic_status())
+            let cam = map_auth_status(reel_platform.Platform.perm_cam_status())
             let allowed_in_settings = screen_ok || m.core.permissions.screen_allowed_in_settings
             let outcome = m.core.permissions.refresh(
                 reel_core.ScreenAccessCheck { in_effect: screen_ok, allowed_in_settings },
@@ -1707,7 +1707,7 @@ pub fn handle_app_msg(
         .TickCameraFrame => {
             refresh_camera_window(mut m, now_s)
             if m.rt.camera is .Some(ch) {
-                if (try reel_mac.Platform.camera_copy_frame(ch)) is Ok(.Some(frame)) {
+                if (try reel_platform.Platform.camera_copy_frame(ch)) is Ok(.Some(frame)) {
                     m.rt.pending_camera_frame = .Some(move frame)
                 }
             }
@@ -1746,7 +1746,7 @@ priv fn bgra_to_rgba(src: [u8]) -> Vec<u8> {
 
 /// Center-crops a BGRA8 camera frame to a 1:1 square so the circular/rounded-square
 /// camera overlay never squishes a 16:9 webcam feed, optionally mirroring horizontally.
-pub fn crop_square_bgra(frame: reel_mac.ImageFrame, mirror: bool) -> reel_mac.ImageFrame {
+pub fn crop_square_bgra(frame: reel_platform.ImageFrame, mirror: bool) -> reel_platform.ImageFrame {
     let w = frame.width.to_u64()
     let h = frame.height.to_u64()
     if w == 0u64 || h == 0u64 || frame.bytes.len() < w * h * 4u64 {
@@ -1779,7 +1779,7 @@ pub fn crop_square_bgra(frame: reel_mac.ImageFrame, mirror: bool) -> reel_mac.Im
             }
         }
     }
-    reel_mac.ImageFrame {
+    reel_platform.ImageFrame {
         width: side.to_u32()
         height: side.to_u32()
         bytes: move out
@@ -1809,7 +1809,7 @@ priv fn upload_bgra_frame(
     mut sh: ui.Window,
     slot_raw: u32,
     prev_id: ui.ImageId,
-    frame: reel_mac.ImageFrame,
+    frame: reel_platform.ImageFrame,
 ) -> ui.ImageId needs { ui.WindowHost } {
     if frame.width == 0u32 || frame.height == 0u32 || frame.bytes.is_empty() {
         return prev_id
@@ -1828,7 +1828,7 @@ priv fn upload_bgra_frame(
 priv fn flush_camera_drag(
     mut r: ui.app.Runner<HostWin, AppMsg>,
     mut m: AppModel,
-) needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Clock, reel_mac.Platform } {
+) needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Clock, reel_platform.Platform } {
     let event = std.mem.take(mut m.rt.pending_camera_drag)
     if !m.core.camera_overlay_visible {
         m.ui.camera_drag = .None
@@ -1876,7 +1876,7 @@ priv fn flush_camera_drag(
 pub fn flush_runner_ops(
     mut r: ui.app.Runner<HostWin, AppMsg>,
     mut m: AppModel,
-) needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Clock, reel_mac.Platform } {
+) needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Clock, reel_platform.Platform } {
     flush_camera_drag(mut r, mut m)
     // 1. Dock icon activation policy (Regular vs Accessory).
     if std.mem.take(mut m.rt.pending_dock_visible) is .Some(visible) {
@@ -1898,10 +1898,10 @@ pub fn flush_runner_ops(
         }
     }
 
-    // 1c. Start native macOS NSDraggingSession for app-icon or file drag-out.
+    // 1c. Start the native drag session for app-icon or file drag-out.
     if std.mem.take(mut m.rt.pending_file_drag) is .Some((win, path)) {
         let host = r.window_handle(.Core(win))
-        let _ = match try reel_mac.Platform.begin_file_drag(host, path) {
+        let _ = match try reel_platform.Platform.begin_file_drag(host, path) {
             Ok(_) => true
             Err(_) => false
         }
@@ -1989,7 +1989,7 @@ pub fn flush_runner_ops(
 
     // 4. Preview editor video frame uploads (re-queue until newly opened preview window reconciles).
     let pframes = std.mem.take(mut m.rt.pending_preview_frames)
-    let retry_pframes: Vec<(u64, reel_mac.ImageFrame)> = []
+    let retry_pframes: Vec<(u64, reel_platform.ImageFrame)> = []
     for (pid, frame) in move pframes {
         let prev = m.ui.preview_frames.lookup(pid) ?? ui.ImageId.none()
         let next_id = prev
@@ -2060,13 +2060,13 @@ pub fn flush_runner_ops(
 // Live Event Loop Entry Point
 // ============================================================================
 
-/// Runs Reel's live multi-window macOS desktop event loop until explicit quit.
-pub fn run_reel_app() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, ui.WindowHost, reel_mac.Platform } {
-    let model = init_app_model()
+/// Runs Reel's live multi-window desktop event loop until explicit quit.
+pub fn run_reel_app(home_dir: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, ui.WindowHost, reel_platform.Platform } {
+    let model = init_app_model_in(home_dir)
     let r = ui.app.Runner.open<HostWin, AppMsg>()
     defer r.close()
     r.set_quit_policy(.Explicit)
-    // Modest idle wait keeps NSStatusBar AppKit events responsive even with 0 visible windows.
+    // Modest idle wait keeps status item events responsive even with 0 visible windows.
     r.set_idle_wait_ms(100u64)
 
     while r.next(

@@ -336,10 +336,20 @@ pub enum MenuAction {
     FocusPreview(u64),
 }
 
-/// Declarative menu item tree shared by macOS status menu and main menu bar.
+/// The backend chooses the platform's primary modifier. Preserve customized
+/// global bindings as data instead of round-tripping their display labels.
+@derive(Eq, Show)
+pub enum MenuShortcut {
+    None,
+    Primary(str),
+    ShiftPrimary(str),
+    Global(HotkeyBinding),
+}
+
+/// Declarative item tree shared by the status menu and main menu bar.
 @derive(Eq, Show)
 pub enum MenuRow {
-    Item { id: u32, label: str, shortcut: str, enabled: bool, checked: bool },
+    Item { id: u32, label: str, shortcut: MenuShortcut, enabled: bool, checked: bool },
     Separator,
     Submenu { label: str, items: Vec<MenuRow> },
 }
@@ -456,13 +466,13 @@ priv fn menu_notice(label: str) -> MenuRow {
     MenuRow.Item {
         id: 0u32,
         label: label.clone(),
-        shortcut: "",
+        shortcut: .None,
         enabled: false,
         checked: false,
     }
 }
 
-priv fn menu_cmd(action: MenuAction, label: str, shortcut: str) -> MenuRow {
+priv fn menu_cmd(action: MenuAction, label: str, shortcut: MenuShortcut) -> MenuRow {
     MenuRow.Item {
         id: encode_menu_action_id(action),
         label: label.clone(),
@@ -472,7 +482,7 @@ priv fn menu_cmd(action: MenuAction, label: str, shortcut: str) -> MenuRow {
     }
 }
 
-priv fn menu_cmd_enabled(action: MenuAction, label: str, shortcut: str, enabled: bool) -> MenuRow {
+priv fn menu_cmd_enabled(action: MenuAction, label: str, shortcut: MenuShortcut, enabled: bool) -> MenuRow {
     MenuRow.Item {
         id: encode_menu_action_id(action),
         label: label.clone(),
@@ -486,19 +496,17 @@ priv fn menu_cmd_checked(action: MenuAction, label: str, checked: bool) -> MenuR
     MenuRow.Item {
         id: encode_menu_action_id(action),
         label: label.clone(),
-        shortcut: "",
+        shortcut: .None,
         enabled: true,
         checked,
     }
 }
 
-priv fn active_hotkey_shortcut(state: AppState, action: HotkeyAction) -> str {
-    if state.hotkeys.is_failed(action) {
-        return ""
-    }
+priv fn active_hotkey_shortcut(state: AppState, action: HotkeyAction) -> MenuShortcut {
+    if state.hotkeys.is_failed(action) { return .None }
     match state.hotkeys.bindings.get(action) {
-        .Some(binding) => binding.display_string(),
-        .None => "",
+        .Some(binding) => .Global(binding),
+        .None => .None,
     }
 }
 
@@ -551,22 +559,22 @@ pub fn build_status_menu(state: AppState) -> Vec<MenuRow> {
         if state.permissions.screen_recording == .NeedsRelaunch {
             rows.push(menu_notice(PERM_RELAUNCH_HINT))
             if state.can_relaunch {
-                rows.push(menu_cmd(.RelaunchReel, PERM_RELAUNCH, ""))
+                rows.push(menu_cmd(.RelaunchReel, PERM_RELAUNCH, .None))
             }
         } else {
             rows.push(menu_notice(PERM_REQUIRED_TITLE))
-            rows.push(menu_cmd(.GrantAccess, PERM_GRANT_ACCESS, ""))
+            rows.push(menu_cmd(.GrantAccess, PERM_GRANT_ACCESS, .None))
             if state.can_relaunch {
-                rows.push(menu_cmd(.RelaunchReel, PERM_RELAUNCH, ""))
+                rows.push(menu_cmd(.RelaunchReel, PERM_RELAUNCH, .None))
             }
         }
         rows.push(.Separator)
-        rows.push(menu_cmd(.OpenSettings, "Settings...", "⌘,"))
+        rows.push(menu_cmd(.OpenSettings, "Settings...", .Primary(",")))
         if state.can_check_updates {
-            rows.push(menu_cmd(.CheckForUpdates, "Check for Updates...", ""))
+            rows.push(menu_cmd(.CheckForUpdates, "Check for Updates...", .None))
         }
-        rows.push(menu_cmd(.OpenAbout, "About Reel", ""))
-        rows.push(menu_cmd(.QuitReel, "Quit Reel", "⌘Q"))
+        rows.push(menu_cmd(.OpenAbout, "About Reel", .None))
+        rows.push(menu_cmd(.QuitReel, "Quit Reel", .Primary("q")))
         return rows
     }
 
@@ -596,7 +604,7 @@ pub fn build_status_menu(state: AppState) -> Vec<MenuRow> {
             active_hotkey_shortcut(state, .DiscardRecording),
         ))
         rows.push(.Separator)
-        rows.push(menu_cmd(.QuitReel, "Quit Reel", "⌘Q"))
+        rows.push(menu_cmd(.QuitReel, "Quit Reel", .Primary("q")))
         return rows
     }
 
@@ -604,7 +612,7 @@ pub fn build_status_menu(state: AppState) -> Vec<MenuRow> {
     if state.recorder.phase == .Finalizing {
         rows.push(menu_notice("Finishing Recording..."))
         rows.push(.Separator)
-        rows.push(menu_cmd(.QuitReel, "Quit Reel", "⌘Q"))
+        rows.push(menu_cmd(.QuitReel, "Quit Reel", .Primary("q")))
         return rows
     }
 
@@ -627,7 +635,7 @@ pub fn build_status_menu(state: AppState) -> Vec<MenuRow> {
             active_hotkey_shortcut(state, .ToggleRecording),
         ))
         rows.push(.Separator)
-        rows.push(menu_cmd(.QuitReel, "Quit Reel", "⌘Q"))
+        rows.push(menu_cmd(.QuitReel, "Quit Reel", .Primary("q")))
         return rows
     }
 
@@ -640,7 +648,7 @@ pub fn build_status_menu(state: AppState) -> Vec<MenuRow> {
             rows.push(menu_cmd(.StartRecording, "Start Recording...", picker_sc))
         },
         .None => {
-            let start_sc = if picker_sc.is_empty() { toggle_sc } else { picker_sc }
+            let start_sc = if picker_sc is .None { toggle_sc } else { picker_sc }
             rows.push(menu_cmd(.StartRecording, "Start Recording...", start_sc))
         },
     }
@@ -656,16 +664,16 @@ pub fn build_status_menu(state: AppState) -> Vec<MenuRow> {
     }
     for i in 0u64..count {
         let name = file_name_from_path(state.recent_recordings[i])
-        recent_items.push(menu_cmd(.OpenRecent(i), format_menu_label(name, MENU_MAX_LABEL_LEN), ""))
+        recent_items.push(menu_cmd(.OpenRecent(i), format_menu_label(name, MENU_MAX_LABEL_LEN), .None))
     }
     if count > 0u64 {
         recent_items.push(.Separator)
     }
-    recent_items.push(menu_cmd(.OpenRecordingsFolder, "Open Recordings Folder", ""))
+    recent_items.push(menu_cmd(.OpenRecordingsFolder, "Open Recordings Folder", .None))
     recent_items.push(menu_cmd_enabled(
         .ClearRecents,
         "Clear Recent Recordings",
-        "",
+        .None,
         count > 0u64,
     ))
     rows.push(.Submenu { label: "Recent Recordings", items: recent_items })
@@ -684,50 +692,50 @@ pub fn build_status_menu(state: AppState) -> Vec<MenuRow> {
             "Shortcut conflict: ${names} — Fix in Settings...",
             MENU_MAX_ERROR_LEN,
         )
-        rows.push(menu_cmd(.OpenShortcutsSettings, conflict_label, ""))
+        rows.push(menu_cmd(.OpenShortcutsSettings, conflict_label, .None))
     }
 
     // Banner error item
     if state.banner_error is .Some(err) {
         rows.push(.Separator)
         rows.push(menu_notice(format_menu_label(err, MENU_MAX_ERROR_LEN)))
-        rows.push(menu_cmd(.DismissError, "Dismiss Error", ""))
+        rows.push(menu_cmd(.DismissError, "Dismiss Error", .None))
     }
 
     rows.push(.Separator)
-    rows.push(menu_cmd(.OpenSettings, "Settings...", "⌘,"))
+    rows.push(menu_cmd(.OpenSettings, "Settings...", .Primary(",")))
     if state.can_check_updates {
-        rows.push(menu_cmd(.CheckForUpdates, "Check for Updates...", ""))
+        rows.push(menu_cmd(.CheckForUpdates, "Check for Updates...", .None))
     }
-    rows.push(menu_cmd(.OpenAbout, "About Reel", ""))
-    rows.push(menu_cmd(.QuitReel, "Quit Reel", "⌘Q"))
+    rows.push(menu_cmd(.OpenAbout, "About Reel", .None))
+    rows.push(menu_cmd(.QuitReel, "Quit Reel", .Primary("q")))
     rows
 }
 
-/// Builds the standard macOS application menu bar (Reel, File, Edit, Window).
+/// Builds the application menu bar (Reel, File, Edit, Window).
 pub fn build_app_menu(state: AppState) -> Vec<MenuRow> {
     let has_window = should_show_dock_icon(state)
 
     // Reel menu
     let app_items: Vec<MenuRow> = []
-    app_items.push(menu_cmd(.OpenAbout, "About Reel", ""))
+    app_items.push(menu_cmd(.OpenAbout, "About Reel", .None))
     if state.can_check_updates {
-        app_items.push(menu_cmd(.CheckForUpdates, "Check for Updates...", ""))
+        app_items.push(menu_cmd(.CheckForUpdates, "Check for Updates...", .None))
     }
     app_items.push(.Separator)
-    app_items.push(menu_cmd(.OpenSettings, "Settings...", "⌘,"))
+    app_items.push(menu_cmd(.OpenSettings, "Settings...", .Primary(",")))
     app_items.push(.Separator)
-    app_items.push(menu_cmd(.QuitReel, "Quit Reel", "⌘Q"))
+    app_items.push(menu_cmd(.QuitReel, "Quit Reel", .Primary("q")))
 
     // File menu
     let can_start = state.permissions.screen_recording == .Granted
         && !state.recorder.is_busy()
         && !state.is_selecting_region
     let file_items: Vec<MenuRow> = []
-    file_items.push(menu_cmd_enabled(.StartRecording, "New Recording", "⌘N", can_start))
-    file_items.push(menu_cmd(.OpenRecordingsFolder, "Open Recordings Folder", ""))
+    file_items.push(menu_cmd_enabled(.StartRecording, "New Recording", .Primary("n"), can_start))
+    file_items.push(menu_cmd(.OpenRecordingsFolder, "Open Recordings Folder", .None))
     file_items.push(.Separator)
-    file_items.push(menu_cmd_enabled(.CloseWindow, "Close Window", "⌘W", has_window))
+    file_items.push(menu_cmd_enabled(.CloseWindow, "Close Window", .Primary("w"), has_window))
 
     // Edit menu (Undo/Redo carry descriptive action titles from the active preview)
     let undo_label = "Undo"
@@ -741,18 +749,18 @@ pub fn build_app_menu(state: AppState) -> Vec<MenuRow> {
         redo_enabled = preview.history.can_redo()
     }
     let edit_items: Vec<MenuRow> = []
-    edit_items.push(menu_cmd_enabled(.Undo, undo_label, "⌘Z", undo_enabled))
-    edit_items.push(menu_cmd_enabled(.Redo, redo_label, "⇧⌘Z", redo_enabled))
+    edit_items.push(menu_cmd_enabled(.Undo, undo_label, .Primary("z"), undo_enabled))
+    edit_items.push(menu_cmd_enabled(.Redo, redo_label, .ShiftPrimary("z"), redo_enabled))
     edit_items.push(.Separator)
-    edit_items.push(menu_cmd(.Cut, "Cut", "⌘X"))
-    edit_items.push(menu_cmd(.Copy, "Copy", "⌘C"))
-    edit_items.push(menu_cmd(.Paste, "Paste", "⌘V"))
-    edit_items.push(menu_cmd(.SelectAll, "Select All", "⌘A"))
+    edit_items.push(menu_cmd(.Cut, "Cut", .Primary("x")))
+    edit_items.push(menu_cmd(.Copy, "Copy", .Primary("c")))
+    edit_items.push(menu_cmd(.Paste, "Paste", .Primary("v")))
+    edit_items.push(menu_cmd(.SelectAll, "Select All", .Primary("a")))
 
     // Window menu
     let window_items: Vec<MenuRow> = []
-    window_items.push(menu_cmd_enabled(.MinimizeWindow, "Minimize", "⌘M", has_window))
-    window_items.push(menu_cmd_enabled(.BringAllToFront, "Bring All to Front", "", has_window))
+    window_items.push(menu_cmd_enabled(.MinimizeWindow, "Minimize", .Primary("m"), has_window))
+    window_items.push(menu_cmd_enabled(.BringAllToFront, "Bring All to Front", .None, has_window))
     if has_window {
         window_items.push(.Separator)
         if state.open_welcome {
@@ -1317,7 +1325,7 @@ pub enum SettingsTab {
     Shortcuts,
 }
 
-/// Pure audio input device descriptor synced from `reel_mac`.
+/// Audio input reported by the platform.
 @derive(Eq, Show)
 pub struct AudioDeviceInfo {
     pub uid: str,
@@ -1325,7 +1333,7 @@ pub struct AudioDeviceInfo {
     pub is_default: bool,
 }
 
-/// Pure camera device descriptor synced from `reel_mac`.
+/// Camera reported by the platform.
 @derive(Eq, Show)
 pub struct CameraDeviceInfo {
     pub uid: str,
@@ -1399,7 +1407,7 @@ pub struct LaunchCheckInput {
     pub cam_state: PermissionState,
 }
 
-/// Side effects described by pure state transitions and executed by `app` on `reel_mac` / `ui.app.Runner`.
+/// The app runner interprets these effects using the active platform services.
 @derive(Eq, Show)
 pub enum AppEffect {
     OpenWindow { win: WinId, placement: WindowPlacement },
@@ -1417,7 +1425,7 @@ pub enum AppEffect {
     RefreshSources,
     ProbeScreenPermission,
     RequestPermission { permission: PrivacyPermission },
-    OpenSystemSettings { url: str },
+    OpenSystemSettings(PrivacyPermission),
     RelaunchApp,
     StartAudioMeter { device_uid: Option<str> },
     StopAudioMeter,
@@ -1769,13 +1777,8 @@ priv fn compute_take_snapshot(
     state: AppState,
     overrides: TakeOverrides,
 ) -> TakeSettingsSnapshot {
-    let effective_dir = if state.settings.output_directory.trim().is_empty() {
-        default_recordings_dir("")
-    } else {
-        state.settings.output_directory.clone()
-    }
     let is_front = state.targets.is_selected_camera_front(state.settings.camera_device_id)
-    TakeSettingsSnapshot.from_settings(state.settings, overrides, effective_dir, is_front)
+    TakeSettingsSnapshot.from_settings(state.settings, overrides, state.settings.output_directory, is_front)
 }
 
 priv fn enter_capture_or_countdown(
@@ -2829,17 +2832,12 @@ pub fn AppState.handle_menu_action(
             [.SaveSettings, .SyncMenus]
         },
         .OpenRecordingsFolder => {
-            let dir = if state.settings.output_directory.trim().is_empty() {
-                default_recordings_dir("")
-            } else {
-                state.settings.output_directory.clone()
-            }
-            [.OpenFolder { path: dir }]
+            [.OpenFolder { path: state.settings.output_directory.clone() }]
         },
         .GrantAccess => {
             state.permissions.begin_guide(.ScreenRecording)
             let effects = state.open_window(.Welcome)
-            effects.push(.OpenSystemSettings { url: PrivacyPermission.ScreenRecording.settings_url() })
+            effects.push(.OpenSystemSettings(.ScreenRecording))
             effects
         },
         .RelaunchReel => [.RelaunchApp],

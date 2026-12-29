@@ -1,417 +1,67 @@
 namespace reel_mac
 
-// ============================================================================
-// Errors & Typed Handles
-// ============================================================================
-
-@derive(Eq, Show)
-pub enum PlatformError {
-    Failed { pub message: str }
-    InvalidHandle
-    BufferTooSmall { pub needed: u64 }
-    DecodeError { pub message: str }
-    Unsupported
-}
-
-@derive(Copy, Eq, Hash, Show)
-pub struct MeterHandle { pub raw: u64 }
-
-@derive(Copy, Eq, Hash, Show)
-pub struct CameraHandle { pub raw: u64 }
-
-@derive(Copy, Eq, Hash, Show)
-pub struct RecorderHandle { pub raw: u64 }
-
-@derive(Copy, Eq, Hash, Show)
-pub struct PlayerHandle { pub raw: u64 }
-
-@derive(Copy, Eq, Hash, Show)
-pub struct ExportHandle { pub raw: u64 }
-
-// ============================================================================
-// Status Bar, Menus, Permissions & System Types
-// ============================================================================
-
-@derive(Copy, Eq, Show)
-pub enum StatusBarState {
-    Idle
-    Recording
-    Paused
-}
-
-@derive(Copy, Eq, Show)
-pub enum SoundCue {
-    Countdown
-    Start
-    Stop
-    Discard
-    Pause
-    Resume
-}
-
-@derive(Copy, Eq, Show)
-pub enum AuthStatus {
-    NotDetermined
-    Restricted
-    Denied
-    Authorized
-}
-
-@derive(Copy, Eq, Show)
-pub enum LaunchAtLoginStatus {
-    NotRegistered
-    Enabled
-    RequiresApproval
-    NotFound
-}
-
-@derive(Eq, Show, std.Json)
-pub struct MenuItemSpec {
-    pub id: str = ""
-    pub title: str = ""
-    pub shortcut: str = ""
-    pub modifiers: u64 = 0u64
-    pub enabled: bool = true
-    pub checked: bool = false
-    pub separator: bool = false
-    pub submenu: Vec<MenuItemSpec> = []
-}
-
-pub fn menu_separator() -> MenuItemSpec {
-    MenuItemSpec { separator: true }
-}
-
-pub fn menu_item(id: str, title: str) -> MenuItemSpec {
-    MenuItemSpec { id: id.clone(), title: title.clone() }
-}
-
-pub fn menu_item_shortcut(id: str, title: str, shortcut: str, modifiers: u64) -> MenuItemSpec {
-    MenuItemSpec { id: id.clone(), title: title.clone(), shortcut: shortcut.clone(), modifiers }
-}
-
-pub fn menu_submenu(title: str, items: Vec<MenuItemSpec>) -> MenuItemSpec {
-    MenuItemSpec { title: title.clone(), submenu: items.clone() }
-}
-
-@derive(Eq, Show, std.Json)
-pub struct BundleInfo {
-    pub version: str = "0.8.0"
-    pub git_commit: str = "dev"
-    pub bundle_path: str = ""
-    pub bundle_id: str = ""
-    pub uses_24h_clock: bool = false
-    pub reduce_motion: bool = false
-}
-
-// ============================================================================
-// Source Enumeration, Frames & Media Payloads
-// ============================================================================
-
-@derive(Show, std.Json)
-pub struct DisplayDesc {
-    pub id: u32 = 0u32
-    pub name: str = ""
-    pub width: u32 = 0u32
-    pub height: u32 = 0u32
-    pub x: f64 = 0.0
-    pub y: f64 = 0.0
-    pub frame_w: f64 = 0.0
-    pub frame_h: f64 = 0.0
-    pub scale: f64 = 1.0
-}
-
-@derive(Show, std.Json)
-pub struct WindowDesc {
-    pub id: u32 = 0u32
-    pub title: str = ""
-    pub app_name: str = ""
-    pub bundle_id: str = ""
-    pub pid: i32 = 0i32
-    pub layer: i32 = 0i32
-    pub x: f64 = 0.0
-    pub y: f64 = 0.0
-    pub w: f64 = 0.0
-    pub h: f64 = 0.0
-    pub on_screen: bool = true
-}
-
-@derive(Eq, Show, std.Json)
-pub struct AudioDeviceDesc {
-    pub uid: str = ""
-    pub name: str = ""
-    pub is_default: bool = false
-}
-
-@derive(Eq, Show, std.Json)
-pub struct CameraDeviceDesc {
-    pub uid: str = ""
-    pub name: str = ""
-    pub is_front: bool = false
-    pub is_default: bool = false
-}
-
-@derive(Show, std.Json)
-pub struct SourceCatalog {
-    pub displays: Vec<DisplayDesc> = []
-    pub windows: Vec<WindowDesc> = []
-    pub audio_devices: Vec<AudioDeviceDesc> = []
-    pub cameras: Vec<CameraDeviceDesc> = []
-}
-
-@derive(Eq, Show)
-pub struct ImageFrame {
-    pub width: u32
-    pub height: u32
-    pub bytes: Vec<u8>
-}
-
-@derive(Copy, Show)
-pub struct ZoomCropRect {
-    pub x: f64 = 0.0
-    pub y: f64 = 0.0
-    pub w: f64 = 1.0
-    pub h: f64 = 1.0
-}
-
-pub fn full_frame_crop() -> ZoomCropRect {
-    ZoomCropRect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }
-}
-
-@derive(Show, std.Json)
-pub struct RecorderConfig {
-    pub mode: str = "display"
-    pub target_id: u32 = 0u32
-    pub crop_x: f64 = 0.0
-    pub crop_y: f64 = 0.0
-    pub crop_w: f64 = 0.0
-    pub crop_h: f64 = 0.0
-    pub width: u32 = 1920u32
-    pub height: u32 = 1080u32
-    pub fps: u32 = 30u32
-    pub codec: str = "h264"
-    pub quality: f64 = 0.7
-    pub bitrate: u64 = 8000000u64
-    pub show_cursor: bool = true
-    pub highlight_clicks: bool = false
-    pub output_path: str = ""
-    pub capture_system_audio: bool = false
-    pub capture_mic: bool = false
-    pub mic_uid: str = ""
-    pub capture_camera: bool = false
-    pub camera_uid: str = ""
-    pub cam_x: f64 = 0.85
-    pub cam_y: f64 = 0.15
-    pub cam_size_px: f64 = 180.0
-    pub cam_shape: u32 = 0u32
-    pub cam_mirrored: bool = true
-    pub cam_visible: bool = false
-    pub pad: f64 = 0.0
-    pub corner_radius: f64 = 0.0
-    pub shadow_blur: f64 = 0.0
-    pub bg_r0: f64 = 0.14
-    pub bg_g0: f64 = 0.14
-    pub bg_b0: f64 = 0.16
-    pub bg_r1: f64 = 0.14
-    pub bg_g1: f64 = 0.14
-    pub bg_b1: f64 = 0.16
-    pub bg_gradient: bool = false
-    pub watermark_text: str = ""
-    pub watermark_pos: u32 = 6u32
-}
-
-@derive(Copy, Show)
-pub struct CameraOverlayUpdate {
-    pub norm_x: f64
-    pub norm_y: f64
-    pub size_px: f64
-    pub shape: u32
-    pub visible: bool
-}
-
-@derive(Copy, Show, std.Json)
-pub struct CursorSampleRecord {
-    pub t_s: f64 = 0.0
-    pub x: f64 = 0.0
-    pub y: f64 = 0.0
-    pub in_bounds: bool = false
-    pub buttons: u64 = 0u64
-}
-
-@derive(Show, std.Json)
-pub struct PlayerMeta {
-    pub duration_s: f64 = 0.0
-    pub width: u32 = 0u32
-    pub height: u32 = 0u32
-    pub fps: f64 = 30.0
-    pub has_audio: bool = false
-    pub cursor_samples: Vec<CursorSampleRecord> = []
-}
-
-@derive(Show)
-pub struct OpenedPlayer {
-    pub handle: PlayerHandle
-    pub meta: PlayerMeta
-}
-
-@derive(Copy, Show)
-pub struct PlayerAudioState {
-    pub playing: bool = false
-    pub rate: f32 = 1.0f32
-    pub volume: f32 = 1.0f32
-    pub muted: bool = false
-    pub seek_t_s: f64 = -1.0
-}
-
-@derive(Show, std.Json)
-pub struct ExportZoomSpan {
-    pub out_start: f64 = 0.0
-    pub out_end: f64 = 0.0
-    pub src_start: f64 = 0.0
-    pub src_end: f64 = 0.0
-    pub src_at_start: f64 = 0.0
-    pub focus_x: f64 = 0.5
-    pub focus_y: f64 = 0.5
-    pub scale: f64 = 1.5
-    pub ramp_s: f64 = 0.45
-}
-
-@derive(Show, std.Json)
-pub struct ExportPlanRequest {
-    pub source_path: str = ""
-    pub output_path: str = ""
-    pub mode: str = "edited"
-    pub kept_ranges: Vec<Vec<f64>> = []
-    pub zoom_spans: Vec<ExportZoomSpan> = []
-    pub gif_times: Vec<f64> = []
-    pub gif_delay_s: f64 = 0.083333
-    pub gif_max_dim: f64 = 800.0
-}
-
-// ============================================================================
-// Wake-Pipe Events & Wire Codecs (Blood owns all JSON/wire parsing)
-// ============================================================================
-
-@derive(Show)
-pub enum PlatformEvent {
-    MenuAction { pub id: str }
-    StatusLeftClick
-    PermChanged { pub perm: str, pub granted: bool }
-    StreamStopped { pub handle: u64, pub error: str }
-    AudioLevel { pub handle: u64, pub rms: f32, pub peak: f32 }
-    CameraFrameReady { pub handle: u64, pub width: u32, pub height: u32 }
-    ExportProgress { pub handle: u64, pub fraction: f64 }
-    ExportDone { pub handle: u64, pub path: str }
-    ExportFailed { pub handle: u64, pub message: str }
-    ExportCancelled { pub handle: u64 }
-    Unknown { pub kind: str }
-}
-
-pub fn decode_platform_event(raw: [u8]) -> PlatformEvent fails { PlatformError } {
-    try {
-        let cur = std.json.Cursor.new(raw)
-        let kind = cur.field("kind")?.as_str()?
-        if kind == "menu_action" {
-            let id = cur.str_or("id", "")?
-            PlatformEvent.MenuAction { id }
-        } else if kind == "status_left_click" {
-            PlatformEvent.StatusLeftClick
-        } else if kind == "perm_changed" {
-            let perm = cur.str_or("perm", "")?
-            let granted = cur.bool_or("granted", false)?
-            PlatformEvent.PermChanged { perm, granted }
-        } else if kind == "stream_stopped" {
-            let handle = cur.u64_or("handle", 0u64)?
-            let error = cur.str_or("error", "")?
-            PlatformEvent.StreamStopped { handle, error }
-        } else if kind == "audio_level" {
-            let handle = cur.u64_or("handle", 0u64)?
-            let rms = (cur.opt_f64("rms")? ?? 0.0).to_f32()
-            let peak = (cur.opt_f64("peak")? ?? 0.0).to_f32()
-            PlatformEvent.AudioLevel { handle, rms, peak }
-        } else if kind == "camera_frame" {
-            let handle = cur.u64_or("handle", 0u64)?
-            let width = cur.u64_or("width", 0u64)?.to_u32()
-            let height = cur.u64_or("height", 0u64)?.to_u32()
-            PlatformEvent.CameraFrameReady { handle, width, height }
-        } else if kind == "export_progress" {
-            let handle = cur.u64_or("handle", 0u64)?
-            let fraction = cur.opt_f64("fraction")? ?? 0.0
-            PlatformEvent.ExportProgress { handle, fraction }
-        } else if kind == "export_done" {
-            let handle = cur.u64_or("handle", 0u64)?
-            let path = cur.str_or("path", "")?
-            PlatformEvent.ExportDone { handle, path }
-        } else if kind == "export_failed" {
-            let handle = cur.u64_or("handle", 0u64)?
-            let message = cur.str_or("message", "")?
-            PlatformEvent.ExportFailed { handle, message }
-        } else if kind == "export_cancelled" {
-            let handle = cur.u64_or("handle", 0u64)?
-            PlatformEvent.ExportCancelled { handle }
-        } else {
-            PlatformEvent.Unknown { kind }
+/// Resolves the user home directory, honoring `CFFIXED_USER_HOME` for isolated
+/// verification runs before falling back to `HOME`.
+pub fn resolve_home_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("CFFIXED_USER_HOME") is .Some(dir) {
+        let trimmed = dir.trim()
+        if !trimmed.is_empty() {
+            return trimmed
         }
-    } catch {
-        e => fail PlatformError.DecodeError { message: e.format() }
+    }
+    if std.sys.Env.var("HOME") is .Some(dir) {
+        let trimmed = dir.trim()
+        if !trimmed.is_empty() {
+            return trimmed
+        }
+    }
+    "/tmp"
+}
+
+pub fn privacy_settings_url(p: reel_core.PrivacyPermission) -> str {
+    match p {
+        .ScreenRecording => "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
+        .Microphone => "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone",
+        .Camera => "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera",
     }
 }
 
-pub fn encode_menu_wire(items: Vec<MenuItemSpec>) -> Vec<u8> {
-    std.bytes.of_str(std.json.encode(items))
+// Darwin sys/errno.h. An unextended or unsupported file has no saved edits.
+priv fn no_attribute(e: std.os.Errno) -> bool {
+    e.code == 93i32 || e.code == 45i32
 }
 
-pub fn decode_bundle_info(raw: [u8]) -> BundleInfo fails { PlatformError } {
-    try { std.json.decode_bytes<BundleInfo>(raw)? } catch {
-        e => fail PlatformError.DecodeError { message: e.format() }
+priv fn c_string(s: str) -> std.ffi.CStr needs { std.mem.Arena } fails { reel_platform.PlatformError } {
+    try { std.ffi.CStr.from_str(s)? } catch {
+        std.Malformed { .. } => fail reel_platform.PlatformError.Failed { message: "Embedded NUL in file path or attribute" }
     }
 }
 
-pub fn decode_source_catalog(raw: [u8]) -> SourceCatalog fails { PlatformError } {
-    try { std.json.decode_bytes<SourceCatalog>(raw)? } catch {
-        e => fail PlatformError.DecodeError { message: e.format() }
-    }
-}
-
-pub fn decode_player_meta(raw: [u8]) -> PlayerMeta fails { PlatformError } {
-    try { std.json.decode_bytes<PlayerMeta>(raw)? } catch {
-        e => fail PlatformError.DecodeError { message: e.format() }
-    }
-}
-
-priv fn auth_from_u32(v: u32) -> AuthStatus {
+priv fn auth_from_u32(v: u32) -> reel_platform.AuthStatus {
     match v {
-        0u32 => AuthStatus.NotDetermined
-        1u32 => AuthStatus.Restricted
-        2u32 => AuthStatus.Denied
-        _ => AuthStatus.Authorized
+        0u32 => reel_platform.AuthStatus.NotDetermined
+        1u32 => reel_platform.AuthStatus.Restricted
+        2u32 => reel_platform.AuthStatus.Denied
+        _ => reel_platform.AuthStatus.Authorized
     }
 }
 
-priv fn login_from_u32(v: u32) -> LaunchAtLoginStatus {
+priv fn login_from_u32(v: u32) -> reel_platform.LaunchAtLoginStatus {
     match v {
-        0u32 => LaunchAtLoginStatus.NotRegistered
-        1u32 => LaunchAtLoginStatus.Enabled
-        2u32 => LaunchAtLoginStatus.RequiresApproval
-        _ => LaunchAtLoginStatus.NotFound
+        0u32 => reel_platform.LaunchAtLoginStatus.NotRegistered
+        1u32 => reel_platform.LaunchAtLoginStatus.Enabled
+        2u32 => reel_platform.LaunchAtLoginStatus.RequiresApproval
+        _ => reel_platform.LaunchAtLoginStatus.NotFound
     }
 }
 
-priv fn status_to_u32(s: StatusBarState) -> u32 {
-    match s {
-        .Idle => 0u32
-        .Recording => 1u32
-        .Paused => 2u32
-    }
-}
-
-priv fn sound_to_u32(k: SoundCue) -> u32 {
+priv fn sound_name(k: reel_platform.SoundCue) -> str {
     match k {
-        .Countdown => 0u32
-        .Start => 1u32
-        .Stop => 2u32
-        .Discard => 3u32
-        .Pause => 4u32
-        .Resume => 5u32
+        .Countdown | .Pause => "Pop"
+        .Start => "Tink"
+        .Stop => "Bottle"
+        .Discard => "Funk"
+        .Resume => "Purr"
     }
 }
 
@@ -425,95 +75,33 @@ priv fn err_text(buf: [u8], rc: i32, fallback: str) -> str {
     }
 }
 
-priv fn map_desktop_err(e: ui.desktop.Error) -> PlatformError {
+priv fn map_desktop_err(e: ui.desktop.Error) -> reel_platform.PlatformError {
     match e {
-        .Unsupported => PlatformError.Unsupported
-        .InvalidUrl { message } => PlatformError.Failed { message: message.clone() }
-        .InvalidInput { message } => PlatformError.Failed { message: message.clone() }
-        .Failed { message } => PlatformError.Failed { message: message.clone() }
+        .Unsupported => reel_platform.PlatformError.Unsupported
+        .InvalidUrl { message } => reel_platform.PlatformError.Failed { message: message.clone() }
+        .InvalidInput { message } => reel_platform.PlatformError.Failed { message: message.clone() }
+        .Failed { message } => reel_platform.PlatformError.Failed { message: message.clone() }
     }
-}
-
-// ============================================================================
-// High-Level Platform Service
-// ============================================================================
-
-pub service Platform {
-    fn wake_fd() -> i32
-    fn poll_event() -> Option<PlatformEvent> fails { PlatformError }
-
-    fn status_init() fails { PlatformError }
-    fn status_set_state(state: StatusBarState, title: str) fails { PlatformError }
-    fn status_set_menu(items: Vec<MenuItemSpec>) fails { PlatformError }
-    fn app_set_menu(items: Vec<MenuItemSpec>) fails { PlatformError }
-    fn play_sound(cue: SoundCue) fails { PlatformError }
-
-    fn perm_screen_preflight() -> bool
-    fn perm_mic_status() -> AuthStatus
-    fn perm_cam_status() -> AuthStatus
-    fn perm_request_mic() fails { PlatformError }
-    fn perm_request_cam() fails { PlatformError }
-    fn probe_screen_sck() -> bool
-    fn relaunch_self() -> bool
-    fn trash_file(path: str) fails { PlatformError }
-    fn xattr_get(path: str, name: str) -> Option<Vec<u8>> fails { PlatformError }
-    fn xattr_set(path: str, name: str, val: [u8]) fails { PlatformError }
-    fn xattr_remove(path: str, name: str) fails { PlatformError }
-    fn disk_free_bytes(path: str) -> Option<u64>
-    fn launch_at_login_status() -> LaunchAtLoginStatus
-    fn launch_at_login_set(enabled: bool) fails { PlatformError }
-    fn share_file(nswindow_ptr: u64, path: str) fails { PlatformError }
-    fn begin_file_drag(ui_host: u64, path: str) fails { PlatformError }
-    fn check_updates() -> bool
-    fn bundle_info() -> BundleInfo fails { PlatformError }
-
-    fn enum_sources() -> SourceCatalog fails { PlatformError }
-    fn window_bounds(id: u32) -> Option<reel_core.ScreenRect>
-    fn capture_thumbnail(is_display: bool, target_id: u32, max_w: u32, max_h: u32) -> ImageFrame fails { PlatformError }
-
-    fn meter_start(device_uid: str) -> MeterHandle fails { PlatformError }
-    fn meter_stop(handle: MeterHandle) fails { PlatformError }
-    fn camera_start(device_uid: str) -> CameraHandle fails { PlatformError }
-    fn camera_copy_frame(handle: CameraHandle) -> Option<ImageFrame> fails { PlatformError }
-    fn camera_stop(handle: CameraHandle) fails { PlatformError }
-
-    fn recorder_start(config: RecorderConfig) -> RecorderHandle fails { PlatformError }
-    fn recorder_set_paused(handle: RecorderHandle, paused: bool) fails { PlatformError }
-    fn recorder_update_camera(handle: RecorderHandle, update: CameraOverlayUpdate) fails { PlatformError }
-    fn recorder_push_cursor(handle: RecorderHandle, sample: CursorSampleRecord) fails { PlatformError }
-    fn recorder_stop(handle: RecorderHandle, discard: bool) -> Option<str> fails { PlatformError }
-    fn mix_audio(in_path: str, out_path: str, mic_gain: f32, sys_gain: f32) fails { PlatformError }
-
-    fn player_open(path: str) -> OpenedPlayer fails { PlatformError }
-    fn player_seek_and_frame(handle: PlayerHandle, t_s: f64, crop: ZoomCropRect) -> ImageFrame fails { PlatformError }
-    fn player_set_audio(handle: PlayerHandle, audio: PlayerAudioState) fails { PlatformError }
-    fn player_close(handle: PlayerHandle) fails { PlatformError }
-
-    fn export_start(plan: ExportPlanRequest) -> ExportHandle fails { PlatformError }
-    fn export_cancel(handle: ExportHandle) fails { PlatformError }
-    fn export_close(handle: ExportHandle) fails { PlatformError }
-
-    // Delegated to ui.desktop.Host (zero Obj-C duplication)
-    fn open_files(options: ui.desktop.OpenFileOptions) -> Option<Vec<str>> fails { PlatformError }
-    fn save_file(options: ui.desktop.SaveFileOptions) -> Option<str> fails { PlatformError }
-    fn open_url(url: str) fails { PlatformError }
-    fn reveal_file(path: str) fails { PlatformError }
-    fn clipboard_write_files(paths: [str]) fails { PlatformError }
-    fn clipboard_write_png(png: [u8]) fails { PlatformError }
-    fn notify(note: ui.desktop.Notification) fails { PlatformError }
-    fn set_dock_badge(label: Option<str>) fails { PlatformError }
 }
 
 // ============================================================================
 // Live Layer (MacBridge FFI + ui.desktop.Host)
 // ============================================================================
 
-pub layer Platform.Live: Platform needs { MacBridge, ui.desktop.Host } {
+pub layer Live: reel_platform.Platform needs { MacBridge, ui.desktop.Host, std.sys.Process } {
+    fn directories(home: str) -> reel_platform.AppDirectories {
+        reel_platform.AppDirectories {
+            settings: "${home}/Library/Application Support/Reel"
+            exports: "${home}/Library/Caches/Reel/exports"
+            recordings: std.path.join(home, "Movies/Reel")
+        }
+    }
+
     fn wake_fd() -> i32 {
         MacBridge.wake_fd()
     }
 
-    fn poll_event() -> Option<PlatformEvent> fails { PlatformError } {
+    fn poll_event() -> Option<reel_platform.PlatformEvent> fails { reel_platform.PlatformError } {
         let buf = Vec.filled<u8>(4096u64, 0u8)
         let need = MacBridge.poll_event(mut buf)
         if need == 0u64 {
@@ -528,91 +116,101 @@ pub layer Platform.Live: Platform needs { MacBridge, ui.desktop.Host } {
             return .None
         }
         if got > big.len() {
-            fail PlatformError.BufferTooSmall { needed: got }
+            fail reel_platform.PlatformError.BufferTooSmall { needed: got }
         }
         .Some(decode_platform_event(big.view_of()[0..got])?)
     }
 
-    fn status_init() fails { PlatformError } {
-        if MacBridge.status_init() != 0i32 { fail PlatformError.Failed { message: "status_init failed" } }
+    fn status_init() fails { reel_platform.PlatformError } {
+        if MacBridge.status_init() != 0i32 { fail reel_platform.PlatformError.Failed { message: "status_init failed" } }
     }
 
-    fn status_set_state(state: StatusBarState, title: str) fails { PlatformError } {
-        let tb = std.bytes.of_str(title)
-        if MacBridge.status_set_state(status_to_u32(state), tb) != 0i32 {
-            fail PlatformError.Failed { message: "status_set_state failed" }
+    fn status_set_state(state: reel_platform.StatusBarState, title: str) fails { reel_platform.PlatformError } {
+        let (symbol, tint) = match state {
+            .Idle => ("record.circle", 0u32)
+            .Recording => ("record.circle.fill", 1u32)
+            .Paused => ("pause.circle.fill", 2u32)
+        }
+        let stop_on_click = if state == .Recording { 1u32 } else { 0u32 }
+        if MacBridge.status_set_state(std.bytes.of_str(symbol), tint, stop_on_click, std.bytes.of_str(title)) != 0i32 {
+            fail reel_platform.PlatformError.Failed { message: "status_set_state failed" }
         }
     }
 
-    fn status_set_menu(items: Vec<MenuItemSpec>) fails { PlatformError } {
-        let wire = encode_menu_wire(items)
+    fn status_set_menu(items: Vec<reel_core.MenuRow>) fails { reel_platform.PlatformError } {
+        let wire = encode_menu_wire(menu_rows_to_specs(items.view_of()))
         if MacBridge.status_set_menu(wire) != 0i32 {
-            fail PlatformError.Failed { message: "status_set_menu failed" }
+            fail reel_platform.PlatformError.Failed { message: "status_set_menu failed" }
         }
     }
 
-    fn app_set_menu(items: Vec<MenuItemSpec>) fails { PlatformError } {
-        let wire = encode_menu_wire(items)
+    fn app_set_menu(items: Vec<reel_core.MenuRow>) fails { reel_platform.PlatformError } {
+        let wire = encode_menu_wire(menu_rows_to_specs(items.view_of()))
         if MacBridge.app_set_menu(wire) != 0i32 {
-            fail PlatformError.Failed { message: "app_set_menu failed" }
+            fail reel_platform.PlatformError.Failed { message: "app_set_menu failed" }
         }
     }
 
-    fn play_sound(cue: SoundCue) fails { PlatformError } {
-        if MacBridge.play_sound(sound_to_u32(cue)) != 0i32 {
-            fail PlatformError.Failed { message: "play_sound failed" }
+    fn play_sound(cue: reel_platform.SoundCue) fails { reel_platform.PlatformError } {
+        if MacBridge.play_sound(std.bytes.of_str(sound_name(cue))) != 0i32 {
+            fail reel_platform.PlatformError.Failed { message: "play_sound failed" }
         }
     }
 
-    fn perm_screen_preflight() -> bool { MacBridge.perm_screen_preflight() != 0u32 }
-    fn perm_mic_status() -> AuthStatus { auth_from_u32(MacBridge.perm_mic_status()) }
-    fn perm_cam_status() -> AuthStatus { auth_from_u32(MacBridge.perm_cam_status()) }
-    fn perm_request_mic() fails { PlatformError } { let _ = MacBridge.perm_request_mic() }
-    fn perm_request_cam() fails { PlatformError } { let _ = MacBridge.perm_request_cam() }
-    fn probe_screen_sck() -> bool { MacBridge.probe_screen_sck() != 0u32 }
+    fn perm_screen_preflight() -> bool { MacBridge.perm_screen_preflight() }
+    fn perm_mic_status() -> reel_platform.AuthStatus { auth_from_u32(MacBridge.perm_mic_status()) }
+    fn perm_cam_status() -> reel_platform.AuthStatus { auth_from_u32(MacBridge.perm_cam_status()) }
+    fn perm_request_mic() fails { reel_platform.PlatformError } { let _ = MacBridge.perm_request_mic() }
+    fn perm_request_cam() fails { reel_platform.PlatformError } { let _ = MacBridge.perm_request_cam() }
+    fn probe_screen_capture() -> bool { MacBridge.probe_screen_sck() != 0u32 }
     fn relaunch_self() -> bool { MacBridge.relaunch_self() != 0u32 }
 
-    fn trash_file(path: str) fails { PlatformError } {
+    fn trash_file(path: str) fails { reel_platform.PlatformError } {
         let pb = std.bytes.of_str(path)
         let err = Vec.filled<u8>(512u64, 0u8)
         let rc = MacBridge.trash_file(pb, mut err)
         if rc != 0i32 {
-            fail PlatformError.Failed { message: err_text(err, rc, "Could not move file to Trash") }
+            fail reel_platform.PlatformError.Failed { message: err_text(err, rc, "Could not move file to Trash") }
         }
     }
 
-    fn xattr_get(path: str, name: str) -> Option<Vec<u8>> fails { PlatformError } {
-        let pb = std.bytes.of_str(path)
-        let kb = std.bytes.of_str(name)
-        let buf = Vec.filled<u8>(4096u64, 0u8)
-        let sz = MacBridge.xattr_get(pb, kb, mut buf)
-        if sz == -1i64 { return .None }
-        if sz < 0i64 { fail PlatformError.Failed { message: "xattr_get failed" } }
-        let need = sz.to_u64()
-        if need <= buf.len() {
-            buf.truncate(need)
-            return .Some(move buf)
-        }
-        let big = Vec.filled<u8>(need, 0u8)
-        let got = MacBridge.xattr_get(pb, kb, mut big)
-        if got < 0i64 { fail PlatformError.Failed { message: "xattr_get retry failed" } }
-        big.truncate(got.to_u64())
-        .Some(move big)
-    }
-
-    fn xattr_set(path: str, name: str, val: [u8]) fails { PlatformError } {
-        let pb = std.bytes.of_str(path)
-        let kb = std.bytes.of_str(name)
-        if MacBridge.xattr_set(pb, kb, val) != 0i32 {
-            fail PlatformError.Failed { message: "xattr_set failed" }
+    fn xattr_get(path: str, name: str) -> Option<Vec<u8>> fails { reel_platform.PlatformError } {
+        provide { std.mem.Arena } {
+            let file = c_string(path)?
+            let key = c_string(name)?
+            let size = try { MacBridge.xattr_size(file, key, .None, 0u64, 0u32, 0i32)? } catch {
+                e => {
+                    if no_attribute(e) { return .None }
+                    fail reel_platform.PlatformError.Failed { message: "Cannot read attribute size" }
+                }
+            }
+            let buf = Vec.filled<u8>(size.to_u64(), 0u8)
+            let got = try { MacBridge.xattr_get(file, key, mut buf, 0u32, 0i32)? } catch {
+                e => {
+                    if no_attribute(e) { return .None }
+                    fail reel_platform.PlatformError.Failed { message: "Cannot read attribute" }
+                }
+            }
+            buf.truncate(got.to_u64())
+            .Some(move buf)
         }
     }
 
-    fn xattr_remove(path: str, name: str) fails { PlatformError } {
-        let pb = std.bytes.of_str(path)
-        let kb = std.bytes.of_str(name)
-        if MacBridge.xattr_remove(pb, kb) != 0i32 {
-            fail PlatformError.Failed { message: "xattr_remove failed" }
+    fn xattr_set(path: str, name: str, val: [u8]) fails { reel_platform.PlatformError } {
+        provide { std.mem.Arena } {
+            let _ = try { MacBridge.xattr_set(c_string(path)?, c_string(name)?, val, 0u32, 0i32)? } catch {
+                _ => fail reel_platform.PlatformError.Failed { message: "Cannot write attribute" }
+            }
+        }
+    }
+
+    fn xattr_remove(path: str, name: str) fails { reel_platform.PlatformError } {
+        provide { std.mem.Arena } {
+            let file = c_string(path)?
+            let key = c_string(name)?
+            if (try MacBridge.xattr_remove(file, key, 0i32)) is .Err(e) {
+                if !no_attribute(e) { fail reel_platform.PlatformError.Failed { message: "Cannot remove attribute" } }
+            }
         }
     }
 
@@ -622,38 +220,38 @@ pub layer Platform.Live: Platform needs { MacBridge, ui.desktop.Host } {
         if MacBridge.disk_free_bytes(pb, mut bytes) == 0i32 { .Some(bytes) } else { .None }
     }
 
-    fn launch_at_login_status() -> LaunchAtLoginStatus {
+    fn launch_at_login_status() -> reel_platform.LaunchAtLoginStatus {
         login_from_u32(MacBridge.launch_at_login_status())
     }
 
-    fn launch_at_login_set(enabled: bool) fails { PlatformError } {
+    fn launch_at_login_set(enabled: bool) fails { reel_platform.PlatformError } {
         let err = Vec.filled<u8>(512u64, 0u8)
         let rc = MacBridge.launch_at_login_set(if enabled { 1u32 } else { 0u32 }, mut err)
         if rc != 0i32 {
-            fail PlatformError.Failed { message: err_text(err, rc, "Could not update launch at login") }
+            fail reel_platform.PlatformError.Failed { message: err_text(err, rc, "Could not update launch at login") }
         }
     }
 
-    fn share_file(nswindow_ptr: u64, path: str) fails { PlatformError } {
+    fn share_file(window_handle: u64, path: str) fails { reel_platform.PlatformError } {
         let pb = std.bytes.of_str(path)
-        if MacBridge.share_file(nswindow_ptr, pb) != 0i32 {
-            fail PlatformError.Failed { message: "Could not show share sheet" }
+        if MacBridge.share_file(window_handle, pb) != 0i32 {
+            fail reel_platform.PlatformError.Failed { message: "Could not show share sheet" }
         }
     }
 
-    fn begin_file_drag(ui_host: u64, path: str) fails { PlatformError } {
+    fn begin_file_drag(ui_host: u64, path: str) fails { reel_platform.PlatformError } {
         let pb = std.bytes.of_str(path)
         if MacBridge.begin_file_drag(ui_host, pb) != 0i32 {
-            fail PlatformError.Failed { message: "Could not start file drag" }
+            fail reel_platform.PlatformError.Failed { message: "Could not start file drag" }
         }
     }
 
     fn check_updates() -> bool { MacBridge.check_updates() == 0i32 }
 
-    fn bundle_info() -> BundleInfo fails { PlatformError } {
+    fn bundle_info() -> reel_platform.BundleInfo fails { reel_platform.PlatformError } {
         let buf = Vec.filled<u8>(2048u64, 0u8)
         let need = MacBridge.bundle_info(mut buf)
-        if need == 0u64 { fail PlatformError.Failed { message: "bundle_info failed" } }
+        if need == 0u64 { fail reel_platform.PlatformError.Failed { message: "bundle_info failed" } }
         if need <= buf.len() {
             return decode_bundle_info(buf.view_of()[0..need])?
         }
@@ -662,16 +260,16 @@ pub layer Platform.Live: Platform needs { MacBridge, ui.desktop.Host } {
         decode_bundle_info(big.view_of()[0..std.num.min(got, big.len())])?
     }
 
-    fn enum_sources() -> SourceCatalog fails { PlatformError } {
+    fn enum_sources() -> reel_platform.SourceCatalog fails { reel_platform.PlatformError } {
         let buf = Vec.filled<u8>(32768u64, 0u8)
         let need = MacBridge.enum_sources(mut buf)
-        if need == 0u64 { fail PlatformError.Failed { message: "enum_sources failed" } }
+        if need == 0u64 { fail reel_platform.PlatformError.Failed { message: "enum_sources failed" } }
         if need <= buf.len() {
-            return decode_source_catalog(buf.view_of()[0..need])?
+            return mac_sources(buf.view_of()[0..need])?
         }
         let big = Vec.filled<u8>(need, 0u8)
         let got = MacBridge.enum_sources(mut big)
-        decode_source_catalog(big.view_of()[0..std.num.min(got, big.len())])?
+        mac_sources(big.view_of()[0..std.num.min(got, big.len())])?
     }
 
     fn window_bounds(id: u32) -> Option<reel_core.ScreenRect> {
@@ -680,7 +278,7 @@ pub layer Platform.Live: Platform needs { MacBridge, ui.desktop.Host } {
         .Some(reel_core.ScreenRect { x: rect[0], y: rect[1], width: rect[2], height: rect[3] })
     }
 
-    fn capture_thumbnail(is_display: bool, target_id: u32, max_w: u32, max_h: u32) -> ImageFrame fails { PlatformError } {
+    fn capture_thumbnail(is_display: bool, target_id: u32, max_w: u32, max_h: u32) -> reel_platform.ImageFrame fails { reel_platform.PlatformError } {
         let cap = max_w.to_u64() * max_h.to_u64() * 4u64
         let buf = Vec.filled<u8>(std.num.max(cap, 4u64), 0u8)
         let w: u32 = 0u32
@@ -690,549 +288,256 @@ pub layer Platform.Live: Platform needs { MacBridge, ui.desktop.Host } {
             let need = w.to_u64() * h.to_u64() * 4u64
             let big = Vec.filled<u8>(need, 0u8)
             let rc2 = MacBridge.capture_thumbnail(if is_display { 1u32 } else { 0u32 }, target_id, max_w, max_h, mut big, mut w, mut h)
-            if rc2 != 0i32 { fail PlatformError.Failed { message: "capture_thumbnail failed" } }
+            if rc2 != 0i32 { fail reel_platform.PlatformError.Failed { message: "capture_thumbnail failed" } }
             big.truncate(w.to_u64() * h.to_u64() * 4u64)
-            return ImageFrame { width: w, height: h, bytes: move big }
+            return reel_platform.ImageFrame { width: w, height: h, bytes: move big }
         }
-        if rc != 0i32 { fail PlatformError.Failed { message: "capture_thumbnail failed" } }
+        if rc != 0i32 { fail reel_platform.PlatformError.Failed { message: "capture_thumbnail failed" } }
         buf.truncate(w.to_u64() * h.to_u64() * 4u64)
-        ImageFrame { width: w, height: h, bytes: move buf }
+        reel_platform.ImageFrame { width: w, height: h, bytes: move buf }
     }
 
-    fn meter_start(device_uid: str) -> MeterHandle fails { PlatformError } {
+    fn meter_start(device_uid: str) -> reel_platform.MeterHandle fails { reel_platform.PlatformError } {
         let h = MacBridge.meter_start(std.bytes.of_str(device_uid))
-        if h == 0u64 { fail PlatformError.Failed { message: "meter_start failed" } }
-        MeterHandle { raw: h }
+        if h == 0u64 { fail reel_platform.PlatformError.Failed { message: "meter_start failed" } }
+        reel_platform.MeterHandle { raw: h }
     }
 
-    fn meter_stop(handle: MeterHandle) fails { PlatformError } {
-        if MacBridge.meter_stop(handle.raw) != 0i32 { fail PlatformError.InvalidHandle }
+    fn meter_stop(handle: reel_platform.MeterHandle) fails { reel_platform.PlatformError } {
+        if MacBridge.meter_stop(handle.raw) != 0i32 { fail reel_platform.PlatformError.InvalidHandle }
     }
 
-    fn camera_start(device_uid: str) -> CameraHandle fails { PlatformError } {
+    fn camera_start(device_uid: str) -> reel_platform.CameraHandle fails { reel_platform.PlatformError } {
         let h = MacBridge.camera_start(std.bytes.of_str(device_uid))
-        if h == 0u64 { fail PlatformError.Failed { message: "camera_start failed" } }
-        CameraHandle { raw: h }
+        if h == 0u64 { fail reel_platform.PlatformError.Failed { message: "camera_start failed" } }
+        reel_platform.CameraHandle { raw: h }
     }
 
-    fn camera_copy_frame(handle: CameraHandle) -> Option<ImageFrame> fails { PlatformError } {
+    fn camera_copy_frame(handle: reel_platform.CameraHandle) -> Option<reel_platform.ImageFrame> fails { reel_platform.PlatformError } {
         let empty = Vec.new<u8>()
         let w: u32 = 0u32
         let h: u32 = 0u32
         let probe = MacBridge.camera_copy_frame(handle.raw, mut empty, mut w, mut h)
         if probe == 1i32 { return .None }
-        if probe == -1i32 { fail PlatformError.InvalidHandle }
+        if probe == -1i32 { fail reel_platform.PlatformError.InvalidHandle }
         let need = w.to_u64() * h.to_u64() * 4u64
         if need == 0u64 { return .None }
         let buf = Vec.filled<u8>(need, 0u8)
         let rc = MacBridge.camera_copy_frame(handle.raw, mut buf, mut w, mut h)
         if rc == 1i32 { return .None }
-        if rc != 0i32 { fail PlatformError.Failed { message: "camera_copy_frame failed" } }
+        if rc != 0i32 { fail reel_platform.PlatformError.Failed { message: "camera_copy_frame failed" } }
         buf.truncate(w.to_u64() * h.to_u64() * 4u64)
-        .Some(ImageFrame { width: w, height: h, bytes: move buf })
+        .Some(reel_platform.ImageFrame { width: w, height: h, bytes: move buf })
     }
 
-    fn camera_stop(handle: CameraHandle) fails { PlatformError } {
-        if MacBridge.camera_stop(handle.raw) != 0i32 { fail PlatformError.InvalidHandle }
+    fn camera_stop(handle: reel_platform.CameraHandle) fails { reel_platform.PlatformError } {
+        if MacBridge.camera_stop(handle.raw) != 0i32 { fail reel_platform.PlatformError.InvalidHandle }
     }
 
-    fn recorder_start(config: RecorderConfig) -> RecorderHandle fails { PlatformError } {
+    fn recorder_start(config: reel_platform.RecorderConfig) -> reel_platform.RecorderHandle fails { reel_platform.PlatformError } {
         let payload = std.bytes.of_str(std.json.encode(config))
-        let h = MacBridge.recorder_start(payload)
-        if h == 0u64 { fail PlatformError.Failed { message: "recorder_start failed" } }
-        RecorderHandle { raw: h }
+        let video = reel_core.video_encoding(config.width, config.height, config.pad, config.bitrate, config.quality, config.fps)
+        let h = MacBridge.recorder_start(payload, video, reel_core.AudioEncoding {})
+        if h == 0u64 { fail reel_platform.PlatformError.Failed { message: "recorder_start failed" } }
+        reel_platform.RecorderHandle { raw: h }
     }
 
-    fn recorder_set_paused(handle: RecorderHandle, paused: bool) fails { PlatformError } {
+    fn recorder_set_paused(handle: reel_platform.RecorderHandle, paused: bool) fails { reel_platform.PlatformError } {
         if MacBridge.recorder_set_paused(handle.raw, if paused { 1u32 } else { 0u32 }) != 0i32 {
-            fail PlatformError.InvalidHandle
+            fail reel_platform.PlatformError.InvalidHandle
         }
     }
 
-    fn recorder_update_camera(handle: RecorderHandle, update: CameraOverlayUpdate) fails { PlatformError } {
+    fn recorder_update_camera(handle: reel_platform.RecorderHandle, update: reel_platform.CameraOverlayUpdate) fails { reel_platform.PlatformError } {
         let vis = if update.visible { 1u32 } else { 0u32 }
         if MacBridge.recorder_update_camera(handle.raw, update.norm_x, update.norm_y, update.size_px, update.shape, vis) != 0i32 {
-            fail PlatformError.InvalidHandle
+            fail reel_platform.PlatformError.InvalidHandle
         }
     }
 
-    fn recorder_push_cursor(handle: RecorderHandle, sample: CursorSampleRecord) fails { PlatformError } {
-        let ib = if sample.in_bounds { 1u32 } else { 0u32 }
-        if MacBridge.recorder_push_cursor(handle.raw, sample.t_s, sample.x, sample.y, ib, sample.buttons) != 0i32 {
-            fail PlatformError.InvalidHandle
+    fn recorder_push_cursor(handle: reel_platform.RecorderHandle, sample: reel_core.CursorSample) fails { reel_platform.PlatformError } {
+        let point = sample.position ?? reel_core.CursorPoint { x: 0.0, y: 0.0 }
+        let click = if sample.position is .Some(_) && sample.pressed_buttons != 0u64 { 1u32 } else { 0u32 }
+        let payload = std.bytes.of_str(reel_core.encode_cursor_payload_json(sample))
+        if MacBridge.recorder_push_cursor(handle.raw, std.f64.max(0.0, sample.time_s), point.x, point.y, click, payload) != 0i32 {
+            fail reel_platform.PlatformError.InvalidHandle
         }
     }
 
-    fn recorder_stop(handle: RecorderHandle, discard: bool) -> Option<str> fails { PlatformError } {
+    fn recorder_stop(handle: reel_platform.RecorderHandle, discard: bool) -> Option<str> fails { reel_platform.PlatformError } {
         let out = Vec.filled<u8>(4096u64, 0u8)
         let rc = MacBridge.recorder_stop(handle.raw, if discard { 1u32 } else { 0u32 }, mut out)
-        if rc < 0i32 { fail PlatformError.Failed { message: "recorder_stop failed" } }
+        if rc < 0i32 { fail reel_platform.PlatformError.Failed { message: "recorder_stop failed" } }
         if rc == 0i32 { return .None }
         let n = std.num.min(rc.to_u64(), out.len())
         let path = try { std.text.from_utf8_slice(out.view_of()[0..n])? } catch {
-            _ => fail PlatformError.DecodeError { message: "invalid UTF-8 output path" }
+            _ => fail reel_platform.PlatformError.DecodeError { message: "invalid UTF-8 output path" }
         }
         .Some(path)
     }
 
-    fn mix_audio(in_path: str, out_path: str, mic_gain: f32, sys_gain: f32) fails { PlatformError } {
+    fn mix_audio(in_path: str, out_path: str, mic_gain: f32, sys_gain: f32) fails { reel_platform.PlatformError } {
         let err = Vec.filled<u8>(512u64, 0u8)
-        let rc = MacBridge.mix_audio(std.bytes.of_str(in_path), std.bytes.of_str(out_path), mic_gain, sys_gain, mut err)
+        let rc = MacBridge.mix_audio(std.bytes.of_str(in_path), std.bytes.of_str(out_path),
+            reel_core.clamp_audio_gain(mic_gain.to_f64()).to_f32(),
+            reel_core.clamp_audio_gain(sys_gain.to_f64()).to_f32(), reel_core.AudioEncoding {}, mut err)
         if rc != 0i32 {
-            fail PlatformError.Failed { message: err_text(err, rc, "Audio mix failed") }
+            fail reel_platform.PlatformError.Failed { message: err_text(err, rc, "Audio mix failed") }
         }
     }
 
-    fn player_open(path: str) -> OpenedPlayer fails { PlatformError } {
-        let meta_buf = Vec.filled<u8>(262144u64, 0u8)
+    fn player_open(path: str) -> reel_platform.OpenedPlayer fails { reel_platform.PlatformError } {
         let meta_len: u64 = 0u64
-        let h = MacBridge.player_open(std.bytes.of_str(path), mut meta_buf, mut meta_len)
-        if h == 0u64 { fail PlatformError.Failed { message: "player_open failed" } }
-        if meta_len > meta_buf.len() {
+        let h = MacBridge.player_open(std.bytes.of_str(path), mut meta_len)
+        if h == 0u64 { fail reel_platform.PlatformError.Failed { message: "player_open failed" } }
+        let meta_buf = Vec.filled<u8>(meta_len, 0u8)
+        if MacBridge.player_read_meta(h, mut meta_buf) != meta_len {
             let _ = MacBridge.player_close(h)
-            fail PlatformError.BufferTooSmall { needed: meta_len }
+            fail reel_platform.PlatformError.Failed { message: "player metadata unavailable" }
         }
-        let meta = decode_player_meta(meta_buf.view_of()[0..meta_len])?
-        OpenedPlayer { handle: PlayerHandle { raw: h }, meta }
+        let meta = try { decode_player_meta(meta_buf.view_of())? } catch {
+            e => {
+                let _ = MacBridge.player_close(h)
+                fail e
+            }
+        }
+        reel_platform.OpenedPlayer { handle: reel_platform.PlayerHandle { raw: h }, meta }
     }
 
-    fn player_seek_and_frame(handle: PlayerHandle, t_s: f64, crop: ZoomCropRect) -> ImageFrame fails { PlatformError } {
+    fn player_seek_and_frame(handle: reel_platform.PlayerHandle, t_s: f64, crop: reel_platform.ZoomCropRect) -> reel_platform.ImageFrame fails { reel_platform.PlatformError } {
         let empty = Vec.new<u8>()
         let w: u32 = 0u32
         let h: u32 = 0u32
         let probe = MacBridge.player_seek_and_frame(handle.raw, t_s, crop.x, crop.y, crop.w, crop.h, mut empty, mut w, mut h)
-        if probe == -1i32 { fail PlatformError.Failed { message: "player_seek_and_frame failed" } }
+        if probe == -1i32 { fail reel_platform.PlatformError.Failed { message: "player_seek_and_frame failed" } }
         let need = w.to_u64() * h.to_u64() * 4u64
         let buf = Vec.filled<u8>(std.num.max(need, 4u64), 0u8)
         let rc = MacBridge.player_seek_and_frame(handle.raw, t_s, crop.x, crop.y, crop.w, crop.h, mut buf, mut w, mut h)
-        if rc != 0i32 { fail PlatformError.Failed { message: "player_seek_and_frame failed" } }
+        if rc != 0i32 { fail reel_platform.PlatformError.Failed { message: "player_seek_and_frame failed" } }
         buf.truncate(w.to_u64() * h.to_u64() * 4u64)
-        ImageFrame { width: w, height: h, bytes: move buf }
+        reel_platform.ImageFrame { width: w, height: h, bytes: move buf }
     }
 
-    fn player_set_audio(handle: PlayerHandle, audio: PlayerAudioState) fails { PlatformError } {
+    fn player_set_audio(handle: reel_platform.PlayerHandle, audio: reel_platform.PlayerAudioState) fails { reel_platform.PlatformError } {
         let play = if audio.playing { 1u32 } else { 0u32 }
         let muted = if audio.muted { 1u32 } else { 0u32 }
         if MacBridge.player_set_audio(handle.raw, play, audio.rate, audio.volume, muted, audio.seek_t_s) != 0i32 {
-            fail PlatformError.InvalidHandle
+            fail reel_platform.PlatformError.InvalidHandle
         }
     }
 
-    fn player_close(handle: PlayerHandle) fails { PlatformError } {
-        if MacBridge.player_close(handle.raw) != 0i32 { fail PlatformError.InvalidHandle }
+    fn player_close(handle: reel_platform.PlayerHandle) fails { reel_platform.PlatformError } {
+        if MacBridge.player_close(handle.raw) != 0i32 { fail reel_platform.PlatformError.InvalidHandle }
     }
 
-    fn export_start(plan: ExportPlanRequest) -> ExportHandle fails { PlatformError } {
-        let h = MacBridge.export_start(std.bytes.of_str(std.json.encode(plan)))
-        if h == 0u64 { fail PlatformError.Failed { message: "export_start failed" } }
-        ExportHandle { raw: h }
+    fn export_start(plan: reel_platform.ExportPlanRequest) -> reel_platform.ExportHandle fails { reel_platform.PlatformError } {
+        let data = plan.plan
+        let preset: u32 = match data.preset {
+            .EditedVideo => if data.strategy == .Passthrough { 0u32 } else { 1u32 }
+            .Copy1080p => 2u32
+            .Copy720p => 3u32
+            .AnimatedGif => 4u32
+        }
+        let src = std.bytes.of_str(plan.source_path)
+        let dst = std.bytes.of_str(plan.output_path)
+        let dims = data.output_dimensions
+        let h = match data.gif_plan {
+            .Some(gif) => MacBridge.export_start(src, dst, preset, data.kept_ranges.view_of(),
+                data.zoom_schedule.view_of(), gif.frames.view_of(), gif.frame_delay_s, dims.width, dims.height)
+            .None => MacBridge.export_start(src, dst, preset, data.kept_ranges.view_of(),
+                data.zoom_schedule.view_of(), [], 0.0, dims.width, dims.height)
+        }
+        if h == 0u64 { fail reel_platform.PlatformError.Failed { message: "export_start failed" } }
+        reel_platform.ExportHandle { raw: h }
     }
 
-    fn export_cancel(handle: ExportHandle) fails { PlatformError } {
-        if MacBridge.export_cancel(handle.raw) != 0i32 { fail PlatformError.InvalidHandle }
+    fn export_cancel(handle: reel_platform.ExportHandle) fails { reel_platform.PlatformError } {
+        if MacBridge.export_cancel(handle.raw) != 0i32 { fail reel_platform.PlatformError.InvalidHandle }
     }
 
-    fn export_close(handle: ExportHandle) fails { PlatformError } {
-        if MacBridge.export_close(handle.raw) != 0i32 { fail PlatformError.InvalidHandle }
+    fn export_close(handle: reel_platform.ExportHandle) fails { reel_platform.PlatformError } {
+        if MacBridge.export_close(handle.raw) != 0i32 { fail reel_platform.PlatformError.InvalidHandle }
     }
 
-    fn open_files(options: ui.desktop.OpenFileOptions) -> Option<Vec<str>> fails { PlatformError } {
+    fn open_files(options: ui.desktop.OpenFileOptions) -> Option<Vec<str>> fails { reel_platform.PlatformError } {
         try { ui.desktop.Host.open_files(options)? } catch { e => fail map_desktop_err(e) }
     }
-    fn save_file(options: ui.desktop.SaveFileOptions) -> Option<str> fails { PlatformError } {
+    fn save_file(options: ui.desktop.SaveFileOptions) -> Option<str> fails { reel_platform.PlatformError } {
         try { ui.desktop.Host.save_file(options)? } catch { e => fail map_desktop_err(e) }
     }
-    fn open_url(url: str) fails { PlatformError } {
+    fn open_privacy_settings(permission: reel_core.PrivacyPermission) fails { reel_platform.PlatformError } {
+        // ui.desktop only accepts web and mail URLs. Pass one fixed system
+        // preference URL as an argument, without a shell or user input.
+        let cmd = std.sys.command("/usr/bin/open")
+        cmd.args = [privacy_settings_url(permission)]
+        let result: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+        if result.is_none() {
+            fail reel_platform.PlatformError.Failed { message: "Could not open System Settings" }
+        }
+    }
+    fn open_url(url: str) fails { reel_platform.PlatformError } {
         try { ui.desktop.Host.open_url(url)? } catch { e => fail map_desktop_err(e) }
     }
-    fn reveal_file(path: str) fails { PlatformError } {
+    fn reveal_file(path: str) fails { reel_platform.PlatformError } {
         try { ui.desktop.Host.reveal_file(path)? } catch { e => fail map_desktop_err(e) }
     }
-    fn clipboard_write_files(paths: [str]) fails { PlatformError } {
+    fn clipboard_write_files(paths: [str]) fails { reel_platform.PlatformError } {
         try { ui.desktop.Host.clipboard_write_files(paths)? } catch { e => fail map_desktop_err(e) }
     }
-    fn clipboard_write_png(png: [u8]) fails { PlatformError } {
+    fn clipboard_write_png(png: [u8]) fails { reel_platform.PlatformError } {
         try { ui.desktop.Host.clipboard_write_png(png)? } catch { e => fail map_desktop_err(e) }
     }
-    fn notify(note: ui.desktop.Notification) fails { PlatformError } {
+    fn notify(note: ui.desktop.Notification) fails { reel_platform.PlatformError } {
         try { ui.desktop.Host.notify(note)? } catch { e => fail map_desktop_err(e) }
     }
-    fn set_dock_badge(label: Option<str>) fails { PlatformError } {
+    fn set_dock_badge(label: Option<str>) fails { reel_platform.PlatformError } {
         try { ui.desktop.Host.set_dock_badge(label)? } catch { e => fail map_desktop_err(e) }
     }
 }
 
-// ============================================================================
-// Fake Layer for Deterministic Headless Testing
-// ============================================================================
+pub const SYSTEM_SETTINGS_BUNDLE_ID: str = "com.apple.systempreferences"
 
-pub struct FakeState {
-    pub next_handle: u64 = 1u64
-    pub wake_fd: i32 = 42i32
-    pub events: Vec<PlatformEvent> = []
-    pub status_inited: bool = false
-    pub status_state: StatusBarState = StatusBarState.Idle
-    pub status_title: str = ""
-    pub status_menu: Vec<MenuItemSpec> = []
-    pub app_menu: Vec<MenuItemSpec> = []
-    pub played_sounds: Vec<SoundCue> = []
-    pub screen_preflight: bool = true
-    pub screen_probe: bool = true
-    pub mic_status: AuthStatus = AuthStatus.Authorized
-    pub cam_status: AuthStatus = AuthStatus.Authorized
-    pub mic_requests: u64 = 0u64
-    pub cam_requests: u64 = 0u64
-    pub relaunch_ok: bool = true
-    pub relaunch_calls: u64 = 0u64
-    pub trashed_files: Vec<str> = []
-    pub xattrs: Map<str, Vec<u8>> = Map.new()
-    pub disk_free: Option<u64> = .Some(10737418240u64)
-    pub login_status: LaunchAtLoginStatus = LaunchAtLoginStatus.NotRegistered
-    pub shared_files: Vec<str> = []
-    pub dragged_files: Vec<str> = []
-    pub updates_available: bool = true
-    pub update_checks: u64 = 0u64
-    pub bundle: BundleInfo = BundleInfo {}
-    pub sources: SourceCatalog = SourceCatalog {}
-    pub active_meters: Vec<u64> = []
-    pub active_cameras: Vec<u64> = []
-    pub camera_frame: Option<ImageFrame> = .None
-    pub active_recorders: Map<u64, RecorderConfig> = Map.new()
-    pub paused_recorders: Map<u64, bool> = Map.new()
-    pub last_camera_update: Option<CameraOverlayUpdate> = .None
-    pub pushed_cursors: Vec<CursorSampleRecord> = []
-    pub mixed_pairs: Vec<str> = []
-    pub active_players: Map<u64, PlayerMeta> = Map.new()
-    pub player_meta_template: PlayerMeta = PlayerMeta { duration_s: 12.0, width: 1280u32, height: 720u32, fps: 30.0, has_audio: true }
-    pub last_player_audio: Option<PlayerAudioState> = .None
-    pub active_exports: Map<u64, ExportPlanRequest> = Map.new()
-    pub cancelled_exports: Vec<u64> = []
-    pub opened_urls: Vec<str> = []
-    pub revealed_files: Vec<str> = []
-    pub clipboard_files: Vec<Vec<str>> = []
-    pub clipboard_pngs: Vec<Vec<u8>> = []
-    pub notifications: Vec<str> = []
-    pub dock_badge: Option<str> = .None
-    pub next_open_reply: Option<Vec<str>> = .None
-    pub next_save_reply: Option<str> = .None
-    pub next_error: Option<PlatformError> = .None
+/// Returns true when activating another application means the user left
+/// System Settings (and Reel), so the floating guide should end.
+pub fn guide_should_end_on_activate(activated_bundle_id: str, own_bundle_id: str) -> bool {
+    if activated_bundle_id == SYSTEM_SETTINGS_BUNDLE_ID {
+        return false
+    }
+    if !own_bundle_id.is_empty() && activated_bundle_id == own_bundle_id {
+        return false
+    }
+    true
 }
 
-pub service FakePlatformCtrl {
-    fn push_event(ev: PlatformEvent)
-    fn set_permissions(screen: bool, probe: bool, mic: AuthStatus, cam: AuthStatus)
-    fn set_sources(sources: SourceCatalog)
-    fn set_bundle_info(info: BundleInfo)
-    fn set_disk_free(bytes: Option<u64>)
-    fn set_camera_frame(frame: Option<ImageFrame>)
-    fn set_player_meta(meta: PlayerMeta)
-    fn set_next_open_reply(reply: Option<Vec<str>>)
-    fn set_next_save_reply(reply: Option<str>)
-    fn set_next_error(err: Option<PlatformError>)
-    fn snapshot() -> FakeState
+pub fn guide_should_end_on_terminate(terminated_bundle_id: str) -> bool {
+    terminated_bundle_id == SYSTEM_SETTINGS_BUNDLE_ID
 }
 
-priv fn fake_take_error(mut s: FakeState) fails { PlatformError } {
-    if std.mem.take(mut s.next_error) is .Some(err) {
-        fail err
+priv fn target_is_excluded_system_surface(bundle_id: str, app_name: str) -> bool {
+    let b = ascii_lower_str(bundle_id.trim())
+    let a = ascii_lower_str(app_name.trim())
+    if b == "com.apple.notificationcenterui"
+        || b == "com.apple.dock"
+        || b == "com.apple.windowserver"
+        || b == "com.apple.controlcenter"
+        || b == "com.apple.wallpaper.agent"
+    {
+        return true
     }
+    if a == "window server" || a == "notification center" || a == "wallpaper" {
+        return true
+    }
+    false
 }
 
-priv fn xattr_key(path: str, name: str) -> str {
-    "$path\u{0000}$name"
-}
-
-pub layer Platform.Fake: Platform, FakePlatformCtrl {
-    let state: std.sync.Mutex<FakeState> = std.sync.Mutex.new(FakeState {})
-
-    fn push_event(ev: PlatformEvent) {
-        state.with { mut s => s.events.push(ev.clone()) }
-    }
-    fn set_permissions(screen: bool, probe: bool, mic: AuthStatus, cam: AuthStatus) {
-        state.with { mut s =>
-            s.screen_preflight = screen
-            s.screen_probe = probe
-            s.mic_status = mic
-            s.cam_status = cam
+priv fn mac_sources(data: [u8]) -> reel_platform.SourceCatalog fails { reel_platform.PlatformError } {
+    let catalog = decode_source_catalog(data)?
+    let windows: Vec<reel_platform.WindowDesc> = []
+    for w in catalog.windows {
+        if !target_is_excluded_system_surface(w.bundle_id, w.app_name) {
+            windows.push(w.clone())
         }
     }
-    fn set_sources(sources: SourceCatalog) { state.with { mut s => s.sources = sources.clone() } }
-    fn set_bundle_info(info: BundleInfo) { state.with { mut s => s.bundle = info.clone() } }
-    fn set_disk_free(bytes: Option<u64>) { state.with { mut s => s.disk_free = bytes } }
-    fn set_camera_frame(frame: Option<ImageFrame>) { state.with { mut s => s.camera_frame = frame.clone() } }
-    fn set_player_meta(meta: PlayerMeta) { state.with { mut s => s.player_meta_template = meta.clone() } }
-    fn set_next_open_reply(reply: Option<Vec<str>>) { state.with { mut s => s.next_open_reply = reply.clone() } }
-    fn set_next_save_reply(reply: Option<str>) { state.with { mut s => s.next_save_reply = reply.clone() } }
-    fn set_next_error(err: Option<PlatformError>) { state.with { mut s => s.next_error = err.clone() } }
-    fn snapshot() -> FakeState { state.with { mut s => s.clone() } }
-
-    fn wake_fd() -> i32 { state.with { mut s => s.wake_fd } }
-
-    fn poll_event() -> Option<PlatformEvent> fails { PlatformError } {
-        state.with { mut s =>
-            fake_take_error(mut s)?
-            if s.events.is_empty() { return .None }
-            let ev = s.events[0].clone()
-            let rest = Vec.new<PlatformEvent>()
-            for i in 1u64..s.events.len() { rest.push(s.events[i].clone()) }
-            s.events = move rest
-            .Some(ev)
-        }
-    }
-
-    fn status_init() fails { PlatformError } {
-        state.with { mut s => fake_take_error(mut s)?; s.status_inited = true }
-    }
-    fn status_set_state(st: StatusBarState, title: str) fails { PlatformError } {
-        state.with { mut s => fake_take_error(mut s)?; s.status_state = st; s.status_title = title.clone() }
-    }
-    fn status_set_menu(items: Vec<MenuItemSpec>) fails { PlatformError } {
-        state.with { mut s => fake_take_error(mut s)?; s.status_menu = items.clone() }
-    }
-    fn app_set_menu(items: Vec<MenuItemSpec>) fails { PlatformError } {
-        state.with { mut s => fake_take_error(mut s)?; s.app_menu = items.clone() }
-    }
-    fn play_sound(cue: SoundCue) fails { PlatformError } {
-        state.with { mut s => fake_take_error(mut s)?; s.played_sounds.push(cue) }
-    }
-
-    fn perm_screen_preflight() -> bool { state.with { mut s => s.screen_preflight } }
-    fn perm_mic_status() -> AuthStatus { state.with { mut s => s.mic_status } }
-    fn perm_cam_status() -> AuthStatus { state.with { mut s => s.cam_status } }
-    fn perm_request_mic() fails { PlatformError } { state.with { mut s => fake_take_error(mut s)?; s.mic_requests += 1u64 } }
-    fn perm_request_cam() fails { PlatformError } { state.with { mut s => fake_take_error(mut s)?; s.cam_requests += 1u64 } }
-    fn probe_screen_sck() -> bool { state.with { mut s => s.screen_probe } }
-    fn relaunch_self() -> bool { state.with { mut s => s.relaunch_calls += 1u64; s.relaunch_ok } }
-
-    fn trash_file(path: str) fails { PlatformError } {
-        state.with { mut s => fake_take_error(mut s)?; s.trashed_files.push(path.clone()) }
-    }
-    fn xattr_get(path: str, name: str) -> Option<Vec<u8>> fails { PlatformError } {
-        state.with { mut s => fake_take_error(mut s)?; s.xattrs.lookup(xattr_key(path, name)) }
-    }
-    fn xattr_set(path: str, name: str, val: [u8]) fails { PlatformError } {
-        state.with { mut s =>
-            fake_take_error(mut s)?
-            let v = Vec.with_capacity<u8>(val.len())
-            for b in val { v.push(b) }
-            s.xattrs.insert(xattr_key(path, name), move v)
-        }
-    }
-    fn xattr_remove(path: str, name: str) fails { PlatformError } {
-        state.with { mut s => fake_take_error(mut s)?; let _ = s.xattrs.remove(xattr_key(path, name)) }
-    }
-    fn disk_free_bytes(_path: str) -> Option<u64> { state.with { mut s => s.disk_free } }
-    fn launch_at_login_status() -> LaunchAtLoginStatus { state.with { mut s => s.login_status } }
-    fn launch_at_login_set(enabled: bool) fails { PlatformError } {
-        state.with { mut s =>
-            fake_take_error(mut s)?
-            s.login_status = if enabled { LaunchAtLoginStatus.Enabled } else { LaunchAtLoginStatus.NotRegistered }
-        }
-    }
-    fn share_file(_nswindow_ptr: u64, path: str) fails { PlatformError } {
-        state.with { mut s => fake_take_error(mut s)?; s.shared_files.push(path.clone()) }
-    }
-    fn begin_file_drag(_ui_host: u64, path: str) fails { PlatformError } {
-        state.with { mut s => fake_take_error(mut s)?; s.dragged_files.push(path.clone()) }
-    }
-    fn check_updates() -> bool { state.with { mut s => s.update_checks += 1u64; s.updates_available } }
-    fn bundle_info() -> BundleInfo fails { PlatformError } {
-        state.with { mut s => fake_take_error(mut s)?; s.bundle.clone() }
-    }
-
-    fn enum_sources() -> SourceCatalog fails { PlatformError } {
-        state.with { mut s => fake_take_error(mut s)?; s.sources.clone() }
-    }
-    fn window_bounds(id: u32) -> Option<reel_core.ScreenRect> {
-        state.with { mut s =>
-            let bounds: Option<reel_core.ScreenRect> = .None
-            for w in s.sources.windows {
-                if w.id == id {
-                    bounds = .Some(reel_core.ScreenRect { x: w.x, y: w.y, width: w.w, height: w.h })
-                    break
-                }
-            }
-            bounds
-        }
-    }
-    fn capture_thumbnail(_is_display: bool, _target_id: u32, max_w: u32, max_h: u32) -> ImageFrame fails { PlatformError } {
-        state.with { mut s =>
-            fake_take_error(mut s)?
-            let w = std.num.max(1u32, std.num.min(max_w, 16u32))
-            let h = std.num.max(1u32, std.num.min(max_h, 9u32))
-            ImageFrame { width: w, height: h, bytes: Vec.filled<u8>(w.to_u64() * h.to_u64() * 4u64, 0x80u8) }
-        }
-    }
-
-    fn meter_start(_device_uid: str) -> MeterHandle fails { PlatformError } {
-        state.with { mut s =>
-            fake_take_error(mut s)?
-            let h = s.next_handle
-            s.next_handle += 1u64
-            s.active_meters.push(h)
-            MeterHandle { raw: h }
-        }
-    }
-    fn meter_stop(handle: MeterHandle) fails { PlatformError } {
-        state.with { mut s =>
-            fake_take_error(mut s)?
-            if !s.active_meters.contains(handle.raw) { fail PlatformError.InvalidHandle }
-            s.active_meters.retain { x => x != handle.raw }
-        }
-    }
-    fn camera_start(_device_uid: str) -> CameraHandle fails { PlatformError } {
-        state.with { mut s =>
-            fake_take_error(mut s)?
-            let h = s.next_handle
-            s.next_handle += 1u64
-            s.active_cameras.push(h)
-            CameraHandle { raw: h }
-        }
-    }
-    fn camera_copy_frame(handle: CameraHandle) -> Option<ImageFrame> fails { PlatformError } {
-        state.with { mut s =>
-            fake_take_error(mut s)?
-            if !s.active_cameras.contains(handle.raw) { fail PlatformError.InvalidHandle }
-            s.camera_frame.clone()
-        }
-    }
-    fn camera_stop(handle: CameraHandle) fails { PlatformError } {
-        state.with { mut s =>
-            fake_take_error(mut s)?
-            if !s.active_cameras.contains(handle.raw) { fail PlatformError.InvalidHandle }
-            s.active_cameras.retain { x => x != handle.raw }
-        }
-    }
-
-    fn recorder_start(config: RecorderConfig) -> RecorderHandle fails { PlatformError } {
-        state.with { mut s =>
-            fake_take_error(mut s)?
-            let h = s.next_handle
-            s.next_handle += 1u64
-            s.active_recorders.insert(h, config.clone())
-            s.paused_recorders.insert(h, false)
-            RecorderHandle { raw: h }
-        }
-    }
-    fn recorder_set_paused(handle: RecorderHandle, paused: bool) fails { PlatformError } {
-        state.with { mut s =>
-            fake_take_error(mut s)?
-            if !s.active_recorders.contains(handle.raw) { fail PlatformError.InvalidHandle }
-            s.paused_recorders.insert(handle.raw, paused)
-        }
-    }
-    fn recorder_update_camera(handle: RecorderHandle, update: CameraOverlayUpdate) fails { PlatformError } {
-        state.with { mut s =>
-            fake_take_error(mut s)?
-            if !s.active_recorders.contains(handle.raw) { fail PlatformError.InvalidHandle }
-            s.last_camera_update = .Some(update)
-        }
-    }
-    fn recorder_push_cursor(handle: RecorderHandle, sample: CursorSampleRecord) fails { PlatformError } {
-        state.with { mut s =>
-            fake_take_error(mut s)?
-            if !s.active_recorders.contains(handle.raw) { fail PlatformError.InvalidHandle }
-            s.pushed_cursors.push(sample)
-        }
-    }
-    fn recorder_stop(handle: RecorderHandle, discard: bool) -> Option<str> fails { PlatformError } {
-        state.with { mut s =>
-            fake_take_error(mut s)?
-            let .Some(cfg) = s.active_recorders.remove(handle.raw) else { fail PlatformError.InvalidHandle }
-            let _ = s.paused_recorders.remove(handle.raw)
-            if discard || cfg.output_path.is_empty() { .None } else { .Some(cfg.output_path) }
-        }
-    }
-    fn mix_audio(in_path: str, out_path: str, _mic_gain: f32, _sys_gain: f32) fails { PlatformError } {
-        state.with { mut s => fake_take_error(mut s)?; s.mixed_pairs.push("$in_path->$out_path") }
-    }
-
-    fn player_open(_path: str) -> OpenedPlayer fails { PlatformError } {
-        state.with { mut s =>
-            fake_take_error(mut s)?
-            let h = s.next_handle
-            s.next_handle += 1u64
-            let meta = s.player_meta_template.clone()
-            s.active_players.insert(h, meta.clone())
-            OpenedPlayer { handle: PlayerHandle { raw: h }, meta }
-        }
-    }
-    fn player_seek_and_frame(handle: PlayerHandle, _t_s: f64, _crop: ZoomCropRect) -> ImageFrame fails { PlatformError } {
-        state.with { mut s =>
-            fake_take_error(mut s)?
-            if !s.active_players.contains(handle.raw) { fail PlatformError.InvalidHandle }
-            ImageFrame { width: 4u32, height: 4u32, bytes: Vec.filled<u8>(64u64, 0xFFu8) }
-        }
-    }
-    fn player_set_audio(handle: PlayerHandle, audio: PlayerAudioState) fails { PlatformError } {
-        state.with { mut s =>
-            fake_take_error(mut s)?
-            if !s.active_players.contains(handle.raw) { fail PlatformError.InvalidHandle }
-            s.last_player_audio = .Some(audio)
-        }
-    }
-    fn player_close(handle: PlayerHandle) fails { PlatformError } {
-        state.with { mut s =>
-            fake_take_error(mut s)?
-            if s.active_players.remove(handle.raw).is_none() { fail PlatformError.InvalidHandle }
-        }
-    }
-
-    fn export_start(plan: ExportPlanRequest) -> ExportHandle fails { PlatformError } {
-        state.with { mut s =>
-            fake_take_error(mut s)?
-            let h = s.next_handle
-            s.next_handle += 1u64
-            s.active_exports.insert(h, plan.clone())
-            ExportHandle { raw: h }
-        }
-    }
-    fn export_cancel(handle: ExportHandle) fails { PlatformError } {
-        state.with { mut s =>
-            fake_take_error(mut s)?
-            if !s.active_exports.contains(handle.raw) { fail PlatformError.InvalidHandle }
-            s.cancelled_exports.push(handle.raw)
-        }
-    }
-    fn export_close(handle: ExportHandle) fails { PlatformError } {
-        state.with { mut s =>
-            fake_take_error(mut s)?
-            if s.active_exports.remove(handle.raw).is_none() { fail PlatformError.InvalidHandle }
-        }
-    }
-
-    fn open_files(_options: ui.desktop.OpenFileOptions) -> Option<Vec<str>> fails { PlatformError } {
-        state.with { mut s => fake_take_error(mut s)?; std.mem.take(mut s.next_open_reply) }
-    }
-    fn save_file(_options: ui.desktop.SaveFileOptions) -> Option<str> fails { PlatformError } {
-        state.with { mut s => fake_take_error(mut s)?; std.mem.take(mut s.next_save_reply) }
-    }
-    fn open_url(url: str) fails { PlatformError } {
-        state.with { mut s => fake_take_error(mut s)?; s.opened_urls.push(url.clone()) }
-    }
-    fn reveal_file(path: str) fails { PlatformError } {
-        state.with { mut s => fake_take_error(mut s)?; s.revealed_files.push(path.clone()) }
-    }
-    fn clipboard_write_files(paths: [str]) fails { PlatformError } {
-        state.with { mut s =>
-            fake_take_error(mut s)?
-            let v = Vec.with_capacity<str>(paths.len())
-            for p in paths { v.push(p.clone()) }
-            s.clipboard_files.push(move v)
-        }
-    }
-    fn clipboard_write_png(png: [u8]) fails { PlatformError } {
-        state.with { mut s =>
-            fake_take_error(mut s)?
-            let v = Vec.with_capacity<u8>(png.len())
-            for b in png { v.push(b) }
-            s.clipboard_pngs.push(move v)
-        }
-    }
-    fn notify(note: ui.desktop.Notification) fails { PlatformError } {
-        state.with { mut s => fake_take_error(mut s)?; s.notifications.push(note.title.clone()) }
-    }
-    fn set_dock_badge(label: Option<str>) fails { PlatformError } {
-        state.with { mut s => fake_take_error(mut s)?; s.dock_badge = label.clone() }
-    }
+    catalog.windows = move windows
+    move catalog
 }
