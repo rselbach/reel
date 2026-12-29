@@ -1,0 +1,1060 @@
+namespace reel
+
+// ============================================================================
+// Application Messages & Transient UI State
+// ============================================================================
+
+/// Unified message type routed by `ui.app.Runner` across every Reel window,
+/// floating panel, timer, and native wake-pipe event.
+@derive(Eq)
+pub enum AppMsg {
+    Welcome(reel_ui.WelcomeMsg)
+    About(reel_ui.AboutMsg)
+    Picker(reel_ui.PickerMsg)
+    Settings(reel_ui.SettingsMsg)
+    Countdown(reel_ui.CountdownMsg)
+    CameraOverlay(reel_ui.CameraOverlayMsg)
+    RegionOverlay(reel_ui.RegionOverlayMsg)
+    Editor { preview_id: u64, msg: reel_ui.EditorMsg }
+    WindowClosed(reel_core.WinId)
+    WindowChanged { win: reel_core.WinId, width: f32, height: f32, focused: bool }
+    Hotkey(reel_core.HotkeyAction)
+    RecordHotkeyKey { action: reel_core.HotkeyAction, key_code: u16, modifiers: u32 }
+    NativeWake
+    TickCountdown
+    TickClock
+    TickDiskPoll
+    TickPermissionPoll
+    TickPlayback
+    TickCameraFrame
+    TickEditSaveDebounce
+    QuitRequested
+}
+
+/// Pure UI-only transient presentation state (popovers, modals, textures,
+/// viewport dimensions, and inline form drafts) kept separate from `reel_core.AppState`.
+pub struct UiTransientState {
+    pub picker_area_choice: reel_ui.PickerAreaChoice = .NewArea
+    pub picker_audio_menu_open: bool = false
+    pub picker_camera_menu_open: bool = false
+    pub picker_display_thumbs: Map<u32, ui.ImageId> = Map.new()
+    pub picker_window_thumbs: Map<u32, ui.ImageId> = Map.new()
+    pub settings_saving_profile: bool = false
+    pub settings_new_profile_name: str = ""
+    pub settings_recording_hotkey: Option<reel_core.HotkeyAction> = .None
+    pub settings_launch_at_login_error: Option<str> = .None
+    pub settings_output_dir_error: Option<str> = .None
+    pub settings_output_dir_warning: Option<str> = .None
+    pub settings_mirror_front_camera: bool = true
+    pub settings_frame_padding_pt: u32 = 32u32
+    pub settings_frame_corner_radius_pt: u32 = 12u32
+    pub settings_frame_shadow: bool = true
+    pub about_update_status: reel_ui.UpdateCheckStatus = .Idle
+    pub about_update_detail: str = ""
+    pub available_disk_bytes: Option<u64> = .None
+    pub camera_image: ui.ImageId = ui.ImageId.none()
+    pub camera_disconnected: bool = false
+    pub preview_frames: Map<u64, ui.ImageId> = Map.new()
+    pub preview_popovers: Map<u64, reel_ui.EditorPopover> = Map.new()
+    pub preview_modals: Map<u64, reel_ui.EditorModal> = Map.new()
+    pub preview_toasts: Map<u64, (str, reel_ui.Tone)> = Map.new()
+    pub preview_draft_zoom: Map<u64, (Option<f64>, Option<f64>)> = Map.new()
+    pub preview_viewport_w: Map<u64, f32> = Map.new()
+    pub preview_viewport_h: Map<u64, f32> = Map.new()
+    pub region_viewport_w: f32 = 1440.0
+    pub region_viewport_h: f32 = 900.0
+    pub theme: reel_ui.ThemePrefs = reel_ui.ThemePrefs {}
+}
+
+// ============================================================================
+// Pure Enum / Type Conversions (reel_core <-> reel_ui <-> reel_mac)
+// ============================================================================
+
+pub fn map_permission_state(s: reel_core.PermissionState) -> reel_ui.WelcomePermissionStatus {
+    match s {
+        .Unknown | .NotDetermined => .NotRequested
+        .Denied => .Missing
+        .NeedsRelaunch => .NeedsRelaunch
+        .Granted => .Granted
+    }
+}
+
+pub fn map_auth_status(a: reel_mac.AuthStatus) -> reel_core.PermissionState {
+    match a {
+        .NotDetermined => .NotDetermined
+        .Restricted | .Denied => .Denied
+        .Authorized => .Granted
+    }
+}
+
+pub fn map_welcome_perm_to_core(k: reel_ui.WelcomePermissionKind) -> reel_core.PrivacyPermission {
+    match k {
+        .Microphone => .Microphone
+        .Camera => .Camera
+        .ScreenRecording => .ScreenRecording
+    }
+}
+
+pub fn map_picker_tab_to_ui(t: reel_core.PickerTab) -> reel_ui.PickerTab {
+    match t {
+        .Display => .Display
+        .Window => .Window
+        .Area => .Area
+    }
+}
+
+pub fn map_picker_tab_to_core(t: reel_ui.PickerTab) -> reel_core.PickerTab {
+    match t {
+        .Display => .Display
+        .Window => .Window
+        .Area => .Area
+    }
+}
+
+pub fn map_settings_tab_to_ui(t: reel_core.SettingsTab) -> reel_ui.SettingsTab {
+    match t {
+        .General => .General
+        .Video => .Video
+        .AudioCamera => .AudioAndCamera
+        .Overlays => .Overlays
+        .Shortcuts => .Shortcuts
+    }
+}
+
+pub fn map_settings_tab_to_core(t: reel_ui.SettingsTab) -> reel_core.SettingsTab {
+    match t {
+        .General => .General
+        .Video => .Video
+        .AudioAndCamera => .AudioCamera
+        .Overlays => .Overlays
+        .Shortcuts => .Shortcuts
+    }
+}
+
+pub fn map_camera_shape_to_ui(s: reel_core.CameraShape) -> reel_ui.CameraShape {
+    match s {
+        .Circle => .Circle
+        .RoundedSquare => .RoundedSquare
+    }
+}
+
+pub fn map_camera_size_to_ui(s: reel_core.CameraSize) -> reel_ui.CameraSizePreset {
+    match s {
+        .Small => .Small
+        .Medium => .Medium
+        .Large => .Large
+    }
+}
+
+pub fn map_camera_size_to_core(s: reel_ui.CameraSizePreset) -> reel_core.CameraSize {
+    match s {
+        .Small => .Small
+        .Medium => .Medium
+        .Large => .Large
+    }
+}
+
+pub fn map_region_aspect_to_ui(p: reel_core.RegionAspectPreset) -> reel_ui.RegionAspect {
+    match p {
+        .Free => .Free
+        .Ratio16x9 => .Ratio16x9
+        .Ratio4x3 => .Ratio4x3
+        .Square => .Square
+    }
+}
+
+pub fn map_region_aspect_to_core(p: reel_ui.RegionAspect) -> reel_core.RegionAspectPreset {
+    match p {
+        .Free => .Free
+        .Ratio16x9 => .Ratio16x9
+        .Ratio4x3 => .Ratio4x3
+        .Square => .Square
+    }
+}
+
+pub fn map_status_bar_state(s: reel_core.StatusItemDisplayState) -> reel_mac.StatusBarState {
+    match s {
+        .Recording => .Recording
+        .Paused => .Paused
+        .Idle | .Starting => .Idle
+    }
+}
+
+pub fn map_sound_cue(c: reel_core.RecordingCueKind) -> reel_mac.SoundCue {
+    match c {
+        .Start => .Start
+        .Stop => .Stop
+        .Discard => .Discard
+        .Pause => .Pause
+        .Resume => .Resume
+    }
+}
+
+pub fn hotkey_mods_to_ui_mods(modifiers: u32) -> ui.Mods {
+    ui.Mods {
+        cmd: (modifiers & reel_core.MOD_COMMAND) != 0u32
+        shift: (modifiers & reel_core.MOD_SHIFT) != 0u32
+        opt: (modifiers & reel_core.MOD_OPTION) != 0u32
+        ctrl: (modifiers & reel_core.MOD_CONTROL) != 0u32
+    }
+}
+
+// ============================================================================
+// Pure View-Model Projections (AppState + UiTransientState -> reel_ui.*ViewModel)
+// ============================================================================
+
+pub fn project_welcome(core: reel_core.AppState, ui_st: UiTransientState) -> reel_ui.WelcomeViewModel {
+    let mic_row = reel_ui.WelcomePermissionRow {
+        kind: .Microphone
+        status: map_permission_state(core.permissions.microphone)
+        is_guiding: core.permissions.guiding == .Some(.Microphone)
+        can_relaunch: core.can_relaunch
+    }
+    let cam_row = reel_ui.WelcomePermissionRow {
+        kind: .Camera
+        status: map_permission_state(core.permissions.camera)
+        is_guiding: core.permissions.guiding == .Some(.Camera)
+        can_relaunch: core.can_relaunch
+    }
+    let screen_row = reel_ui.WelcomePermissionRow {
+        kind: .ScreenRecording
+        status: map_permission_state(core.permissions.screen_recording)
+        is_guiding: core.permissions.guiding == .Some(.ScreenRecording)
+        can_relaunch: core.can_relaunch
+    }
+    let shortcut_label: Option<str> = match core.hotkeys.bindings.get(.ToggleRecording) {
+        .Some(b) => .Some(b.display_string())
+        .None => .None
+    }
+    reel_ui.WelcomeViewModel {
+        permissions: [mic_row, cam_row, screen_row]
+        shortcut_label
+        shortcut_conflict: core.hotkeys.is_failed(.ToggleRecording)
+        show_fix_shortcut: true
+        theme: ui_st.theme
+    }
+}
+
+pub fn project_about(core: reel_core.AppState, ui_st: UiTransientState) -> reel_ui.AboutViewModel {
+    reel_ui.AboutViewModel {
+        version: core.about.version.clone()
+        commit: core.about.display_commit.clone()
+        has_commit_url: core.about.commit_url.is_some()
+        repo_label: "GitHub"
+        update_status: ui_st.about_update_status
+        update_detail: ui_st.about_update_detail.clone()
+        theme: ui_st.theme
+    }
+}
+
+priv fn format_video_profile_summary(s: reel_core.AppSettings) -> str {
+    let res = s.video_resolution.display_name()
+    let fps = s.frame_rate
+    let codec = s.video_codec.display_name()
+    "${res} · ${fps} fps · ${codec}"
+}
+
+priv fn picker_audio_warning(core: reel_core.AppState) -> Option<str> {
+    let wants_audio = core.targets.overrides.record_audio ?? core.settings.record_audio
+    if !wants_audio || !core.settings.audio_source.captures_microphone() {
+        return .None
+    }
+    if core.permissions.microphone == .Denied {
+        return .Some("Microphone access is turned off in System Settings.")
+    }
+    if core.audio_meter.is_running && core.audio_meter.is_silent {
+        return .Some("No audio detected from the selected microphone.")
+    }
+    if core.settings.audio_device_id is .Some(uid) {
+        let found = for dev in core.targets.audio_devices {
+            if dev.uid == uid {
+                break true
+            }
+        } else {
+            false
+        }
+        if !found && !core.targets.audio_devices.is_empty() {
+            return .Some(reel_core.device_fallback_warning(
+                core.settings.audio_device_name,
+                core.targets.audio_devices[0u64].name,
+                "microphone",
+            ))
+        }
+    }
+    .None
+}
+
+priv fn picker_camera_warning(core: reel_core.AppState) -> Option<str> {
+    let wants_camera = core.targets.overrides.record_camera ?? core.settings.record_camera
+    if !wants_camera {
+        return .None
+    }
+    if core.permissions.camera == .Denied {
+        return .Some("Camera access is turned off in System Settings.")
+    }
+    if core.settings.camera_device_id is .Some(uid) {
+        let found = for dev in core.targets.camera_devices {
+            if dev.uid == uid {
+                break true
+            }
+        } else {
+            false
+        }
+        if !found && !core.targets.camera_devices.is_empty() {
+            return .Some(reel_core.device_fallback_warning(
+                core.settings.camera_device_name,
+                core.targets.camera_devices[0u64].name,
+                "camera",
+            ))
+        }
+    }
+    .None
+}
+
+pub fn project_picker(core: reel_core.AppState, ui_st: UiTransientState) -> reel_ui.PickerViewModel {
+    let disp_names: Vec<Option<str>> = []
+    for d in core.targets.displays {
+        disp_names.push(d.localized_name.clone())
+    }
+    let titles = reel_core.format_display_titles(disp_names.view_of())
+
+    let display_cards: Vec<reel_ui.PickerCardItem> = []
+    for i in 0u64..core.targets.displays.len() {
+        let d = core.targets.displays[i]
+        let selected = match core.targets.selected_display_id {
+            .Some(sid) => sid == d.display_id
+            .None => i == 0u64
+        }
+        let thumb = ui_st.picker_display_thumbs.lookup(d.display_id)
+        display_cards.push(reel_ui.PickerCardItem {
+            id: d.display_id.to_u64()
+            title: titles[i].clone()
+            subtitle: "${d.point_width.to_u64()} × ${d.point_height.to_u64()} pt"
+            app_name: ""
+            badge: reel_core.display_resolution_badge(d.pixel_width, d.pixel_height)
+            thumb
+            thumb_loading: thumb.is_none()
+            selected
+        })
+    }
+
+    let window_cards: Vec<reel_ui.PickerCardItem> = []
+    for i in 0u64..core.targets.windows.len() {
+        let w = core.targets.windows[i]
+        let selected = core.targets.selected_window_id == .Some(w.window_id)
+        let title = match w.title {
+            .Some(t) if !t.trim().is_empty() => t.trim()
+            _ => w.app_name.clone()
+        }
+        let thumb = ui_st.picker_window_thumbs.lookup(w.window_id)
+        window_cards.push(reel_ui.PickerCardItem {
+            id: w.window_id.to_u64()
+            title
+            subtitle: w.app_name.clone()
+            app_name: w.app_name.clone()
+            badge: reel_core.display_resolution_badge(w.frame.width.to_u64(), w.frame.height.to_u64())
+            thumb
+            thumb_loading: thumb.is_none()
+            selected
+        })
+    }
+
+    let last_area_label: Option<str> = .None
+    let last_area_subtitle: Option<str> = .None
+    let resolved_area: Option<reel_core.AreaTarget> = match core.targets.selected_area {
+        .Some(a) => .Some(a)
+        .None => match core.settings.remembered_target {
+            .Some(.Area { display_id, rect }) => .Some(reel_core.AreaTarget { display_id, rect })
+            _ => .None
+        }
+    }
+    if resolved_area is .Some(area) {
+        let scale = 2.0
+        let disp_name: Option<str> = .None
+        for i in 0u64..core.targets.displays.len() {
+            if core.targets.displays[i].display_id == area.display_id {
+                scale = core.targets.displays[i].backing_scale
+                disp_name = .Some(titles[i].clone())
+                break
+            }
+        }
+        last_area_label = .Some(reel_core.last_area_label(area.rect.width * scale, area.rect.height * scale))
+        last_area_subtitle = reel_core.last_area_subtitle(disp_name)
+    }
+
+    let audio_opts: Vec<reel_ui.PickerDeviceOption> = []
+    for dev in core.targets.audio_devices {
+        audio_opts.push(reel_ui.PickerDeviceOption {
+            id: dev.uid.clone()
+            name: dev.name.clone()
+            disconnected: false
+        })
+    }
+    let cam_opts: Vec<reel_ui.PickerDeviceOption> = []
+    for dev in core.targets.camera_devices {
+        cam_opts.push(reel_ui.PickerDeviceOption {
+            id: dev.uid.clone()
+            name: dev.name.clone()
+            disconnected: false
+        })
+    }
+
+    let record_audio = core.targets.overrides.record_audio ?? core.settings.record_audio
+    let record_camera = core.targets.overrides.record_camera ?? core.settings.record_camera
+
+    reel_ui.PickerViewModel {
+        active_tab: map_picker_tab_to_ui(core.targets.active_tab)
+        has_screen_permission: core.permissions.screen_recording == .Granted
+        search_query: core.targets.search_query.clone()
+        displays: move display_cards
+        windows: move window_cards
+        total_window_count: core.targets.windows.len()
+        area_choice: ui_st.picker_area_choice
+        last_area_label
+        last_area_subtitle
+        record_audio
+        audio_source: core.settings.audio_source
+        audio_devices: move audio_opts
+        selected_audio_device_id: core.settings.audio_device_id.clone()
+        audio_warning: picker_audio_warning(core)
+        audio_level: core.audio_meter.level.to_f32()
+        audio_clipped: core.audio_meter.is_clipping
+        record_camera
+        camera_devices: move cam_opts
+        selected_camera_device_id: core.settings.camera_device_id.clone()
+        camera_warning: picker_camera_warning(core)
+        video_profile_summary: format_video_profile_summary(core.settings)
+        audio_device_menu_open: ui_st.picker_audio_menu_open
+        camera_device_menu_open: ui_st.picker_camera_menu_open
+        theme: ui_st.theme
+    }
+}
+
+priv fn format_output_dir_display(path: str, home_dir: str) -> str {
+    let trimmed = path.trim()
+    if trimmed.is_empty() {
+        return "Movies / Reel"
+    }
+    if !home_dir.is_empty() && trimmed.starts_with(home_dir) {
+        let rest = trimmed[home_dir.len()..trimmed.len()].clone()
+        if rest.starts_with("/") {
+            return "~${rest}"
+        }
+        return "~/${rest}"
+    }
+    trimmed
+}
+
+pub fn project_settings(
+    core: reel_core.AppState,
+    ui_st: UiTransientState,
+    home_dir: str,
+) -> reel_ui.SettingsViewModel {
+    let audio_devs: Vec<reel_ui.SettingsDeviceItem> = []
+    for d in core.targets.audio_devices {
+        audio_devs.push(reel_ui.SettingsDeviceItem { id: d.uid.clone(), name: d.name.clone() })
+    }
+    let cam_devs: Vec<reel_ui.SettingsDeviceItem> = []
+    for d in core.targets.camera_devices {
+        cam_devs.push(reel_ui.SettingsDeviceItem { id: d.uid.clone(), name: d.name.clone() })
+    }
+    let disp_w: u64 = 2560u64
+    let disp_h: u64 = 1440u64
+    if !core.targets.displays.is_empty() {
+        let d0 = core.targets.displays[0u64]
+        if d0.pixel_width > 0u64 && d0.pixel_height > 0u64 {
+            disp_w = d0.pixel_width
+            disp_h = d0.pixel_height
+        }
+    }
+    let effective_dir = if core.settings.output_directory.trim().is_empty() {
+        reel_core.default_recordings_dir(home_dir)
+    } else {
+        core.settings.output_directory.clone()
+    }
+    reel_ui.SettingsViewModel {
+        active_tab: map_settings_tab_to_ui(core.settings_pane)
+        settings: core.settings.clone()
+        is_recording: core.recorder.is_busy()
+        launch_at_login_error: ui_st.settings_launch_at_login_error.clone()
+        output_dir_display: format_output_dir_display(effective_dir, home_dir)
+        output_dir_error: ui_st.settings_output_dir_error.clone()
+        output_dir_fallback_warning: ui_st.settings_output_dir_warning.clone()
+        saving_profile: ui_st.settings_saving_profile
+        new_profile_name: ui_st.settings_new_profile_name.clone()
+        display_pixel_w: disp_w
+        display_pixel_h: disp_h
+        available_disk_bytes: ui_st.available_disk_bytes
+        audio_devices: move audio_devs
+        audio_warning: picker_audio_warning(core)
+        audio_level: core.audio_meter.level.to_f32()
+        audio_clipped: core.audio_meter.is_clipping
+        camera_devices: move cam_devs
+        camera_warning: picker_camera_warning(core)
+        mirror_front_camera: ui_st.settings_mirror_front_camera
+        window_frame_padding_pt: ui_st.settings_frame_padding_pt
+        window_frame_corner_radius_pt: ui_st.settings_frame_corner_radius_pt
+        window_frame_shadow: ui_st.settings_frame_shadow
+        recording_hotkey_for: ui_st.settings_recording_hotkey
+        failed_hotkey_actions: core.hotkeys.failed_actions.clone()
+        shortcut_error: core.hotkeys.last_error.clone()
+        theme: ui_st.theme
+    }
+}
+
+pub fn project_countdown(core: reel_core.AppState, ui_st: UiTransientState) -> reel_ui.CountdownViewModel {
+    let shortcut_label: Option<str> = match core.hotkeys.bindings.get(.ToggleRecording) {
+        .Some(b) if !core.hotkeys.is_failed(.ToggleRecording) => .Some(b.display_string())
+        _ => .None
+    }
+    match core.countdown {
+        .Some(cm) => reel_ui.CountdownViewModel {
+            count: cm.remaining_seconds.to_u32()
+            progress: cm.ring_progress().to_f32()
+            is_cancelled: cm.is_cancelled()
+            shortcut_label
+            theme: ui_st.theme
+        }
+        .None => reel_ui.CountdownViewModel {
+            count: 0u32
+            progress: 0.0
+            is_cancelled: true
+            shortcut_label
+            theme: ui_st.theme
+        }
+    }
+}
+
+pub fn camera_diameter_pt(core: reel_core.AppState) -> f32 {
+    let min_side = std.f64.min(core.screen_visible_frame.width, core.screen_visible_frame.height)
+    let raw = (min_side * core.camera_placement.size_fraction).to_f32()
+    std.num.clamp(raw, reel_ui.CAMERA_MIN_DIAMETER, 380.0)
+}
+
+pub fn project_camera_overlay(
+    core: reel_core.AppState,
+    ui_st: UiTransientState,
+) -> reel_ui.CameraOverlayViewModel {
+    let size_preset: reel_ui.CameraSizePreset = match core.camera_placement.size_preset() {
+        .Some(p) => map_camera_size_to_ui(p)
+        .None => if core.camera_placement.size_fraction < 0.175 {
+            .Small
+        } else if core.camera_placement.size_fraction > 0.225 {
+            .Large
+        } else {
+            .Medium
+        }
+    }
+    reel_ui.CameraOverlayViewModel {
+        image: ui_st.camera_image
+        external_slot: .None
+        shape: map_camera_shape_to_ui(core.settings.camera_shape)
+        size_preset
+        is_paused: core.recorder.phase == .Paused
+        is_hovered: false
+        is_disconnected: ui_st.camera_disconnected
+        diameter_pt: camera_diameter_pt(core)
+        theme: ui_st.theme
+    }
+}
+
+pub fn project_region_overlay(
+    core: reel_core.AppState,
+    ui_st: UiTransientState,
+) -> reel_ui.RegionOverlayViewModel {
+    let rs = core.region_state
+    let vw = if rs.bounds.width > 0.0 { rs.bounds.width.to_f32() } else { ui_st.region_viewport_w }
+    let vh = if rs.bounds.height > 0.0 { rs.bounds.height.to_f32() } else { ui_st.region_viewport_h }
+
+    let has_sel = false
+    let sx: f32 = 0.0
+    let sy: f32 = 0.0
+    let sw: f32 = 0.0
+    let sh: f32 = 0.0
+    let px_w: u32 = 0u32
+    let px_h: u32 = 0u32
+    if rs.selection is .Some(rect) {
+        has_sel = true
+        sx = (rect.x - rs.bounds.x).to_f32()
+        // RegionSelectionState uses Cocoa bottom-left Y; UI canvas uses top-left Y.
+        sy = (rs.bounds.max_y() - rect.max_y()).to_f32()
+        sw = rect.width.to_f32()
+        sh = rect.height.to_f32()
+        let px = reel_core.rect_pixel_dimensions(rect, rs.backing_scale)
+        let capped = reel_core.compute_output_dimensions(
+            px.width,
+            px.height,
+            core.settings.video_resolution,
+            core.settings.video_codec,
+        )
+        px_w = capped.width.to_u32()
+        px_h = capped.height.to_u32()
+    }
+
+    reel_ui.RegionOverlayViewModel {
+        viewport_w: vw
+        viewport_h: vh
+        has_selection: has_sel
+        sel_x: sx
+        sel_y: sy
+        sel_w: sw
+        sel_h: sh
+        pixel_w: px_w
+        pixel_h: px_h
+        aspect: map_region_aspect_to_ui(rs.preset)
+        shift_locked: rs.is_ratio_locked && rs.preset == .Free
+        theme: ui_st.theme
+    }
+}
+
+pub fn project_editor(
+    core: reel_core.AppState,
+    ui_st: UiTransientState,
+    preview_id: u64,
+) -> Option<reel_ui.EditorViewModel> {
+    let .Some(idx) = core.preview_index(preview_id) else { return .None }
+    let p = core.previews[idx]
+
+    let recents: Vec<reel_ui.EditorRecentItem> = []
+    for path in core.recent_recordings {
+        recents.push(reel_ui.EditorRecentItem {
+            path: path.clone()
+            name: reel_core.file_name_from_path(path)
+            active: path == p.file_path
+        })
+    }
+
+    let vp_w = ui_st.preview_viewport_w.lookup(preview_id) ?? reel_ui.EDITOR_WINDOW_W
+    let vp_h = ui_st.preview_viewport_h.lookup(preview_id) ?? reel_ui.EDITOR_WINDOW_H
+    let stage_avail_w = std.num.max(320.0, vp_w - 48.0)
+    let stage_avail_h = std.num.max(180.0, vp_h - 370.0)
+    let aspect = if p.width > 0u32 && p.height > 0u32 {
+        p.width.to_f32() / p.height.to_f32()
+    } else {
+        16.0 / 9.0
+    }
+    let stage_w = stage_avail_w
+    let stage_h = stage_w / aspect
+    if stage_h > stage_avail_h {
+        stage_h = stage_avail_h
+        stage_w = stage_h * aspect
+    }
+    let timeline_w = std.num.max(320.0, vp_w - 64.0)
+
+    let active_modal: reel_ui.EditorModal = if core.pending_export_close_preview_id == .Some(preview_id) {
+        .ConfirmCloseDuringExport
+    } else if p.confirm_trash {
+        .ConfirmTrash
+    } else {
+        ui_st.preview_modals.lookup(preview_id) ?? .None
+    }
+
+    let (toast_msg, toast_tone): (Option<str>, reel_ui.Tone) = match ui_st.preview_toasts.lookup(preview_id) {
+        .Some((msg, tone)) => (.Some(msg), tone)
+        .None => match p.status_error {
+            .Some(err) => (.Some(err.clone()), .Danger)
+            .None => (.None, .Neutral)
+        }
+    }
+
+    let (draft_start, draft_end) = ui_st.preview_draft_zoom.lookup(preview_id) ?? (.None, .None)
+    let last_target_label = reel_core.quick_record_menu_label(core) ?? "Last Target"
+    let saved_name: Option<str> = match p.last_saved_path {
+        .Some(sp) => .Some(reel_core.file_name_from_path(sp))
+        .None => .None
+    }
+
+    .Some(reel_ui.EditorViewModel {
+        filename: p.file_name.clone()
+        recents: move recents
+        edit: p.timeline.clone()
+        playhead_s: p.playhead_s
+        fps: p.fps
+        source_w: if p.width > 0u32 { p.width.to_u64() } else { 1920u64 }
+        source_h: if p.height > 0u32 { p.height.to_u64() } else { 1080u64 }
+        shuttle: p.shuttle
+        selection: p.selection
+        magnification: p.timeline_zoom
+        volume: p.volume.to_f32()
+        muted: p.muted
+        video_frame: ui_st.preview_frames.lookup(preview_id) ?? ui.ImageId.none()
+        video_stage_w: stage_w
+        video_stage_h: stage_h
+        timeline_viewport_w: timeline_w
+        clip_thumbs: []
+        can_undo: p.history.can_undo()
+        undo_label: p.history.undo_action_name()
+        can_redo: p.history.can_redo()
+        redo_label: p.history.redo_action_name()
+        open_popover: ui_st.preview_popovers.lookup(preview_id) ?? .None
+        active_modal
+        export_state: p.export_state.clone()
+        saved_export_name: saved_name
+        last_target_label
+        toast_message: toast_msg
+        toast_tone
+        draft_zoom_start_s: draft_start
+        draft_zoom_end_s: draft_end
+        theme: ui_st.theme
+    })
+}
+
+// ============================================================================
+// Native Menu Wire Translation (reel_core.MenuRow <-> reel_mac.MenuItemSpec)
+// ============================================================================
+
+priv const NS_MOD_SHIFT: u64 = 131072u64
+priv const NS_MOD_CONTROL: u64 = 262144u64
+priv const NS_MOD_OPTION: u64 = 524288u64
+priv const NS_MOD_COMMAND: u64 = 1048576u64
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Parses a human shortcut label (e.g. `"⇧⌘R"`, `"⌘,"`, `"⌘Q"`) into
+/// AppKit `(keyEquivalent, NSEventModifierFlags)`.
+pub fn parse_menu_shortcut(raw: str) -> (str, u64) {
+    if raw.is_empty() {
+        return ("", 0u64)
+    }
+    let mods: u64 = 0u64
+    let rest = raw.clone()
+    if rest.contains("⌃") {
+        mods = mods | NS_MOD_CONTROL
+        rest = rest.replace("⌃", "")
+    }
+    if rest.contains("⌥") {
+        mods = mods | NS_MOD_OPTION
+        rest = rest.replace("⌥", "")
+    }
+    if rest.contains("⇧") {
+        mods = mods | NS_MOD_SHIFT
+        rest = rest.replace("⇧", "")
+    }
+    if rest.contains("⌘") {
+        mods = mods | NS_MOD_COMMAND
+        rest = rest.replace("⌘", "")
+    }
+    let trimmed = rest.trim()
+    if trimmed.is_empty() {
+        return ("", 0u64)
+    }
+    if trimmed == "Space" {
+        return (" ", mods)
+    }
+    if trimmed == "Return" {
+        return ("\r", mods)
+    }
+    if trimmed == "Esc" {
+        return ("\u{001B}", mods)
+    }
+    if trimmed.len() == 1u64 {
+        return (ascii_lower_str(trimmed), mods)
+    }
+    ("", 0u64)
+}
+
+pub fn menu_rows_to_specs(rows: [reel_core.MenuRow]) -> Vec<reel_mac.MenuItemSpec> {
+    let out: Vec<reel_mac.MenuItemSpec> = []
+    for row in rows {
+        match row {
+            .Separator => {
+                out.push(reel_mac.menu_separator())
+            }
+            .Item { id, label, shortcut, enabled, checked } => {
+                let (key_eq, mods) = parse_menu_shortcut(shortcut)
+                let id_str = if id == 0u32 { "" } else { "${id}" }
+                out.push(reel_mac.MenuItemSpec {
+                    id: id_str
+                    title: label.clone()
+                    shortcut: key_eq
+                    modifiers: mods
+                    enabled
+                    checked
+                    separator: false
+                    submenu: []
+                })
+            }
+            .Submenu { label, items } => {
+                out.push(reel_mac.MenuItemSpec {
+                    id: ""
+                    title: label.clone()
+                    shortcut: ""
+                    modifiers: 0u64
+                    enabled: true
+                    checked: false
+                    separator: false
+                    submenu: menu_rows_to_specs(items.view_of())
+                })
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_menu_action_id(raw: str) -> Option<reel_core.MenuAction> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let val: u64 = 0u64
+    for i in 0u64..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        val = val * 10u64 + (b - 48u8).to_u64()
+        if val > std.u32.MAX.to_u64() {
+            return .None
+        }
+    }
+    reel_core.decode_menu_action_id(val.to_u32())
+}
+
+// ============================================================================
+// Pure RecorderConfig & ExportPlanRequest Builders
+// ============================================================================
+
+priv fn backdrop_colors(b: reel_core.WindowBackdrop) -> (f64, f64, f64, f64, f64, f64, bool) {
+    match b {
+        .Charcoal => (0.14, 0.14, 0.16, 0.14, 0.14, 0.16, false)
+        .Slate => (0.18, 0.21, 0.27, 0.18, 0.21, 0.27, false)
+        .Linen => (0.91, 0.89, 0.85, 0.91, 0.89, 0.85, false)
+        .Dusk => (0.15, 0.13, 0.25, 0.34, 0.18, 0.27, true)
+        .Mist => (0.76, 0.82, 0.90, 0.89, 0.84, 0.87, true)
+    }
+}
+
+priv fn watermark_pos_u32(p: reel_core.WatermarkPosition) -> u32 {
+    match p {
+        .TopLeft => 0u32
+        .Top => 1u32
+        .TopRight => 2u32
+        .Center => 3u32
+        .BottomLeft => 4u32
+        .Bottom => 5u32
+        .BottomRight => 6u32
+    }
+}
+
+pub fn camera_shape_u32(s: reel_core.CameraShape) -> u32 {
+    match s {
+        .Circle => 0u32
+        .RoundedSquare => 1u32
+    }
+}
+
+pub fn build_recorder_config(
+    target: reel_core.RecordingTarget,
+    take: reel_core.TakeSettingsSnapshot,
+    displays: [reel_core.DisplayTarget],
+    output_path: str,
+    frame_padding_pt: u32,
+    frame_corner_radius_pt: u32,
+    frame_shadow: bool,
+) -> (reel_mac.RecorderConfig, u64) {
+    let mode = "display"
+    let target_id: u32 = 0u32
+    let crop_x = 0.0
+    let crop_y = 0.0
+    let crop_w = 0.0
+    let crop_h = 0.0
+    let raw_w: u64 = 1920u64
+    let raw_h: u64 = 1080u64
+    let is_window = false
+
+    match target {
+        .Display(d) => {
+            mode = "display"
+            target_id = d.display_id
+            raw_w = if d.pixel_width > 0u64 { d.pixel_width } else { 1920u64 }
+            raw_h = if d.pixel_height > 0u64 { d.pixel_height } else { 1080u64 }
+        }
+        .Window(w) => {
+            mode = "window"
+            target_id = w.window_id
+            is_window = true
+            let scale = 2.0
+            for d in displays {
+                if d.frame.intersects(w.frame) {
+                    scale = d.backing_scale
+                    break
+                }
+            }
+            raw_w = std.num.max(2u64, (w.frame.width * scale).to_u64())
+            raw_h = std.num.max(2u64, (w.frame.height * scale).to_u64())
+        }
+        .Area(a) => {
+            mode = "area"
+            target_id = a.display_id
+            let scale = 2.0
+            let disp_h = a.rect.max_y()
+            for d in displays {
+                if d.display_id == a.display_id {
+                    scale = d.backing_scale
+                    disp_h = d.point_height
+                    break
+                }
+            }
+            let q = reel_core.local_cocoa_to_local_quartz(a.rect, disp_h)
+            crop_x = q.x
+            crop_y = q.y
+            crop_w = q.width
+            crop_h = q.height
+            raw_w = std.num.max(2u64, (a.rect.width * scale).to_u64())
+            raw_h = std.num.max(2u64, (a.rect.height * scale).to_u64())
+        }
+    }
+
+    let dims = reel_core.compute_output_dimensions(raw_w, raw_h, take.video_resolution, take.video_codec)
+    let out_w = std.num.max(2u64, dims.width)
+    let out_h = std.num.max(2u64, dims.height)
+    let bitrate = take.video_quality.estimated_bitrate(out_w, out_h, take.frame_rate)
+    let (cam_x, cam_y) = take.camera_placement.effective_origin()
+    let min_dim = std.f64.min(out_w.to_f64(), out_h.to_f64())
+    let cam_size_px = std.f64.max(64.0, min_dim * take.camera_placement.size_fraction)
+    let (r0, g0, b0, r1, g1, b1, is_grad) = backdrop_colors(take.window_backdrop)
+    let use_frame = is_window && take.frame_window_recordings
+    let (wm_text, wm_pos) = match take.watermark {
+        .Some(wm) => (wm.text.clone(), watermark_pos_u32(wm.position))
+        .None => ("", 6u32)
+    }
+
+    let cfg = reel_mac.RecorderConfig {
+        mode
+        target_id
+        crop_x
+        crop_y
+        crop_w
+        crop_h
+        width: out_w.to_u32()
+        height: out_h.to_u32()
+        fps: take.frame_rate.to_u32()
+        codec: take.video_codec.storage_key()
+        quality: take.video_quality.encoder_quality()
+        bitrate
+        show_cursor: take.show_cursor
+        highlight_clicks: take.highlight_clicks
+        output_path: output_path.clone()
+        capture_system_audio: take.record_audio && take.audio_source.captures_system_audio()
+        capture_mic: take.record_audio && take.audio_source.captures_microphone()
+        mic_uid: (take.audio_device_id ?? "").clone()
+        capture_camera: take.record_camera
+        camera_uid: (take.camera_device_id ?? "").clone()
+        cam_x
+        cam_y
+        cam_size_px
+        cam_shape: camera_shape_u32(take.camera_shape)
+        cam_mirrored: take.mirror_camera
+        cam_visible: take.record_camera
+        pad: if use_frame { frame_padding_pt.to_f64() } else { 0.0 }
+        corner_radius: if use_frame { frame_corner_radius_pt.to_f64() } else { 0.0 }
+        shadow_blur: if use_frame && frame_shadow { 24.0 } else { 0.0 }
+        bg_r0: r0
+        bg_g0: g0
+        bg_b0: b0
+        bg_r1: r1
+        bg_g1: g1
+        bg_b1: b1
+        bg_gradient: is_grad
+        watermark_text: wm_text
+        watermark_pos: wm_pos
+    }
+    (cfg, bitrate)
+}
+
+pub fn build_export_plan_request(
+    source_path: str,
+    output_path: str,
+    plan: reel_core.ExportPlan,
+) -> reel_mac.ExportPlanRequest {
+    let mode = match plan.preset {
+        .AnimatedGif => "gif"
+        .Copy1080p => "1080p"
+        .Copy720p => "720p"
+        .EditedVideo => if plan.can_passthrough { "passthrough" } else { "edited" }
+    }
+    let kept: Vec<Vec<f64>> = []
+    for r in plan.kept_ranges {
+        kept.push([r.start_s, r.end_s])
+    }
+    let spans: Vec<reel_mac.ExportZoomSpan> = []
+    for z in plan.zoom_schedule {
+        spans.push(reel_mac.ExportZoomSpan {
+            out_start: z.output_start_s
+            out_end: z.output_end_s
+            src_start: z.source_scene_start_s
+            src_end: z.source_scene_end_s
+            src_at_start: z.source_time_at_start_s
+            focus_x: z.focus_x
+            focus_y: z.focus_y
+            scale: z.scale
+            ramp_s: z.speed.duration_s()
+        })
+    }
+    let gif_times: Vec<f64> = []
+    let gif_delay_s = 1.0 / 12.0
+    if plan.gif_plan is .Some(gp) {
+        gif_times = gp.frame_times_s.clone()
+        gif_delay_s = gp.frame_delay_s
+    }
+    reel_mac.ExportPlanRequest {
+        source_path: source_path.clone()
+        output_path: output_path.clone()
+        mode
+        kept_ranges: move kept
+        zoom_spans: move spans
+        gif_times: move gif_times
+        gif_delay_s
+        gif_max_dim: reel_core.GIF_MAX_DIMENSION.to_f64()
+    }
+}
+
+// ============================================================================
+// Pure Civil Date Conversion (Unix seconds + TZ offset -> LocalTimestamp)
+// ============================================================================
+
+/// Converts local Unix seconds (UTC epoch seconds + local zone offset) into a
+/// `reel_core.LocalTimestamp` using Howard Hinnant's civil-from-days algorithm.
+pub fn local_timestamp_from_unix_secs(local_secs: i64) -> reel_core.LocalTimestamp {
+    let secs_per_day: i64 = 86400i64
+    let days = if local_secs >= 0i64 {
+        local_secs / secs_per_day
+    } else {
+        (local_secs - secs_per_day + 1i64) / secs_per_day
+    }
+    let rem = local_secs - days * secs_per_day
+    let hour = (rem / 3600i64).to_u8()
+    let minute = ((rem % 3600i64) / 60i64).to_u8()
+    let second = (rem % 60i64).to_u8()
+
+    let z = days + 719468i64
+    let era = if z >= 0i64 { z / 146097i64 } else { (z - 146096i64) / 146097i64 }
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let year = if m <= 2i64 { y + 1i64 } else { y }
+
+    reel_core.LocalTimestamp {
+        year: year.to_i32()
+        month: m.to_u8()
+        day: d.to_u8()
+        hour
+        minute
+        second
+    }
+}
