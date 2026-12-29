@@ -1,0 +1,687 @@
+namespace reel_core
+
+/// Minimum duration of a zoom scene in seconds.
+pub const ZOOM_MIN_DURATION_S: f64 = 0.25
+/// Minimum allowed zoom scale factor (125%).
+pub const ZOOM_MIN_SCALE: f64 = 1.25
+/// Maximum allowed zoom scale factor (300%).
+pub const ZOOM_MAX_SCALE: f64 = 3.0
+/// Default zoom scale factor (150%).
+pub const ZOOM_DEFAULT_SCALE: f64 = 1.5
+/// Slider increment step for zoom scale (5%).
+pub const ZOOM_SCALE_STEP: f64 = 0.05
+/// Default directional nudge step for accessible focal-point movement.
+pub const ZOOM_NUDGE_STEP: f64 = 0.05
+/// Lead-in duration before a zoom scene when previewing its approach on the kept clock.
+pub const ZOOM_PREVIEW_LEAD_IN_S: f64 = 1.0
+/// Floating-point comparison tolerance for zoom spans and overlaps.
+pub const ZOOM_EPSILON: f64 = 0.000000001
+
+/// A normalized 2D focal point inside the unit square `[0, 1] x [0, 1]`
+/// with bottom-left origin matching video/compositor coordinates.
+@derive(Copy, Eq, Show)
+pub struct UnitPoint2D {
+    pub x: f64,
+    pub y: f64,
+}
+
+pub fn UnitPoint2D.center() -> UnitPoint2D {
+    UnitPoint2D { x: 0.5, y: 0.5 }
+}
+
+pub fn UnitPoint2D.new(x: f64, y: f64) -> Option<UnitPoint2D> {
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) {
+        return .None
+    }
+    if x < 0.0 || x > 1.0 || y < 0.0 || y > 1.0 {
+        return .None
+    }
+    .Some(UnitPoint2D { x, y })
+}
+
+pub fn UnitPoint2D.clamped(x: f64, y: f64) -> UnitPoint2D {
+    let cx = if std.f64.is_finite(x) {
+        std.f64.min(1.0, std.f64.max(0.0, x))
+    } else {
+        0.5
+    }
+    let cy = if std.f64.is_finite(y) {
+        std.f64.min(1.0, std.f64.max(0.0, y))
+    } else {
+        0.5
+    }
+    UnitPoint2D { x: cx, y: cy }
+}
+
+/// Transition ramp speed for entering and exiting a zoom scene.
+@derive(Copy, Eq, Show)
+pub enum ZoomSpeed {
+    Fast,
+    Normal,
+    Slow,
+}
+
+pub fn ZoomSpeed.duration_s(s: ZoomSpeed) -> f64 {
+    match s {
+        .Fast => 0.15,
+        .Normal => 0.25,
+        .Slow => 0.4,
+    }
+}
+
+pub fn ZoomSpeed.label(s: ZoomSpeed) -> str {
+    match s {
+        .Fast => "Fast",
+        .Normal => "Normal",
+        .Slow => "Slow",
+    }
+}
+
+pub fn ZoomSpeed.from_duration_s(seconds: f64) -> Option<ZoomSpeed> {
+    if !std.f64.is_finite(seconds) {
+        return .None
+    }
+    if std.f64.abs(seconds - 0.15) <= 0.0001 {
+        return .Some(.Fast)
+    }
+    if std.f64.abs(seconds - 0.25) <= 0.0001 {
+        return .Some(.Normal)
+    }
+    if std.f64.abs(seconds - 0.4) <= 0.0001 {
+        return .Some(.Slow)
+    }
+    .None
+}
+
+/// Configurable zoom level and transition speed for a zoom scene.
+@derive(Copy, Eq, Show)
+pub struct ZoomSettings {
+    pub scale: f64,
+    pub speed: ZoomSpeed,
+}
+
+pub fn ZoomSettings.clamp_scale(scale: f64) -> f64 {
+    if !std.f64.is_finite(scale) {
+        return ZOOM_DEFAULT_SCALE
+    }
+    std.f64.min(ZOOM_MAX_SCALE, std.f64.max(ZOOM_MIN_SCALE, scale))
+}
+
+pub fn ZoomSettings.standard() -> ZoomSettings {
+    ZoomSettings { scale: ZOOM_DEFAULT_SCALE, speed: .Normal }
+}
+
+pub fn ZoomSettings.new(scale: f64, speed: ZoomSpeed) -> ZoomSettings {
+    ZoomSettings { scale: ZoomSettings.clamp_scale(scale), speed }
+}
+
+pub fn ZoomSettings.scale_percent(s: ZoomSettings) -> u64 {
+    let pct = std.f64.round(s.scale * 100.0)
+    std.f64.max(0.0, pct).to_u64()
+}
+
+pub fn ZoomSettings.scale_label(s: ZoomSettings) -> str {
+    let pct = s.scale_percent()
+    "${pct}%"
+}
+
+pub fn ZoomSettings.accessibility_scale_label(s: ZoomSettings) -> str {
+    let pct = s.scale_percent()
+    "${pct} percent"
+}
+
+/// A non-overlapping zoom interval on the source timeline.
+@derive(Copy, Eq, Show)
+pub struct ZoomScene {
+    pub id: u64,
+    pub start_s: f64,
+    pub end_s: f64,
+    pub scale: f64,
+    pub focus_x: f64,
+    pub focus_y: f64,
+    pub speed: ZoomSpeed,
+}
+
+pub fn ZoomScene.new(
+    id: u64,
+    start_s: f64,
+    end_s: f64,
+    focal: UnitPoint2D,
+    settings: ZoomSettings,
+) -> ZoomScene {
+    let clamped_scale = ZoomSettings.clamp_scale(settings.scale)
+    let clamped_focal = UnitPoint2D.clamped(focal.x, focal.y)
+    ZoomScene {
+        id,
+        start_s,
+        end_s,
+        scale: clamped_scale,
+        focus_x: clamped_focal.x,
+        focus_y: clamped_focal.y,
+        speed: settings.speed,
+    }
+}
+
+pub fn ZoomScene.duration_s(s: ZoomScene) -> f64 {
+    s.end_s - s.start_s
+}
+
+pub fn ZoomScene.focal_point(s: ZoomScene) -> UnitPoint2D {
+    UnitPoint2D.clamped(s.focus_x, s.focus_y)
+}
+
+pub fn ZoomScene.settings(s: ZoomScene) -> ZoomSettings {
+    ZoomSettings.new(s.scale, s.speed)
+}
+
+/// How much a zoom scene overlaps deleted clips on the timeline.
+@derive(Copy, Eq, Show)
+pub enum ZoomDeletedOverlap {
+    None,
+    Partial,
+    Full,
+}
+
+/// Validation errors when adding, moving, or resizing zoom scenes.
+@derive(Copy, Eq, Show)
+pub enum ZoomEditError {
+    DuplicateId,
+    InvalidSpan,
+    OverlapsExistingScene,
+    SceneNotFound,
+}
+
+pub fn ZoomEditError.message(e: ZoomEditError) -> str {
+    match e {
+        .DuplicateId => "A zoom scene with this identity already exists.",
+        .InvalidSpan => "Zoom scenes must be at least 0.25 seconds and stay within the recording.",
+        .OverlapsExistingScene => "Zoom scenes cannot overlap.",
+        .SceneNotFound => "The selected zoom scene no longer exists.",
+    }
+}
+
+/// Accessible directional nudge for moving a zoom scene's focal point.
+@derive(Copy, Eq, Show)
+pub enum ZoomNudgeDirection {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+/// Nudges a focal point in bottom-left normalized coordinates and clamps to `[0, 1]`.
+pub fn zoom_nudge_focal_point(point: UnitPoint2D, dir: ZoomNudgeDirection, step: f64) -> UnitPoint2D {
+    let delta = if std.f64.is_finite(step) && step > 0.0 { step } else { ZOOM_NUDGE_STEP }
+    match dir {
+        .Left => UnitPoint2D.clamped(point.x - delta, point.y),
+        .Right => UnitPoint2D.clamped(point.x + delta, point.y),
+        .Up => UnitPoint2D.clamped(point.x, point.y + delta),
+        .Down => UnitPoint2D.clamped(point.x, point.y - delta),
+    }
+}
+
+/// A 2D rectangle in view/display coordinates (top-left origin for UI overlay).
+@derive(Copy, Eq, Show)
+pub struct ZoomFocusRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// Converts a drag position in top-left view coordinates inside `content_rect`
+/// into a clamped bottom-left normalized `UnitPoint2D`.
+pub fn zoom_focal_point_from_drag(
+    drag_x: f64,
+    drag_y: f64,
+    content_rect: ZoomFocusRect,
+) -> Option<UnitPoint2D> {
+    if !std.f64.is_finite(drag_x) || !std.f64.is_finite(drag_y) {
+        return .None
+    }
+    if !std.f64.is_finite(content_rect.x)
+        || !std.f64.is_finite(content_rect.y)
+        || !std.f64.is_finite(content_rect.width)
+        || !std.f64.is_finite(content_rect.height)
+    {
+        return .None
+    }
+    if content_rect.width <= 0.0 || content_rect.height <= 0.0 {
+        return .None
+    }
+    let nx = std.f64.min(1.0, std.f64.max(0.0, (drag_x - content_rect.x) / content_rect.width))
+    let ny = std.f64.min(
+        1.0,
+        std.f64.max(0.0, 1.0 - (drag_y - content_rect.y) / content_rect.height),
+    )
+    UnitPoint2D.new(nx, ny)
+}
+
+/// Exact crop rectangle in source pixel coordinates (bottom-left origin),
+/// guaranteed to stay clamped inside `[0, source_w] x [0, source_h]`.
+@derive(Copy, Eq, Show)
+pub struct ZoomCropRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub focal_px_x: f64,
+    pub focal_px_y: f64,
+}
+
+/// Computes the clamped source crop rectangle for a given frame size, focal point, and zoom scale.
+pub fn zoom_crop_rect(
+    source_w: f64,
+    source_h: f64,
+    focal: UnitPoint2D,
+    scale: f64,
+) -> Option<ZoomCropRect> {
+    if !std.f64.is_finite(source_w)
+        || !std.f64.is_finite(source_h)
+        || !std.f64.is_finite(scale)
+        || source_w <= 0.0
+        || source_h <= 0.0
+        || scale < 1.0
+    {
+        return .None
+    }
+    let crop_w = source_w / scale
+    let crop_h = source_h / scale
+    let fx = std.f64.min(1.0, std.f64.max(0.0, focal.x))
+    let fy = std.f64.min(1.0, std.f64.max(0.0, focal.y))
+    let req_x = source_w * fx
+    let req_y = source_h * fy
+    let max_x = std.f64.max(0.0, source_w - crop_w)
+    let max_y = std.f64.max(0.0, source_h - crop_h)
+    let x = std.f64.min(max_x, std.f64.max(0.0, req_x - crop_w / 2.0))
+    let y = std.f64.min(max_y, std.f64.max(0.0, req_y - crop_h / 2.0))
+    .Some(ZoomCropRect {
+        x,
+        y,
+        width: crop_w,
+        height: crop_h,
+        focal_px_x: req_x,
+        focal_px_y: req_y,
+    })
+}
+
+/// Projects a bottom-left `ZoomCropRect` into top-left view coordinates over `content_rect`
+/// so the focus editor overlay matches preview and export identically.
+pub fn zoom_displayed_crop_rect(
+    crop: ZoomCropRect,
+    source_w: f64,
+    source_h: f64,
+    content_rect: ZoomFocusRect,
+) -> Option<ZoomFocusRect> {
+    if !std.f64.is_finite(source_w)
+        || !std.f64.is_finite(source_h)
+        || source_w <= 0.0
+        || source_h <= 0.0
+    {
+        return .None
+    }
+    let sx = content_rect.width / source_w
+    let sy = content_rect.height / source_h
+    let crop_max_y = crop.y + crop.height
+    .Some(ZoomFocusRect {
+        x: content_rect.x + crop.x * sx,
+        y: content_rect.y + (source_h - crop_max_y) * sy,
+        width: crop.width * sx,
+        height: crop.height * sy,
+    })
+}
+
+/// Instantaneous zoom state at a sampled timestamp.
+@derive(Copy, Eq, Show)
+pub struct ZoomFrameState {
+    pub focal: UnitPoint2D,
+    pub scale: f64,
+}
+
+/// Smooth Hermite ease-in / ease-out curve (`3t^2 - 2t^3`) clamped to `[0, 1]`.
+pub fn zoom_ease_progress(progress: f64) -> f64 {
+    if !std.f64.is_finite(progress) {
+        return 0.0
+    }
+    let t = std.f64.min(1.0, std.f64.max(0.0, progress))
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Evaluates the eased zoom state at `time_s` inside a half-open scene `[start_s, end_s)`.
+pub fn zoom_transition_state(time_s: f64, scene: ZoomScene) -> Option<ZoomFrameState> {
+    if !std.f64.is_finite(time_s)
+        || !std.f64.is_finite(scene.start_s)
+        || !std.f64.is_finite(scene.end_s)
+    {
+        return .None
+    }
+    let dur = scene.end_s - scene.start_s
+    if dur <= 0.0 || time_s < scene.start_s || time_s >= scene.end_s {
+        return .None
+    }
+    let ramp = std.f64.min(scene.speed.duration_s(), dur / 2.0)
+    let entering = if ramp > 0.0 {
+        std.f64.min(1.0, (time_s - scene.start_s) / ramp)
+    } else {
+        1.0
+    }
+    let exiting = if ramp > 0.0 {
+        std.f64.min(1.0, (scene.end_s - time_s) / ramp)
+    } else {
+        1.0
+    }
+    let progress = std.f64.max(0.0, std.f64.min(entering, exiting))
+    let eased = zoom_ease_progress(progress)
+    let scale = 1.0 + (scene.scale - 1.0) * eased
+    .Some(ZoomFrameState {
+        focal: scene.focal_point(),
+        scale,
+    })
+}
+
+/// A zoom scene segment mapped onto compacted (post-cut) output time for export/playback.
+@derive(Copy, Eq, Show)
+pub struct ZoomRenderScene {
+    pub output_start_s: f64,
+    pub output_end_s: f64,
+    pub source_scene_start_s: f64,
+    pub source_scene_end_s: f64,
+    pub source_time_at_start_s: f64,
+    pub focus_x: f64,
+    pub focus_y: f64,
+    pub scale: f64,
+    pub speed: ZoomSpeed,
+}
+
+pub fn ZoomRenderScene.source_time_at(r: ZoomRenderScene, render_time_s: f64) -> f64 {
+    r.source_time_at_start_s + render_time_s - r.output_start_s
+}
+
+/// Evaluates the active zoom state at a source timestamp across sorted scenes.
+pub fn zoom_state_at_source_time(scenes: [ZoomScene], source_time_s: f64) -> Option<ZoomFrameState> {
+    if !std.f64.is_finite(source_time_s) {
+        return .None
+    }
+    for s in scenes {
+        if source_time_s >= s.start_s && source_time_s < s.end_s {
+            return zoom_transition_state(source_time_s, s)
+        }
+    }
+    .None
+}
+
+/// Evaluates the active zoom state at a compacted output timestamp across a render schedule.
+pub fn zoom_state_at_render_time(
+    schedule: [ZoomRenderScene],
+    render_time_s: f64,
+) -> Option<ZoomFrameState> {
+    if !std.f64.is_finite(render_time_s) {
+        return .None
+    }
+    for entry in schedule {
+        if render_time_s >= entry.output_start_s && render_time_s < entry.output_end_s {
+            let src_t = entry.source_time_at(render_time_s)
+            let synth = ZoomScene {
+                id: 0u64,
+                start_s: entry.source_scene_start_s,
+                end_s: entry.source_scene_end_s,
+                scale: entry.scale,
+                focus_x: entry.focus_x,
+                focus_y: entry.focus_y,
+                speed: entry.speed,
+            }
+            return zoom_transition_state(src_t, synth)
+        }
+    }
+    .None
+}
+
+/// Computes the exact crop rect at a source timestamp (or full frame if outside all zoom scenes).
+pub fn zoom_crop_at_source_time(
+    scenes: [ZoomScene],
+    source_time_s: f64,
+    source_w: f64,
+    source_h: f64,
+) -> Option<ZoomCropRect> {
+    match zoom_state_at_source_time(scenes, source_time_s) {
+        .Some(st) => zoom_crop_rect(source_w, source_h, st.focal, st.scale),
+        .None => zoom_crop_rect(source_w, source_h, UnitPoint2D.center(), 1.0),
+    }
+}
+
+/// Computes the exact crop rect at a compacted output timestamp so preview and export match.
+pub fn zoom_crop_at_render_time(
+    schedule: [ZoomRenderScene],
+    render_time_s: f64,
+    source_w: f64,
+    source_h: f64,
+) -> Option<ZoomCropRect> {
+    match zoom_state_at_render_time(schedule, render_time_s) {
+        .Some(st) => zoom_crop_rect(source_w, source_h, st.focal, st.scale),
+        .None => zoom_crop_rect(source_w, source_h, UnitPoint2D.center(), 1.0),
+    }
+}
+
+/// Intersects zoom scenes with kept footage ranges to produce the compacted export schedule.
+pub fn zoom_compacted_schedule(
+    kept_ranges: [KeptRange],
+    scenes: [ZoomScene],
+) -> Vec<ZoomRenderScene> {
+    let schedule = Vec.new<ZoomRenderScene>()
+    let output_cursor = 0.0
+    for range in kept_ranges {
+        let seg_dur = range.end_s - range.start_s
+        for scene in scenes {
+            let start = std.f64.max(range.start_s, scene.start_s)
+            let end = std.f64.min(range.end_s, scene.end_s)
+            if start < end {
+                schedule.push(ZoomRenderScene {
+                    output_start_s: output_cursor + (start - range.start_s),
+                    output_end_s: output_cursor + (end - range.start_s),
+                    source_scene_start_s: scene.start_s,
+                    source_scene_end_s: scene.end_s,
+                    source_time_at_start_s: start,
+                    focus_x: scene.focus_x,
+                    focus_y: scene.focus_y,
+                    scale: scene.scale,
+                    speed: scene.speed,
+                })
+            }
+        }
+        output_cursor = output_cursor + seg_dur
+    }
+    schedule
+}
+
+/// Validates that `[start_s, end_s]` is within `[0, source_duration_s]`, meets the
+/// minimum 0.25s duration, and does not overlap any existing scene (except `exclude_id`).
+pub fn zoom_validate_span(
+    scenes: [ZoomScene],
+    start_s: f64,
+    end_s: f64,
+    source_duration_s: f64,
+    exclude_id: Option<u64>,
+) fails { ZoomEditError } {
+    if !std.f64.is_finite(start_s)
+        || !std.f64.is_finite(end_s)
+        || !std.f64.is_finite(source_duration_s)
+        || start_s < 0.0
+        || end_s > source_duration_s
+        || (end_s - start_s) < ZOOM_MIN_DURATION_S
+    {
+        fail .InvalidSpan
+    }
+    for s in scenes {
+        let excluded = match exclude_id {
+            .Some(eid) => s.id == eid,
+            .None => false,
+        }
+        if !excluded && start_s < s.end_s && s.start_s < end_s {
+            fail .OverlapsExistingScene
+        }
+    }
+}
+
+/// Returns the non-overlapping neighbor bounds `(min_start_s, max_end_s)` for resizing/moving `id`.
+pub fn zoom_resize_bounds(
+    scenes: [ZoomScene],
+    id: u64,
+    source_duration_s: f64,
+) -> Option<(f64, f64)> {
+    let idx: Option<u64> = .None
+    for i in 0u64..scenes.len() {
+        if scenes[i].id == id {
+            idx = .Some(i)
+            break
+        }
+    }
+    let .Some(i) = idx else { return .None }
+    let min_start = if i == 0u64 { 0.0 } else { scenes[i - 1u64].end_s }
+    let max_end = if i + 1u64 >= scenes.len() {
+        source_duration_s
+    } else {
+        scenes[i + 1u64].start_s
+    }
+    .Some((min_start, max_end))
+}
+
+/// Computes a moved span preserving scene duration, clamped between adjacent zoom scenes and edges.
+pub fn zoom_clamped_move_span(
+    scenes: [ZoomScene],
+    id: u64,
+    offset_s: f64,
+    source_duration_s: f64,
+) -> Option<(f64, f64)> {
+    if !std.f64.is_finite(offset_s) {
+        return .None
+    }
+    let found: Option<ZoomScene> = .None
+    for s in scenes {
+        if s.id == id {
+            found = .Some(s)
+            break
+        }
+    }
+    let .Some(scene) = found else { return .None }
+    let .Some(bounds) = zoom_resize_bounds(scenes, id, source_duration_s) else { return .None }
+    let dur = scene.duration_s()
+    let max_start = std.f64.max(bounds.0, bounds.1 - dur)
+    let start = std.f64.min(std.f64.max(bounds.0, scene.start_s + offset_s), max_start)
+    let end = std.f64.min(bounds.1, start + dur)
+    if end - start < ZOOM_MIN_DURATION_S {
+        return .None
+    }
+    .Some((start, end))
+}
+
+/// Returns the available empty gap `(start_s, end_s)` containing `at_s` if it is at least 0.25s.
+pub fn zoom_available_span(
+    scenes: [ZoomScene],
+    at_s: f64,
+    source_duration_s: f64,
+) -> Option<(f64, f64)> {
+    if !std.f64.is_finite(at_s) || at_s < 0.0 || at_s > source_duration_s {
+        return .None
+    }
+    for s in scenes {
+        if at_s >= s.start_s && at_s < s.end_s {
+            return .None
+        }
+    }
+    let start = 0.0
+    let end = source_duration_s
+    let found_end = false
+    for s in scenes {
+        if s.end_s <= at_s {
+            start = s.end_s
+        }
+        if !found_end && s.start_s >= at_s {
+            end = s.start_s
+            found_end = true
+        }
+    }
+    if end - start < ZOOM_MIN_DURATION_S {
+        return .None
+    }
+    .Some((start, end))
+}
+
+/// Detects whether a zoom scene has none, partial, or full overlap with deleted clips.
+pub fn zoom_deleted_overlap(
+    scene: ZoomScene,
+    deleted_clips: [TimelineClip],
+) -> ZoomDeletedOverlap {
+    let overlap_s = 0.0
+    for clip in deleted_clips {
+        if clip.deleted {
+            let start = std.f64.max(scene.start_s, clip.start_s)
+            let end = std.f64.min(scene.end_s, clip.end_s)
+            if end > start {
+                overlap_s = overlap_s + (end - start)
+            }
+        }
+    }
+    if overlap_s <= ZOOM_EPSILON {
+        return .None
+    }
+    if overlap_s + ZOOM_EPSILON >= scene.duration_s() {
+        return .Full
+    }
+    .Partial
+}
+
+/// Cleans up zoom scenes overlapping deleted clips: removes fully covered scenes,
+/// and trims partially covered scenes to their longest remaining kept segment (if >= 0.25s).
+pub fn zoom_cleanup_overlapping(
+    scenes: [ZoomScene],
+    deleted_clips: [TimelineClip],
+    kept_ranges: [KeptRange],
+) -> Vec<ZoomScene> {
+    let cleaned = Vec.new<ZoomScene>()
+    for scene in scenes {
+        match zoom_deleted_overlap(scene, deleted_clips) {
+            .None => cleaned.push(scene),
+            .Full => {},
+            .Partial => {
+                let best: Option<(f64, f64)> = .None
+                for range in kept_ranges {
+                    let s = std.f64.max(scene.start_s, range.start_s)
+                    let e = std.f64.min(scene.end_s, range.end_s)
+                    let dur = e - s
+                    if dur >= ZOOM_MIN_DURATION_S {
+                        let better = match best {
+                            .Some(prev) => dur > (prev.1 - prev.0),
+                            .None => true,
+                        }
+                        if better {
+                            best = .Some((s, e))
+                        }
+                    }
+                }
+                if best is .Some(span) {
+                    cleaned.push(ZoomScene {
+                        id: scene.id,
+                        start_s: span.0,
+                        end_s: span.1,
+                        scale: scene.scale,
+                        focus_x: scene.focus_x,
+                        focus_y: scene.focus_y,
+                        speed: scene.speed,
+                    })
+                }
+            },
+        }
+    }
+    cleaned
+}
+
+/// Computes the preview start source timestamp 1.0s before `scene.start_s` on the kept clock
+/// so the user sees the zoom approach in motion even across deleted cuts.
+pub fn zoom_preview_lead_in_source_time(scene: ZoomScene, edit: TimelineEdit) -> f64 {
+    let scene_edited = edit.clamped_edited_time_for_source_time(scene.start_s)
+    let target_edited = std.f64.max(0.0, scene_edited - ZOOM_PREVIEW_LEAD_IN_S)
+    match edit.source_time_for_edited_time(target_edited) {
+        .Some(src_t) => src_t,
+        .None => std.f64.max(0.0, scene.start_s - ZOOM_PREVIEW_LEAD_IN_S),
+    }
+}

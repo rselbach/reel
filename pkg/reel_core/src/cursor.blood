@@ -1,0 +1,645 @@
+namespace reel_core
+
+/// MP4 timed metadata track identifier matching Reel's Swift schema.
+pub const CURSOR_METADATA_IDENTIFIER: str = "mdta/com.rselbach.reel.cursor.v1"
+/// Logical metadata key for Reel cursor tracks.
+pub const CURSOR_METADATA_KEY: str = "com.rselbach.reel.cursor"
+/// Current timed metadata payload schema version.
+pub const CURSOR_METADATA_VERSION: u64 = 1
+/// Magic header bytes ("RCUR") for compact binary cursor track encoding.
+pub const CURSOR_BINARY_MAGIC_0: u8 = 0x52u8
+pub const CURSOR_BINARY_MAGIC_1: u8 = 0x43u8
+pub const CURSOR_BINARY_MAGIC_2: u8 = 0x55u8
+pub const CURSOR_BINARY_MAGIC_3: u8 = 0x52u8
+
+/// Normalized output-frame cursor position (bottom-left origin).
+/// Values outside `[0, 1]` are permitted to preserve pointers moving outside bounds.
+@derive(Copy, Eq, Show, std.Json)
+pub struct CursorPoint {
+    pub x: f64,
+    pub y: f64,
+}
+
+/// A single cursor observation on the unpaused recording clock.
+@derive(Copy, Eq, Show)
+pub struct CursorSample {
+    pub time_s: f64,
+    pub position: Option<CursorPoint>,
+    pub pressed_buttons: u64,
+    pub click_highlight: bool,
+}
+
+pub fn CursorSample.new(
+    time_s: f64,
+    position: Option<CursorPoint>,
+    pressed_buttons: u64,
+    click_highlight: bool,
+) -> CursorSample {
+    CursorSample {
+        time_s,
+        position,
+        pressed_buttons,
+        click_highlight,
+    }
+}
+
+pub fn CursorSample.is_clicking(s: CursorSample) -> bool {
+    s.pressed_buttons != 0u64 || s.click_highlight
+}
+
+pub fn CursorSample.is_in_bounds(s: CursorSample) -> bool {
+    match s.position {
+        .Some(p) => {
+            std.f64.is_finite(p.x)
+                && std.f64.is_finite(p.y)
+                && p.x >= 0.0
+                && p.x <= 1.0
+                && p.y >= 0.0
+                && p.y <= 1.0
+        },
+        .None => false,
+    }
+}
+
+/// A closed-open pause interval `[start_s, end_s)` on the raw capture clock.
+@derive(Copy, Eq, Show)
+pub struct PauseInterval {
+    pub start_s: f64,
+    pub end_s: f64,
+}
+
+pub fn PauseInterval.duration_s(p: PauseInterval) -> f64 {
+    if p.end_s > p.start_s { p.end_s - p.start_s } else { 0.0 }
+}
+
+/// Converts a raw capture timestamp onto the unpaused recording clock,
+/// returning `.None` if the timestamp falls inside any pause interval.
+pub fn cursor_unpaused_time(capture_time_s: f64, pauses: [PauseInterval]) -> Option<f64> {
+    if !std.f64.is_finite(capture_time_s) {
+        return .None
+    }
+    let removed = 0.0
+    for p in pauses {
+        if !std.f64.is_finite(p.start_s) || !std.f64.is_finite(p.end_s) || p.end_s <= p.start_s {
+            continue
+        }
+        if capture_time_s >= p.start_s && capture_time_s < p.end_s {
+            return .None
+        }
+        if capture_time_s >= p.end_s {
+            removed = removed + (p.end_s - p.start_s)
+        }
+    }
+    .Some(capture_time_s - removed)
+}
+
+/// Ordered sequence of cursor samples recorded on the unpaused video timeline.
+@derive(Eq, Show)
+pub struct CursorTrack {
+    pub samples: Vec<CursorSample>,
+}
+
+pub fn CursorTrack.empty() -> CursorTrack {
+    CursorTrack { samples: Vec.new<CursorSample>() }
+}
+
+/// Constructs a sorted `CursorTrack`, discarding samples with non-finite timestamps.
+pub fn CursorTrack.from_samples(raw: [CursorSample]) -> CursorTrack {
+    let valid = Vec.new<CursorSample>()
+    for s in raw {
+        if std.f64.is_finite(s.time_s) {
+            valid.push(s)
+        }
+    }
+    valid.sort_by { (a: CursorSample, b: CursorSample) -> std.Ordering =>
+        if a.time_s < b.time_s {
+            .Less
+        } else if a.time_s > b.time_s {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    CursorTrack { samples: valid }
+}
+
+/// Appends a sample if its timestamp is finite and strictly greater than the previous sample.
+/// Returns `true` when appended and `false` when dropped as non-monotonic or invalid.
+pub fn CursorTrack.append(mut track: CursorTrack, sample: CursorSample) -> bool {
+    if !std.f64.is_finite(sample.time_s) {
+        return false
+    }
+    let n = track.samples.len()
+    if n > 0u64 && sample.time_s <= track.samples[n - 1u64].time_s {
+        return false
+    }
+    track.samples.push(sample)
+    true
+}
+
+/// Returns a new track with pause intervals stripped and timestamps shifted to the unpaused clock.
+pub fn CursorTrack.with_pauses_removed(track: CursorTrack, pauses: [PauseInterval]) -> CursorTrack {
+    let out = Vec.new<CursorSample>()
+    for s in track.samples {
+        if cursor_unpaused_time(s.time_s, pauses) is .Some(unpaused) {
+            if out.len() == 0u64 || unpaused > out[out.len() - 1u64].time_s {
+                out.push(CursorSample {
+                    time_s: unpaused,
+                    position: s.position,
+                    pressed_buttons: s.pressed_buttons,
+                    click_highlight: s.click_highlight,
+                })
+            }
+        }
+    }
+    CursorTrack { samples: out }
+}
+
+/// Binary-searches for the most recent cursor sample at or before `time_s`.
+pub fn CursorTrack.sample_at(track: CursorTrack, time_s: f64) -> Option<CursorSample> {
+    if !std.f64.is_finite(time_s) || track.samples.is_empty() {
+        return .None
+    }
+    let lo = 0u64
+    let hi = track.samples.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if track.samples[mid].time_s <= time_s {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0u64 {
+        return .None
+    }
+    .Some(track.samples[lo - 1u64])
+}
+
+/// Returns whether a mouse button or click highlight is active at `time_s`.
+pub fn CursorTrack.is_clicking_at(track: CursorTrack, time_s: f64) -> bool {
+    match track.sample_at(time_s) {
+        .Some(s) => s.is_clicking(),
+        .None => false,
+    }
+}
+
+/// Returns a clamped normalized focal point at `time_s`, or `.None` when no in-frame
+/// cursor position was recorded at or before `time_s`.
+pub fn CursorTrack.focal_point_at(track: CursorTrack, time_s: f64) -> Option<UnitPoint2D> {
+    let .Some(s) = track.sample_at(time_s) else { return .None }
+    let .Some(pos) = s.position else { return .None }
+    if !std.f64.is_finite(pos.x) || !std.f64.is_finite(pos.y) {
+        return .None
+    }
+    .Some(UnitPoint2D.clamped(pos.x, pos.y))
+}
+
+/// Seeds a zoom scene's focal point from recorded cursor events at `time_s`,
+/// falling back to center `(0.5, 0.5)` when unavailable.
+pub fn CursorTrack.seed_zoom_focal_point(track: CursorTrack, time_s: f64) -> UnitPoint2D {
+    match track.focal_point_at(time_s) {
+        .Some(pt) => pt,
+        .None => UnitPoint2D.center(),
+    }
+}
+
+/// Seeds a zoom scene's focal point across a scene span `[start_s, end_s]`:
+/// checks any explicit click sample inside the span first, then `aim_time_s` (or span midpoint),
+/// then `start_s`, and finally falls back to center `(0.5, 0.5)`.
+pub fn CursorTrack.seed_zoom_focal_point_for_span(
+    track: CursorTrack,
+    start_s: f64,
+    end_s: f64,
+    aim_time_s: Option<f64>,
+) -> UnitPoint2D {
+    let target_t = match aim_time_s {
+        .Some(t) => t,
+        .None => start_s + (end_s - start_s) / 2.0,
+    }
+    if track.focal_point_at(target_t) is .Some(pt) {
+        return pt
+    }
+    if track.focal_point_at(start_s) is .Some(pt) {
+        return pt
+    }
+    for s in track.samples {
+        if s.time_s >= start_s && s.time_s <= end_s && s.is_clicking() {
+            if s.position is .Some(pos) {
+                if std.f64.is_finite(pos.x) && std.f64.is_finite(pos.y) {
+                    return UnitPoint2D.clamped(pos.x, pos.y)
+                }
+            }
+        }
+    }
+    UnitPoint2D.center()
+}
+
+/// A 2D rectangle used for cursor coordinate mapping.
+@derive(Copy, Eq, Show)
+pub struct CursorRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// Framed window canvas inset metrics used when mapping cursor coordinates to output frames.
+@derive(Copy, Eq, Show)
+pub struct CursorWindowInset {
+    pub canvas_w: f64,
+    pub canvas_h: f64,
+    pub content_origin_x: f64,
+    pub content_origin_y: f64,
+}
+
+/// Maps a global screen cursor coordinate (bottom-left origin) into normalized coordinates
+/// relative to `capture_bounds`, preserving values outside `[0, 1]` when outside bounds.
+pub fn cursor_screen_to_content(
+    screen_x: f64,
+    screen_y: f64,
+    capture_bounds: CursorRect,
+) -> Option<CursorPoint> {
+    if !std.f64.is_finite(screen_x)
+        || !std.f64.is_finite(screen_y)
+        || !std.f64.is_finite(capture_bounds.x)
+        || !std.f64.is_finite(capture_bounds.y)
+        || !std.f64.is_finite(capture_bounds.width)
+        || !std.f64.is_finite(capture_bounds.height)
+        || capture_bounds.width <= 0.0
+        || capture_bounds.height <= 0.0
+    {
+        return .None
+    }
+    .Some(CursorPoint {
+        x: (screen_x - capture_bounds.x) / capture_bounds.width,
+        y: (screen_y - capture_bounds.y) / capture_bounds.height,
+    })
+}
+
+/// Converts a ScreenCaptureKit top-left `content_rect` (in points or pixels) into a clamped
+/// bottom-left active content rectangle inside the capture buffer to account for letterboxing.
+pub fn cursor_active_sub_rect(
+    content_rect: Option<CursorRect>,
+    scale_factor: Option<f64>,
+    buffer_w: f64,
+    buffer_h: f64,
+) -> CursorRect {
+    let full = CursorRect { x: 0.0, y: 0.0, width: buffer_w, height: buffer_h }
+    if !std.f64.is_finite(buffer_w)
+        || !std.f64.is_finite(buffer_h)
+        || buffer_w <= 0.0
+        || buffer_h <= 0.0
+    {
+        return full
+    }
+    let .Some(raw) = content_rect else { return full }
+    if !std.f64.is_finite(raw.x)
+        || !std.f64.is_finite(raw.y)
+        || !std.f64.is_finite(raw.width)
+        || !std.f64.is_finite(raw.height)
+        || raw.width <= 0.0
+        || raw.height <= 0.0
+    {
+        return full
+    }
+
+    let tl = match scale_factor {
+        .Some(sc) if std.f64.is_finite(sc) && sc > 0.0 => {
+            let sx = raw.x * sc
+            let sy = raw.y * sc
+            let sw = raw.width * sc
+            let sh = raw.height * sc
+            if sx + sw <= buffer_w + 1.5 && sy + sh <= buffer_h + 1.5 {
+                CursorRect { x: sx, y: sy, width: sw, height: sh }
+            } else {
+                raw
+            }
+        },
+        _ => raw,
+    }
+
+    let bl_x = tl.x
+    let bl_y = buffer_h - (tl.y + tl.height)
+    let x0 = std.f64.max(0.0, bl_x)
+    let y0 = std.f64.max(0.0, bl_y)
+    let x1 = std.f64.min(buffer_w, bl_x + tl.width)
+    let y1 = std.f64.min(buffer_h, bl_y + tl.height)
+    let cw = x1 - x0
+    let ch = y1 - y0
+    if cw < 2.0 || ch < 2.0 {
+        return full
+    }
+    if std.f64.abs(x0) <= 1.0
+        && std.f64.abs(y0) <= 1.0
+        && std.f64.abs(cw - buffer_w) <= 1.0
+        && std.f64.abs(ch - buffer_h) <= 1.0
+    {
+        return full
+    }
+    let rx = std.f64.round(x0)
+    let ry = std.f64.round(y0)
+    let rw = std.f64.min(buffer_w - rx, std.f64.round(cw))
+    let rh = std.f64.min(buffer_h - ry, std.f64.round(ch))
+    CursorRect { x: rx, y: ry, width: rw, height: rh }
+}
+
+/// Maps a normalized content-space cursor position into normalized final output-frame coordinates,
+/// accounting for both letterboxing (`active_rect` inside `buffer_w x buffer_h`) and framed-window
+/// padding (`window_inset`).
+pub fn cursor_output_position(
+    content_pos: Option<CursorPoint>,
+    active_rect: CursorRect,
+    buffer_w: f64,
+    buffer_h: f64,
+    window_inset: Option<CursorWindowInset>,
+) -> Option<CursorPoint> {
+    let .Some(pos) = content_pos else { return .None }
+    if !std.f64.is_finite(pos.x)
+        || !std.f64.is_finite(pos.y)
+        || active_rect.width <= 0.0
+        || active_rect.height <= 0.0
+    {
+        return .None
+    }
+
+    match window_inset {
+        .Some(frame) => {
+            if frame.canvas_w <= 0.0 || frame.canvas_h <= 0.0 {
+                return .None
+            }
+            let is_full_buf = std.f64.abs(active_rect.width - buffer_w) <= 1.0
+                && std.f64.abs(active_rect.height - buffer_h) <= 1.0
+            let ox = if is_full_buf {
+                frame.content_origin_x
+            } else {
+                std.f64.round((frame.canvas_w - active_rect.width) / 2.0)
+            }
+            let oy = if is_full_buf {
+                frame.content_origin_y
+            } else {
+                std.f64.round((frame.canvas_h - active_rect.height) / 2.0)
+            }
+            .Some(CursorPoint {
+                x: (ox + pos.x * active_rect.width) / frame.canvas_w,
+                y: (oy + pos.y * active_rect.height) / frame.canvas_h,
+            })
+        },
+        .None => {
+            if buffer_w <= 0.0 || buffer_h <= 0.0 {
+                return .None
+            }
+            .Some(CursorPoint {
+                x: (active_rect.x + pos.x * active_rect.width) / buffer_w,
+                y: (active_rect.y + pos.y * active_rect.height) / buffer_h,
+            })
+        },
+    }
+}
+
+/// Errors produced when decoding cursor timed metadata.
+@derive(Copy, Eq, Show)
+pub enum CursorCodecError {
+    InvalidJson,
+    UnsupportedVersion,
+    InvalidBinaryHeader,
+    TruncatedBinary,
+    InvalidSample,
+}
+
+@derive(std.Json)
+priv struct CursorPayloadEnvelope {
+    version: u64,
+}
+
+@derive(std.Json)
+priv struct CursorPayloadJson {
+    version: u64,
+    position: Option<CursorPoint>,
+    pressedButtons: u64,
+}
+
+@derive(std.Json)
+priv struct CursorTrackSampleJson {
+    time: f64,
+    position: Option<CursorPoint>,
+    pressedButtons: u64,
+    clickHighlight: bool,
+}
+
+@derive(std.Json)
+priv struct CursorTrackJson {
+    version: u64,
+    identifier: str,
+    samples: Vec<CursorTrackSampleJson>,
+}
+
+/// Encodes a single timed-metadata JSON payload matching `mdta/com.rselbach.reel.cursor.v1`.
+pub fn encode_cursor_payload_json(sample: CursorSample) -> str {
+    let payload = CursorPayloadJson {
+        version: CURSOR_METADATA_VERSION,
+        position: sample.position,
+        pressedButtons: sample.pressed_buttons,
+    }
+    std.json.encode(payload)
+}
+
+/// Decodes a single timed-metadata JSON payload at `time_s`.
+/// Returns `.None` for unknown future schema versions (forward-compatible skip),
+/// and fails with `.InvalidJson` / `.InvalidSample` on malformed data.
+pub fn decode_cursor_payload_json(
+    json: str,
+    time_s: f64,
+) -> Option<CursorSample> fails { CursorCodecError } {
+    if !std.f64.is_finite(time_s) {
+        fail .InvalidSample
+    }
+    let env = try {
+        std.json.decode<CursorPayloadEnvelope>(json)?
+    } catch {
+        std.json.Bad { .. } => fail .InvalidJson,
+    }
+    if env.version != CURSOR_METADATA_VERSION {
+        return .None
+    }
+    let payload = try {
+        std.json.decode<CursorPayloadJson>(json)?
+    } catch {
+        std.json.Bad { .. } => fail .InvalidJson,
+    }
+    if payload.position is .Some(p) {
+        if !std.f64.is_finite(p.x) || !std.f64.is_finite(p.y) {
+            fail .InvalidSample
+        }
+    }
+    .Some(CursorSample {
+        time_s,
+        position: payload.position,
+        pressed_buttons: payload.pressedButtons,
+        click_highlight: payload.pressedButtons != 0u64,
+    })
+}
+
+/// Encodes a complete `CursorTrack` to JSON (`com.rselbach.reel.cursor` format).
+pub fn encode_cursor_track_json(track: CursorTrack) -> str {
+    let items = Vec.with_capacity<CursorTrackSampleJson>(track.samples.len())
+    for s in track.samples {
+        items.push(CursorTrackSampleJson {
+            time: s.time_s,
+            position: s.position,
+            pressedButtons: s.pressed_buttons,
+            clickHighlight: s.click_highlight,
+        })
+    }
+    let doc = CursorTrackJson {
+        version: CURSOR_METADATA_VERSION,
+        identifier: CURSOR_METADATA_IDENTIFIER,
+        samples: items,
+    }
+    std.json.encode(doc)
+}
+
+/// Decodes a `CursorTrack` from JSON, validating version and finite timestamps/coordinates.
+pub fn decode_cursor_track_json(json: str) -> CursorTrack fails { CursorCodecError } {
+    let env = try {
+        std.json.decode<CursorPayloadEnvelope>(json)?
+    } catch {
+        std.json.Bad { .. } => fail .InvalidJson,
+    }
+    if env.version != CURSOR_METADATA_VERSION {
+        fail .UnsupportedVersion
+    }
+    let doc = try {
+        std.json.decode<CursorTrackJson>(json)?
+    } catch {
+        std.json.Bad { .. } => fail .InvalidJson,
+    }
+    let out = Vec.with_capacity<CursorSample>(doc.samples.len())
+    for item in doc.samples {
+        if !std.f64.is_finite(item.time) {
+            fail .InvalidSample
+        }
+        if item.position is .Some(p) {
+            if !std.f64.is_finite(p.x) || !std.f64.is_finite(p.y) {
+                fail .InvalidSample
+            }
+        }
+        out.push(CursorSample {
+            time_s: item.time,
+            position: item.position,
+            pressed_buttons: item.pressedButtons,
+            click_highlight: item.clickHighlight,
+        })
+    }
+    CursorTrack.from_samples(out.view_of())
+}
+
+/// Encodes a `CursorTrack` into a compact little-endian binary format:
+/// 4B magic ("RCUR") | 2B version | 4B sample count | N * (8B time_s + 1B flags + 8B x + 8B y + 8B buttons).
+pub fn encode_cursor_track_binary(track: CursorTrack) -> Vec<u8> {
+    let n = track.samples.len()
+    let buf = std.bytes.Bytes.with_capacity(10u64 + n * 33u64)
+    buf.push_byte(CURSOR_BINARY_MAGIC_0)
+    buf.push_byte(CURSOR_BINARY_MAGIC_1)
+    buf.push_byte(CURSOR_BINARY_MAGIC_2)
+    buf.push_byte(CURSOR_BINARY_MAGIC_3)
+    buf.push_u16_le(CURSOR_METADATA_VERSION.to_u16())
+    buf.push_u32_le(n.to_u32())
+    for s in track.samples {
+        buf.push_u64_le(std.f64.to_bits(s.time_s))
+        let flags: u8 = match s.position {
+            .Some(_) => 1u8,
+            .None => 0u8,
+        }
+        let flags2: u8 = if s.click_highlight { flags | 2u8 } else { flags }
+        buf.push_byte(flags2)
+        match s.position {
+            .Some(p) => {
+                buf.push_u64_le(std.f64.to_bits(p.x))
+                buf.push_u64_le(std.f64.to_bits(p.y))
+            },
+            .None => {
+                buf.push_u64_le(0u64)
+                buf.push_u64_le(0u64)
+            },
+        }
+        buf.push_u64_le(s.pressed_buttons)
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn read_u16_le(data: [u8], off: u64) -> u16 {
+    data[off].to_u16() | (data[off + 1u64].to_u16() << 8u16)
+}
+
+priv fn read_u32_le(data: [u8], off: u64) -> u32 {
+    data[off].to_u32()
+        | (data[off + 1u64].to_u32() << 8u32)
+        | (data[off + 2u64].to_u32() << 16u32)
+        | (data[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn read_u64_le(data: [u8], off: u64) -> u64 {
+    data[off].to_u64()
+        | (data[off + 1u64].to_u64() << 8u64)
+        | (data[off + 2u64].to_u64() << 16u64)
+        | (data[off + 3u64].to_u64() << 24u64)
+        | (data[off + 4u64].to_u64() << 32u64)
+        | (data[off + 5u64].to_u64() << 40u64)
+        | (data[off + 6u64].to_u64() << 48u64)
+        | (data[off + 7u64].to_u64() << 56u64)
+}
+
+/// Decodes a binary-encoded `CursorTrack` with header, length, and finite-value validation.
+pub fn decode_cursor_track_binary(data: [u8]) -> CursorTrack fails { CursorCodecError } {
+    if data.len() < 10u64 {
+        fail .TruncatedBinary
+    }
+    if data[0u64] != CURSOR_BINARY_MAGIC_0
+        || data[1u64] != CURSOR_BINARY_MAGIC_1
+        || data[2u64] != CURSOR_BINARY_MAGIC_2
+        || data[3u64] != CURSOR_BINARY_MAGIC_3
+    {
+        fail .InvalidBinaryHeader
+    }
+    let version = read_u16_le(data, 4u64).to_u64()
+    if version != CURSOR_METADATA_VERSION {
+        fail .UnsupportedVersion
+    }
+    let count = read_u32_le(data, 6u64).to_u64()
+    let expected_len = 10u64 + count * 33u64
+    if data.len() != expected_len {
+        fail .TruncatedBinary
+    }
+    let out = Vec.with_capacity<CursorSample>(count)
+    let off = 10u64
+    for _ in 0u64..count {
+        let t = std.f64.from_bits(read_u64_le(data, off))
+        let flags = data[off + 8u64]
+        let x = std.f64.from_bits(read_u64_le(data, off + 9u64))
+        let y = std.f64.from_bits(read_u64_le(data, off + 17u64))
+        let buttons = read_u64_le(data, off + 25u64)
+        off = off + 33u64
+
+        if !std.f64.is_finite(t) {
+            fail .InvalidSample
+        }
+        let has_pos = (flags & 1u8) != 0u8
+        let highlight = (flags & 2u8) != 0u8
+        let pos: Option<CursorPoint> = if has_pos {
+            if !std.f64.is_finite(x) || !std.f64.is_finite(y) {
+                fail .InvalidSample
+            }
+            .Some(CursorPoint { x, y })
+        } else {
+            .None
+        }
+        out.push(CursorSample {
+            time_s: t,
+            position: pos,
+            pressed_buttons: buttons,
+            click_highlight: highlight,
+        })
+    }
+    CursorTrack.from_samples(out.view_of())
+}

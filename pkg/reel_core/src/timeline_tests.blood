@@ -1,0 +1,322 @@
+namespace reel_core
+
+priv fn tl_approx(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+test "timeline rejects invalid source durations" {
+    assert TimelineEdit.new(0.0) is .None
+    assert TimelineEdit.new(-1.0) is .None
+    assert TimelineEdit.new(std.f64.INFINITY) is .None
+    assert TimelineEdit.new(std.f64.NAN) is .None
+}
+
+test "timeline splits in order without altering kept ranges or meaningful changes" {
+    let .Some(edit) = TimelineEdit.with_initial_clip_id(12.0, 10u64) else {
+        assert false
+        return
+    }
+    assert edit.split_clip_with_id(8.0, 30u64) == .Some(30u64)
+    assert edit.split_clip_with_id(2.0, 20u64) == .Some(20u64)
+
+    assert edit.clips.len() == 3u64
+    assert edit.clips[0u64].id == 10u64
+    assert edit.clips[1u64].id == 20u64
+    assert edit.clips[2u64].id == 30u64
+    assert edit.kept_ranges().len() == 1u64
+    assert tl_approx(edit.kept_ranges()[0u64].start_s, 0.0, 0.000001)
+    assert tl_approx(edit.kept_ranges()[0u64].end_s, 12.0, 0.000001)
+    assert !edit.has_meaningful_changes()
+}
+
+test "timeline rejects splits producing sub-0.05s fragments or inside deleted clips" {
+    let .Some(edit) = TimelineEdit.new(10.0) else {
+        assert false
+        return
+    }
+    let .Some(mid_id) = edit.split_clip(4.0) else { assert false; return }
+    assert edit.split_clip(6.0) is .Some(_)
+    assert edit.delete_clip(mid_id)
+
+    assert edit.split_clip(std.f64.NAN) is .None
+    assert edit.split_clip(-1.0) is .None
+    assert edit.split_clip(0.0) is .None
+    assert edit.split_clip(0.04) is .None
+    assert edit.split_clip(3.97) is .None
+    assert edit.split_clip(4.0) is .None
+    assert edit.split_clip(5.0) is .None
+    assert edit.split_clip(9.96) is .None
+    assert edit.split_clip(10.0) is .None
+}
+
+test "timeline delete and restore preserve minimum 0.5s retained footage" {
+    let .Some(edit) = TimelineEdit.with_initial_clip_id(10.0, 1u64) else {
+        assert false
+        return
+    }
+    let .Some(mid_id) = edit.split_clip_with_id(2.0, 2u64) else { assert false; return }
+    let .Some(end_id) = edit.split_clip_with_id(8.0, 3u64) else { assert false; return }
+
+    assert edit.delete_clip(mid_id)
+    assert edit.has_meaningful_changes()
+    let ranges = edit.kept_ranges()
+    assert ranges.len() == 2u64
+    assert tl_approx(ranges[0u64].end_s, 2.0, 0.000001)
+    assert tl_approx(ranges[1u64].start_s, 8.0, 0.000001)
+
+    assert edit.delete_clip(1u64)
+    // Deleting the last remaining clip (2.0s) would drop kept duration below 0.5s
+    assert !edit.can_delete_clip(end_id)
+    assert !edit.delete_clip(end_id)
+
+    // Restore start clip -> kept ranges include 0..2 and 8..10
+    assert edit.restore_clip(1u64)
+    assert edit.deleted_clips().len() == 1u64
+    assert edit.deleted_clips()[0u64].id == mid_id
+}
+
+test "timeline trim handles delete, restore, I/O trim, and avoid slivers" {
+    let .Some(edit) = TimelineEdit.with_initial_clip_id(10.0, 1u64) else {
+        assert false
+        return
+    }
+
+    // I/O trim to playhead
+    edit.trim_in_to_playhead(2.0)
+    assert edit.deleted_clips().len() == 1u64
+    assert tl_approx(edit.kept_ranges()[0u64].start_s, 2.0, 0.000001)
+
+    edit.trim_out_to_playhead(7.0)
+    assert tl_approx(edit.kept_ranges()[0u64].end_s, 7.0, 0.000001)
+
+    // Dragging handle back out restores footage
+    edit.trim(.Start, 0.0)
+    edit.trim(.End, 10.0)
+    assert !edit.has_meaningful_changes()
+    assert edit.clips.len() == 1u64
+
+    // Never leaves slivers < 0.05s near clip edges
+    let .Some(second_id) = edit.split_clip(2.0) else { assert false; return }
+    let t1 = edit.clone()
+    t1.trim(.Start, 1.97)
+    assert tl_approx(t1.kept_ranges()[0u64].start_s, 2.0, 0.000001)
+    assert t1.clips[t1.clips.len() - 1u64].id == second_id
+
+    let t2 = edit.clone()
+    t2.trim(.Start, 0.03)
+    assert t2 == edit
+
+    // Minimum kept duration 0.5s enforced on aggressive trims
+    let t3 = edit.clone()
+    t3.trim(.Start, 20.0)
+    assert tl_approx(t3.edited_duration_s(), TIMELINE_MIN_DURATION_S, 0.0001)
+}
+
+test "timeline compressed deleted-span scale maps bidirectionally across 1x-8x magnification" {
+    let .Some(edit) = TimelineEdit.new(10.0) else {
+        assert false
+        return
+    }
+    let .Some(mid_id) = edit.split_clip(2.0) else { assert false; return }
+    assert edit.split_clip(6.0) is .Some(_)
+    assert edit.delete_clip(mid_id)
+
+    // At 1x width=400: 4s deleted clip share=160pt -> 25% = 40pt (>= 28pt min); 6s kept shares 360pt
+    let scale = TimelineScale.new(edit, 400.0, 1.0)
+    assert tl_approx(scale.span_width(2.0, 6.0), 40.0, 0.001)
+    assert tl_approx(scale.time_to_x(0.0), 0.0, 0.001)
+    assert tl_approx(scale.time_to_x(2.0), 120.0, 0.001)
+    assert tl_approx(scale.time_to_x(4.0), 140.0, 0.001)
+    assert tl_approx(scale.time_to_x(6.0), 160.0, 0.001)
+    assert tl_approx(scale.time_to_x(10.0), 400.0, 0.001)
+    assert tl_approx(scale.x_to_time(140.0), 4.0, 0.001)
+    assert tl_approx(scale.translated_source_time(1.0, 80.0), 4.0, 0.001)
+
+    // 4x magnification scales content width to 1600, clamped at 8x max
+    let mag4 = TimelineScale.new(edit, 400.0, 4.0)
+    assert tl_approx(mag4.content_width, 1600.0, 0.001)
+    let mag_clamped = TimelineScale.new(edit, 400.0, 20.0)
+    assert tl_approx(mag_clamped.magnification, 8.0, 0.001)
+    assert tl_approx(mag_clamped.content_width, 3200.0, 0.001)
+}
+
+test "timeline scale enforces minimum 28pt width for medium deleted clips and caps at share for tiny ones" {
+    let .Some(edit) = TimelineEdit.new(100.0) else { assert false; return }
+    let .Some(med_id) = edit.split_clip(40.0) else { assert false; return }
+    let .Some(after_med) = edit.split_clip(45.0) else { assert false; return }
+    let .Some(tiny_id) = edit.split_clip(99.0) else { assert false; return }
+    let _ = after_med
+    assert edit.delete_clip(med_id)
+    assert edit.delete_clip(tiny_id)
+
+    let scale = TimelineScale.new(edit, 1000.0, 1.0)
+    // 5s deleted -> proportional share 50pt, 25% is 12.5pt -> boosted to 28pt minimum
+    assert tl_approx(scale.span_width(40.0, 45.0), 28.0, 0.001)
+    // 1s deleted -> proportional share 10pt -> min(10, 28) = 10pt
+    assert tl_approx(scale.span_width(99.0, 100.0), 10.0, 0.001)
+}
+
+test "timeline source/edited mapping, skip-deleted playback, shuttle rates, and ±5s / frame stepping" {
+    let .Some(edit) = TimelineEdit.with_initial_clip_id(20.0, 1u64) else {
+        assert false
+        return
+    }
+    let .Some(c1) = edit.split_clip(1.0) else { assert false; return }
+    let .Some(del_mid) = edit.split_clip(5.0) else { assert false; return }
+    let .Some(c2) = edit.split_clip(10.0) else { assert false; return }
+    let .Some(del_end) = edit.split_clip(19.0) else { assert false; return }
+    let _ = c1
+    let _ = c2
+    assert edit.delete_clip(1u64)
+    assert edit.delete_clip(del_mid)
+    assert edit.delete_clip(del_end)
+    // Kept: [1..5] (4s) and [10..19] (9s), edited duration = 13s
+
+    assert tl_approx(edit.edited_duration_s(), 13.0, 0.0001)
+    let .Some(src_at_4) = edit.source_time_for_edited_time(4.0) else { assert false; return }
+    assert tl_approx(src_at_4, 10.0, 0.0001)
+    assert edit.edited_time_for_source_time(7.0) is .None
+
+    // Forward & backward skip-deleted playback stepper
+    let fwd = playback_step_forward(edit, 6.0)
+    assert tl_approx(fwd.source_time_s, 10.0, 0.0001)
+    assert fwd.did_skip_deleted
+    assert !fwd.should_pause
+
+    let fwd_end = playback_step_forward(edit, 19.5)
+    assert tl_approx(fwd_end.source_time_s, 19.0, 0.0001)
+    assert fwd_end.should_pause
+
+    let bwd = playback_step_backward(edit, 8.0)
+    assert tl_approx(bwd.source_time_s, 5.0, 0.0001)
+    assert bwd.did_skip_deleted
+    assert !bwd.should_pause
+
+    // ±5s skip across deleted middle
+    let .Some(plus5) = edit.skip_edited_seconds(4.0, 5.0) else { assert false; return }
+    assert tl_approx(plus5, 14.0, 0.0001)
+    let .Some(minus5) = edit.skip_edited_seconds(11.0, -5.0) else { assert false; return }
+    assert tl_approx(minus5, 1.0, 0.0001)
+
+    // Frame step backward across deleted boundary
+    let .Some(prev_frame) = edit.step_by_frames(10.0, -1i64, 30.0) else { assert false; return }
+    assert tl_approx(prev_frame, 5.0 - (1.0 / 30.0), 0.00001)
+
+    // J / K / L shuttle rates (-4, -2, -1, 0, 1, 2, 4)
+    let shuttle = ShuttleState.paused()
+    assert shuttle.press_l() == 1i64
+    assert shuttle.press_l() == 2i64
+    assert shuttle.press_l() == 4i64
+    assert shuttle.press_l() == 4i64
+    assert shuttle.press_j() == -1i64
+    assert shuttle.press_j() == -2i64
+    assert shuttle.press_j() == -4i64
+    assert shuttle.press_j() == -4i64
+    assert shuttle.press_k() == 0i64
+    assert !shuttle.is_playing()
+    assert shuttle.toggle_space() == 1i64
+    assert shuttle.toggle_space() == 0i64
+}
+
+test "timeline thumbnail sampling plan aligns with segments and width clamps" {
+    assert thumbnail_count_for_width(200.0) == 3u64
+    assert thumbnail_count_for_width(288.0) == 3u64
+    assert thumbnail_count_for_width(289.0) == 4u64
+    assert thumbnail_count_for_width(10000.0) == 24u64
+
+    let times = thumbnail_sample_times(12.0, 4u64)
+    assert times.len() == 4u64
+    assert tl_approx(times[0u64], 1.5, 0.0001)
+    assert tl_approx(times[3u64], 10.5, 0.0001)
+
+    let .Some(edit) = TimelineEdit.new(12.0) else { assert false; return }
+    let _ = edit.split_clip(4.0)
+    let scale = TimelineScale.new(edit, 480.0, 1.0)
+    let plan = plan_thumbnails(edit, scale)
+    assert plan.sample_times_s.len() == 10u64
+    assert plan.cells.len() >= 2u64
+}
+
+test "edit history coalesces rapid zoom adjustments and supports undoable revert-all" {
+    let .Some(original) = TimelineEdit.new(10.0) else { assert false; return }
+    let zoomed = original.clone()
+    let zid = zoomed.add_zoom_scene(1.0, 3.0, UnitPoint2D.center(), ZoomSettings.standard())?
+
+    let history = EditHistory.new()
+    history.record(original, zoomed, .None, 0.0)
+    assert history.undo_action_name() == .Some("Add Zoom")
+
+    // Three rapid focal point drags within 1.0s coalesce into one Aim Zoom step
+    let d1 = zoomed.clone()
+    d1.set_zoom_focal_point(zid, UnitPoint2D { x: 0.2, y: 0.5 })?
+    history.record(zoomed, d1, .None, 0.3)
+
+    let d2 = d1.clone()
+    d2.set_zoom_focal_point(zid, UnitPoint2D { x: 0.3, y: 0.5 })?
+    history.record(d1, d2, .None, 0.6)
+
+    let d3 = d2.clone()
+    d3.set_zoom_focal_point(zid, UnitPoint2D { x: 0.4, y: 0.5 })?
+    history.record(d2, d3, .None, 0.9)
+
+    assert history.undo_action_name() == .Some("Aim Zoom")
+    assert history.undo_count() == 2u64
+
+    // Undoable revert-all
+    let reverted = history.revert_all(d3, 2.5)
+    assert !reverted.has_meaningful_changes()
+    assert history.undo_action_name() == .Some("Revert to Original")
+
+    let .Some(back_to_d3) = history.undo(reverted) else { assert false; return }
+    assert back_to_d3 == d3
+    assert history.redo_action_name() == .Some("Revert to Original")
+
+    let .Some(back_to_zoomed) = history.undo(back_to_d3) else { assert false; return }
+    assert back_to_zoomed == zoomed
+
+    let .Some(back_to_orig) = history.undo(back_to_zoomed) else { assert false; return }
+    assert back_to_orig == original
+    assert !history.can_undo()
+}
+
+test "saved timeline edit json round-trips and rejects incompatible or malformed payloads" {
+    let .Some(edit) = TimelineEdit.new(10.0) else { assert false; return }
+    let .Some(mid) = edit.split_clip(2.0) else { assert false; return }
+    assert edit.split_clip(5.0) is .Some(_)
+    assert edit.delete_clip(mid)
+    let _ = edit.add_zoom_scene(
+        7.5,
+        10.0,
+        UnitPoint2D { x: 0.3, y: 0.7 },
+        ZoomSettings.new(2.0, .Fast),
+    )?
+
+    let json = encode_timeline_edit_json(edit)
+    // Exact duration round-trip
+    let .Some(decoded) = decode_timeline_edit_json(json, 10.0) else {
+        assert false
+        return
+    }
+    assert decoded.kept_ranges() == edit.kept_ranges()
+    assert decoded.zoom_scenes.len() == 1u64
+    assert tl_approx(decoded.zoom_scenes[0u64].scale, 2.0, 0.0001)
+
+    // Slight duration drift within 0.05s clamps edge-touching zoom
+    let .Some(clamped) = decode_timeline_edit_json(json, 9.98) else {
+        assert false
+        return
+    }
+    assert tl_approx(clamped.zoom_scenes[0u64].end_s, 9.98, 0.0001)
+
+    // Wrong duration rejected
+    assert decode_timeline_edit_json(json, 12.0) is .None
+    // Wrong version rejected
+    let bad_ver = r#"{"version":2,"sourceDuration":10,"clips":[{"start":0,"end":10,"isDeleted":false}],"zoomScenes":[]}"#
+    assert decode_timeline_edit_json(bad_ver, 10.0) is .None
+    // Gap between clips rejected
+    let gap = r#"{"version":1,"sourceDuration":10,"clips":[{"start":0,"end":4,"isDeleted":false},{"start":5,"end":10,"isDeleted":false}],"zoomScenes":[]}"#
+    assert decode_timeline_edit_json(gap, 10.0) is .None
+    // Unedited timeline marks xattr for removal
+    let .Some(clean) = TimelineEdit.new(10.0) else { assert false; return }
+    assert should_remove_edits_xattr(clean)
+}

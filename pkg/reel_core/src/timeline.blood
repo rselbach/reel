@@ -1,0 +1,1947 @@
+namespace reel_core
+
+/// Minimum total kept duration preserved when deleting or trimming (when source >= 0.5s).
+pub const TIMELINE_MIN_DURATION_S: f64 = 0.5
+/// Minimum duration of any clip fragment produced by split or trim.
+pub const TIMELINE_MIN_CLIP_DURATION_S: f64 = 0.05
+/// Floating-point tolerance for clip boundary and duration comparisons.
+pub const TIMELINE_EPSILON: f64 = 0.000000001
+/// Fraction of proportional width given to deleted clips on the timeline strip.
+pub const TIMELINE_DELETED_SHARE: f64 = 0.25
+/// Minimum clickable width (in points) for a deleted clip when its share allows it.
+pub const TIMELINE_MIN_DELETED_WIDTH: f64 = 28.0
+/// Minimum timeline magnification factor (1x).
+pub const TIMELINE_MIN_MAGNIFICATION: f64 = 1.0
+/// Maximum timeline magnification factor (8x).
+pub const TIMELINE_MAX_MAGNIFICATION: f64 = 8.0
+/// Preferred width in points per filmstrip thumbnail cell.
+pub const TIMELINE_PREFERRED_THUMB_WIDTH: f64 = 96.0
+/// Minimum number of sampled thumbnails.
+pub const TIMELINE_MIN_THUMB_COUNT: u64 = 3
+/// Maximum number of sampled thumbnails.
+pub const TIMELINE_MAX_THUMB_COUNT: u64 = 24
+/// Extended attribute key storing persisted timeline edits on the MP4 file.
+pub const TIMELINE_EDITS_XATTR_NAME: str = "com.rselbach.reel.edits"
+/// Current persisted edit JSON schema version.
+pub const TIMELINE_EDITS_SCHEMA_VERSION: u64 = 1
+/// Maximum duration drift tolerated between stored xattr and actual source asset.
+pub const TIMELINE_DURATION_TOLERANCE_S: f64 = 0.05
+/// Coalescing window (seconds) for rapid single-zoom focus or settings adjustments.
+pub const TIMELINE_COALESCING_WINDOW_S: f64 = 1.0
+
+/// A contiguous retained source-time span `[start_s, end_s]`.
+@derive(Copy, Eq, Show)
+pub struct KeptRange {
+    pub start_s: f64,
+    pub end_s: f64,
+}
+
+pub fn KeptRange.duration_s(r: KeptRange) -> f64 {
+    r.end_s - r.start_s
+}
+
+/// Which outer edge of the kept footage is being trimmed.
+@derive(Copy, Eq, Show)
+pub enum TrimEdge {
+    Start,
+    End,
+}
+
+/// A single ordered clip partitioning the source timeline.
+@derive(Copy, Eq, Show)
+pub struct TimelineClip {
+    pub id: u64,
+    pub start_s: f64,
+    pub end_s: f64,
+    pub deleted: bool,
+}
+
+pub fn TimelineClip.duration_s(c: TimelineClip) -> f64 {
+    c.end_s - c.start_s
+}
+
+/// Current timeline selection state.
+@derive(Copy, Eq, Show)
+pub enum TimelineSelection {
+    None,
+    Clip(u64),
+    ZoomScene(u64),
+}
+
+pub fn TimelineSelection.validated(sel: TimelineSelection, edit: TimelineEdit) -> TimelineSelection {
+    match sel {
+        .None => .None,
+        .Clip(id) => match edit.clip(id) {
+            .Some(_) => .Clip(id),
+            .None => .None,
+        },
+        .ZoomScene(id) => match edit.zoom_scene(id) {
+            .Some(_) => .ZoomScene(id),
+            .None => .None,
+        },
+    }
+}
+
+/// The complete non-destructive edit state for a recording: ordered clips + zoom scenes.
+@derive(Show)
+pub struct TimelineEdit {
+    pub source_duration_s: f64,
+    pub clips: Vec<TimelineClip>,
+    pub zoom_scenes: Vec<ZoomScene>,
+    priv next_clip_id: u64,
+    priv next_zoom_id: u64,
+}
+
+impl std.Eq for TimelineEdit {
+    fn eq(a: TimelineEdit, b: TimelineEdit) -> bool {
+        a.source_duration_s == b.source_duration_s
+            && a.clips == b.clips
+            && a.zoom_scenes == b.zoom_scenes
+    }
+}
+
+pub fn TimelineEdit.new(source_duration_s: f64) -> Option<TimelineEdit> {
+    TimelineEdit.with_initial_clip_id(source_duration_s, 1u64)
+}
+
+pub fn TimelineEdit.with_initial_clip_id(
+    source_duration_s: f64,
+    initial_clip_id: u64,
+) -> Option<TimelineEdit> {
+    if !std.f64.is_finite(source_duration_s) || source_duration_s <= 0.0 {
+        return .None
+    }
+    let clips = Vec.with_capacity<TimelineClip>(1u64)
+    clips.push(TimelineClip {
+        id: initial_clip_id,
+        start_s: 0.0,
+        end_s: source_duration_s,
+        deleted: false,
+    })
+    let next_cid = if initial_clip_id < std.u64.MAX { initial_clip_id + 1u64 } else { 1u64 }
+    .Some(TimelineEdit {
+        source_duration_s,
+        clips,
+        zoom_scenes: Vec.new<ZoomScene>(),
+        next_clip_id: next_cid,
+        next_zoom_id: 1u64,
+    })
+}
+
+priv fn alloc_clip_id(mut edit: TimelineEdit) -> u64 {
+    let id = edit.next_clip_id
+    edit.next_clip_id = edit.next_clip_id + 1u64
+    while edit.clip(id) is .Some(_) {
+        id = edit.next_clip_id
+        edit.next_clip_id = edit.next_clip_id + 1u64
+    }
+    id
+}
+
+priv fn alloc_zoom_id(mut edit: TimelineEdit) -> u64 {
+    let id = edit.next_zoom_id
+    edit.next_zoom_id = edit.next_zoom_id + 1u64
+    while edit.zoom_scene(id) is .Some(_) {
+        id = edit.next_zoom_id
+        edit.next_zoom_id = edit.next_zoom_id + 1u64
+    }
+    id
+}
+
+/// Coalesces adjacent non-deleted clips into contiguous `KeptRange`s.
+pub fn TimelineEdit.kept_ranges(edit: TimelineEdit) -> Vec<KeptRange> {
+    let ranges = Vec.new<KeptRange>()
+    for clip in edit.clips {
+        if clip.deleted {
+            continue
+        }
+        let n = ranges.len()
+        if n > 0u64 && ranges[n - 1u64].end_s == clip.start_s {
+            let prev_start = ranges[n - 1u64].start_s
+            let _ = ranges.try_pop()
+            ranges.push(KeptRange { start_s: prev_start, end_s: clip.end_s })
+        } else {
+            ranges.push(KeptRange { start_s: clip.start_s, end_s: clip.end_s })
+        }
+    }
+    ranges
+}
+
+pub fn TimelineEdit.deleted_clips(edit: TimelineEdit) -> Vec<TimelineClip> {
+    let out = Vec.new<TimelineClip>()
+    for clip in edit.clips {
+        if clip.deleted {
+            out.push(clip)
+        }
+    }
+    out
+}
+
+pub fn TimelineEdit.edited_duration_s(edit: TimelineEdit) -> f64 {
+    let total = 0.0
+    for r in edit.kept_ranges() {
+        total = total + r.duration_s()
+    }
+    total
+}
+
+pub fn TimelineEdit.first_kept_time_s(edit: TimelineEdit) -> Option<f64> {
+    let ranges = edit.kept_ranges()
+    if ranges.is_empty() {
+        .None
+    } else {
+        .Some(ranges[0u64].start_s)
+    }
+}
+
+pub fn TimelineEdit.last_kept_time_s(edit: TimelineEdit) -> Option<f64> {
+    let ranges = edit.kept_ranges()
+    if ranges.is_empty() {
+        .None
+    } else {
+        .Some(ranges[ranges.len() - 1u64].end_s)
+    }
+}
+
+/// True when any footage is deleted or any zoom scene exists; splits alone are not meaningful changes.
+pub fn TimelineEdit.has_meaningful_changes(edit: TimelineEdit) -> bool {
+    for c in edit.clips {
+        if c.deleted {
+            return true
+        }
+    }
+    !edit.zoom_scenes.is_empty()
+}
+
+pub fn TimelineEdit.clip(edit: TimelineEdit, id: u64) -> Option<TimelineClip> {
+    for c in edit.clips {
+        if c.id == id {
+            return .Some(c)
+        }
+    }
+    .None
+}
+
+pub fn TimelineEdit.clip_id_at(edit: TimelineEdit, time_s: f64) -> Option<u64> {
+    if !std.f64.is_finite(time_s) || time_s < 0.0 || time_s > edit.source_duration_s {
+        return .None
+    }
+    let n = edit.clips.len()
+    for i in 0u64..n {
+        let clip = edit.clips[i]
+        let is_final = i + 1u64 == n && time_s == clip.end_s
+        if time_s >= clip.start_s && (time_s < clip.end_s || is_final) {
+            return .Some(clip.id)
+        }
+    }
+    .None
+}
+
+pub fn TimelineEdit.can_split(edit: TimelineEdit, time_s: f64) -> bool {
+    let .Some(id) = edit.clip_id_at(time_s) else { return false }
+    let .Some(clip) = edit.clip(id) else { return false }
+    if clip.deleted {
+        return false
+    }
+    (time_s - clip.start_s) >= TIMELINE_MIN_CLIP_DURATION_S
+        && (clip.end_s - time_s) >= TIMELINE_MIN_CLIP_DURATION_S
+}
+
+pub fn TimelineEdit.split_clip(mut edit: TimelineEdit, time_s: f64) -> Option<u64> {
+    if !edit.can_split(time_s) {
+        return .None
+    }
+    let rid = alloc_clip_id(mut edit)
+    edit.split_clip_with_id(time_s, rid)
+}
+
+pub fn TimelineEdit.split_clip_with_id(
+    mut edit: TimelineEdit,
+    time_s: f64,
+    right_clip_id: u64,
+) -> Option<u64> {
+    if !edit.can_split(time_s) {
+        return .None
+    }
+    let .Some(target_id) = edit.clip_id_at(time_s) else { return .None }
+    let next_clips = Vec.with_capacity<TimelineClip>(edit.clips.len() + 1u64)
+    for clip in edit.clips {
+        if clip.id == target_id {
+            next_clips.push(TimelineClip {
+                id: clip.id,
+                start_s: clip.start_s,
+                end_s: time_s,
+                deleted: false,
+            })
+            next_clips.push(TimelineClip {
+                id: right_clip_id,
+                start_s: time_s,
+                end_s: clip.end_s,
+                deleted: false,
+            })
+        } else {
+            next_clips.push(clip)
+        }
+    }
+    edit.clips = next_clips
+    if right_clip_id >= edit.next_clip_id && right_clip_id < std.u64.MAX {
+        edit.next_clip_id = right_clip_id + 1u64
+    }
+    .Some(right_clip_id)
+}
+
+/// On a second split inside a trailing clip, selects the newly isolated middle clip
+/// so the user can press Delete immediately.
+pub fn TimelineEdit.preferred_clip_selection_after_split(
+    edit: TimelineEdit,
+    right_clip_id: u64,
+) -> u64 {
+    let n = edit.clips.len()
+    for i in 0u64..n {
+        if edit.clips[i].id == right_clip_id {
+            if i >= 2u64 && !edit.clips[i - 1u64].deleted {
+                return edit.clips[i - 1u64].id
+            }
+            return right_clip_id
+        }
+    }
+    right_clip_id
+}
+
+priv fn kept_duration_excluding(clips: [TimelineClip], excluded_id: u64) -> f64 {
+    let total = 0.0
+    for c in clips {
+        if !c.deleted && c.id != excluded_id {
+            total = total + c.duration_s()
+        }
+    }
+    total
+}
+
+priv fn kept_duration_of(clips: [TimelineClip]) -> f64 {
+    let total = 0.0
+    for c in clips {
+        if !c.deleted {
+            total = total + c.duration_s()
+        }
+    }
+    total
+}
+
+pub fn TimelineEdit.can_delete_clip(edit: TimelineEdit, id: u64) -> bool {
+    let .Some(clip) = edit.clip(id) else { return false }
+    if clip.deleted {
+        return false
+    }
+    let minimum = std.f64.min(TIMELINE_MIN_DURATION_S, edit.source_duration_s)
+    let remaining = kept_duration_excluding(edit.clips.view_of(), id)
+    remaining + TIMELINE_EPSILON >= minimum
+}
+
+pub fn TimelineEdit.delete_clip(mut edit: TimelineEdit, id: u64) -> bool {
+    if !edit.can_delete_clip(id) {
+        return false
+    }
+    for i in 0u64..edit.clips.len() {
+        if edit.clips[i].id == id {
+            let c = edit.clips[i]
+            let _ = try {
+                edit.clips.set(i, TimelineClip {
+                    id: c.id,
+                    start_s: c.start_s,
+                    end_s: c.end_s,
+                    deleted: true,
+                })?
+            } catch {
+                std.NotFound => {},
+            }
+            return true
+        }
+    }
+    false
+}
+
+pub fn TimelineEdit.restore_clip(mut edit: TimelineEdit, id: u64) -> bool {
+    for i in 0u64..edit.clips.len() {
+        if edit.clips[i].id == id {
+            let c = edit.clips[i]
+            if !c.deleted {
+                return false
+            }
+            let _ = try {
+                edit.clips.set(i, TimelineClip {
+                    id: c.id,
+                    start_s: c.start_s,
+                    end_s: c.end_s,
+                    deleted: false,
+                })?
+            } catch {
+                std.NotFound => {},
+            }
+            return true
+        }
+    }
+    false
+}
+
+/// Farthest source time an edge trim can move while retaining the minimum kept duration.
+pub fn TimelineEdit.trim_limit(edit: TimelineEdit, edge: TrimEdge) -> f64 {
+    let minimum = std.f64.min(TIMELINE_MIN_DURATION_S, edit.source_duration_s)
+    let edited = edit.edited_duration_s()
+    match edge {
+        .Start => {
+            let target = std.f64.max(0.0, edited - minimum)
+            match edit.source_time_for_edited_time(target) {
+                .Some(t) => t,
+                .None => 0.0,
+            }
+        },
+        .End => {
+            let target = std.f64.min(minimum, edited)
+            match edit.source_time_for_edited_time(target) {
+                .Some(t) => t,
+                .None => edit.source_duration_s,
+            }
+        },
+    }
+}
+
+priv fn next_down_f64(x: f64) -> f64 {
+    if !std.f64.is_finite(x) {
+        return x
+    }
+    if x == 0.0 {
+        return -std.f64.from_bits(1u64)
+    }
+    let bits = std.f64.to_bits(x)
+    if x > 0.0 {
+        std.f64.from_bits(bits - 1u64)
+    } else {
+        std.f64.from_bits(bits + 1u64)
+    }
+}
+
+priv fn next_up_f64(x: f64) -> f64 {
+    if !std.f64.is_finite(x) {
+        return x
+    }
+    if x == 0.0 {
+        return std.f64.from_bits(1u64)
+    }
+    let bits = std.f64.to_bits(x)
+    if x > 0.0 {
+        std.f64.from_bits(bits + 1u64)
+    } else {
+        std.f64.from_bits(bits - 1u64)
+    }
+}
+
+priv fn clips_trimming_start(
+    edit: TimelineEdit,
+    time_s: f64,
+    trimmed_clip_id: u64,
+) -> Option<Vec<TimelineClip>> {
+    let first_kept: Option<u64> = .None
+    for i in 0u64..edit.clips.len() {
+        if !edit.clips[i].deleted {
+            first_kept = .Some(i)
+            break
+        }
+    }
+    let .Some(fk_idx) = first_kept else { return .None }
+    let limit = edit.trim_limit(.Start)
+    let cut = std.f64.min(std.f64.max(0.0, time_s), limit)
+    let remaining = Vec.new<TimelineClip>()
+    for i in fk_idx..edit.clips.len() {
+        remaining.push(edit.clips[i])
+    }
+
+    if cut <= remaining[0u64].start_s {
+        if cut < TIMELINE_MIN_CLIP_DURATION_S {
+            cut = 0.0
+        }
+        let first = remaining[0u64]
+        let _ = try {
+            remaining.set(0u64, TimelineClip {
+                id: first.id,
+                start_s: cut,
+                end_s: first.end_s,
+                deleted: false,
+            })?
+        } catch {
+            std.NotFound => {},
+        }
+    } else {
+        let filtered = Vec.new<TimelineClip>()
+        for c in remaining {
+            if c.end_s > cut {
+                filtered.push(c)
+            }
+        }
+        remaining = filtered
+
+        if !remaining.is_empty() && !remaining[0u64].deleted && remaining[0u64].start_s < cut {
+            let clip = remaining[0u64]
+            if cut - clip.start_s < TIMELINE_MIN_CLIP_DURATION_S {
+                cut = clip.start_s
+            } else if clip.end_s - cut < TIMELINE_MIN_CLIP_DURATION_S {
+                let tail = Vec.new<TimelineClip>()
+                for j in 1u64..remaining.len() {
+                    tail.push(remaining[j])
+                }
+                let min_req = std.f64.min(TIMELINE_MIN_DURATION_S, edit.source_duration_s)
+                if kept_duration_of(tail.view_of()) + TIMELINE_EPSILON >= min_req {
+                    cut = clip.end_s
+                    remaining = tail
+                } else {
+                    let clamped_cut = clip.end_s - TIMELINE_MIN_CLIP_DURATION_S
+                    if clip.end_s - clamped_cut < TIMELINE_MIN_CLIP_DURATION_S {
+                        clamped_cut = next_down_f64(clamped_cut)
+                    }
+                    if clamped_cut < TIMELINE_MIN_CLIP_DURATION_S || clamped_cut <= clip.start_s {
+                        cut = clip.start_s
+                    } else {
+                        cut = clamped_cut
+                        let _ = try {
+                            remaining.set(0u64, TimelineClip {
+                                id: clip.id,
+                                start_s: cut,
+                                end_s: clip.end_s,
+                                deleted: false,
+                            })?
+                        } catch {
+                            std.NotFound => {},
+                        }
+                    }
+                }
+            } else {
+                let _ = try {
+                    remaining.set(0u64, TimelineClip {
+                        id: clip.id,
+                        start_s: cut,
+                        end_s: clip.end_s,
+                        deleted: false,
+                    })?
+                } catch {
+                    std.NotFound => {},
+                }
+            }
+        }
+
+        let drop_n = 0u64
+        while drop_n < remaining.len() && remaining[drop_n].deleted {
+            cut = remaining[drop_n].end_s
+            drop_n = drop_n + 1u64
+        }
+        if drop_n > 0u64 {
+            remaining.drop_front(drop_n)
+        }
+    }
+
+    if remaining.is_empty() {
+        return .None
+    }
+    if cut <= 0.0 {
+        return .Some(remaining)
+    }
+    let del_id = if edit.clips[0u64].deleted { edit.clips[0u64].id } else { trimmed_clip_id }
+    let out = Vec.with_capacity<TimelineClip>(remaining.len() + 1u64)
+    out.push(TimelineClip { id: del_id, start_s: 0.0, end_s: cut, deleted: true })
+    for c in remaining {
+        out.push(c)
+    }
+    .Some(out)
+}
+
+priv fn clips_trimming_end(
+    edit: TimelineEdit,
+    time_s: f64,
+    trimmed_clip_id: u64,
+) -> Option<Vec<TimelineClip>> {
+    let last_kept: Option<u64> = .None
+    for i in 0u64..edit.clips.len() {
+        if !edit.clips[i].deleted {
+            last_kept = .Some(i)
+        }
+    }
+    let .Some(lk_idx) = last_kept else { return .None }
+    let limit = edit.trim_limit(.End)
+    let cut = std.f64.max(std.f64.min(edit.source_duration_s, time_s), limit)
+    let remaining = Vec.new<TimelineClip>()
+    for i in 0u64..=lk_idx {
+        remaining.push(edit.clips[i])
+    }
+    let last_i = remaining.len() - 1u64
+
+    if cut >= remaining[last_i].end_s {
+        if edit.source_duration_s - cut < TIMELINE_MIN_CLIP_DURATION_S {
+            cut = edit.source_duration_s
+        }
+        let last = remaining[last_i]
+        let _ = try {
+            remaining.set(last_i, TimelineClip {
+                id: last.id,
+                start_s: last.start_s,
+                end_s: cut,
+                deleted: false,
+            })?
+        } catch {
+            std.NotFound => {},
+        }
+    } else {
+        let filtered = Vec.new<TimelineClip>()
+        for c in remaining {
+            if c.start_s < cut {
+                filtered.push(c)
+            }
+        }
+        remaining = filtered
+
+        if !remaining.is_empty() {
+            let li = remaining.len() - 1u64
+            let clip = remaining[li]
+            if !clip.deleted && clip.end_s > cut {
+                if clip.end_s - cut < TIMELINE_MIN_CLIP_DURATION_S {
+                    cut = clip.end_s
+                } else if cut - clip.start_s < TIMELINE_MIN_CLIP_DURATION_S {
+                    let head = Vec.new<TimelineClip>()
+                    for j in 0u64..li {
+                        head.push(remaining[j])
+                    }
+                    let min_req = std.f64.min(TIMELINE_MIN_DURATION_S, edit.source_duration_s)
+                    if kept_duration_of(head.view_of()) + TIMELINE_EPSILON >= min_req {
+                        cut = clip.start_s
+                        remaining = head
+                    } else {
+                        let clamped_cut = clip.start_s + TIMELINE_MIN_CLIP_DURATION_S
+                        if clamped_cut - clip.start_s < TIMELINE_MIN_CLIP_DURATION_S {
+                            clamped_cut = next_up_f64(clamped_cut)
+                        }
+                        if edit.source_duration_s - clamped_cut < TIMELINE_MIN_CLIP_DURATION_S
+                            || clamped_cut >= clip.end_s
+                        {
+                            cut = clip.end_s
+                        } else {
+                            cut = clamped_cut
+                            let _ = try {
+                                remaining.set(li, TimelineClip {
+                                    id: clip.id,
+                                    start_s: clip.start_s,
+                                    end_s: cut,
+                                    deleted: false,
+                                })?
+                            } catch {
+                                std.NotFound => {},
+                            }
+                        }
+                    }
+                } else {
+                    let _ = try {
+                        remaining.set(li, TimelineClip {
+                            id: clip.id,
+                            start_s: clip.start_s,
+                            end_s: cut,
+                            deleted: false,
+                        })?
+                    } catch {
+                        std.NotFound => {},
+                    }
+                }
+            }
+        }
+
+        while !remaining.is_empty() && remaining[remaining.len() - 1u64].deleted {
+            cut = remaining[remaining.len() - 1u64].start_s
+            let _ = remaining.try_pop()
+        }
+    }
+
+    if remaining.is_empty() {
+        return .None
+    }
+    if cut >= edit.source_duration_s {
+        return .Some(remaining)
+    }
+    let orig_last = edit.clips[edit.clips.len() - 1u64]
+    let del_id = if orig_last.deleted { orig_last.id } else { trimmed_clip_id }
+    remaining.push(TimelineClip {
+        id: del_id,
+        start_s: cut,
+        end_s: edit.source_duration_s,
+        deleted: true,
+    })
+    .Some(remaining)
+}
+
+/// Moves one end of the kept footage to `time_s`, storing trimmed footage as a single deleted
+/// clip at that end and restoring footage when dragged back out.
+pub fn TimelineEdit.trim(mut edit: TimelineEdit, edge: TrimEdge, to_s: f64) {
+    let tid = alloc_clip_id(mut edit)
+    edit.trim_with_id(edge, to_s, tid)
+}
+
+pub fn TimelineEdit.trim_with_id(
+    mut edit: TimelineEdit,
+    edge: TrimEdge,
+    to_s: f64,
+    trimmed_clip_id: u64,
+) {
+    if !std.f64.is_finite(to_s) {
+        return
+    }
+    let candidate = match edge {
+        .Start => clips_trimming_start(edit, to_s, trimmed_clip_id),
+        .End => clips_trimming_end(edit, to_s, trimmed_clip_id),
+    }
+    let .Some(new_clips) = candidate else { return }
+    let prev_ranges = edit.kept_ranges()
+    let prev_clips = edit.clips.clone()
+    edit.clips = new_clips
+    if edit.kept_ranges() == prev_ranges {
+        edit.clips = prev_clips
+    } else if trimmed_clip_id >= edit.next_clip_id && trimmed_clip_id < std.u64.MAX {
+        edit.next_clip_id = trimmed_clip_id + 1u64
+    }
+}
+
+/// `I` shortcut: trims the start of the kept recording to `playhead_s`.
+pub fn TimelineEdit.trim_in_to_playhead(mut edit: TimelineEdit, playhead_s: f64) {
+    edit.trim(.Start, playhead_s)
+}
+
+/// `O` shortcut: trims the end of the kept recording to `playhead_s`.
+pub fn TimelineEdit.trim_out_to_playhead(mut edit: TimelineEdit, playhead_s: f64) {
+    edit.trim(.End, playhead_s)
+}
+
+/// Returns an unedited copy with the same `source_duration_s`.
+pub fn TimelineEdit.reverted_to_original(edit: TimelineEdit) -> TimelineEdit {
+    match TimelineEdit.new(edit.source_duration_s) {
+        .Some(fresh) => fresh,
+        .None => edit.clone(),
+    }
+}
+
+// --- Zoom scene methods on TimelineEdit ---
+
+pub fn TimelineEdit.zoom_scene(edit: TimelineEdit, id: u64) -> Option<ZoomScene> {
+    for s in edit.zoom_scenes {
+        if s.id == id {
+            return .Some(s)
+        }
+    }
+    .None
+}
+
+pub fn TimelineEdit.zoom_scene_at(edit: TimelineEdit, source_time_s: f64) -> Option<ZoomScene> {
+    if !std.f64.is_finite(source_time_s) {
+        return .None
+    }
+    for s in edit.zoom_scenes {
+        if source_time_s >= s.start_s && source_time_s < s.end_s {
+            return .Some(s)
+        }
+    }
+    .None
+}
+
+pub fn TimelineEdit.available_zoom_span(edit: TimelineEdit, at_s: f64) -> Option<(f64, f64)> {
+    zoom_available_span(edit.zoom_scenes.view_of(), at_s, edit.source_duration_s)
+}
+
+pub fn TimelineEdit.add_zoom_scene(
+    mut edit: TimelineEdit,
+    start_s: f64,
+    end_s: f64,
+    focal: UnitPoint2D,
+    settings: ZoomSettings,
+) -> u64 fails { ZoomEditError } {
+    let zid = alloc_zoom_id(mut edit)
+    edit.add_zoom_scene_with_id(zid, start_s, end_s, focal, settings)?
+}
+
+pub fn TimelineEdit.add_zoom_scene_with_id(
+    mut edit: TimelineEdit,
+    id: u64,
+    start_s: f64,
+    end_s: f64,
+    focal: UnitPoint2D,
+    settings: ZoomSettings,
+) -> u64 fails { ZoomEditError } {
+    if edit.zoom_scene(id) is .Some(_) {
+        fail .DuplicateId
+    }
+    zoom_validate_span(edit.zoom_scenes.view_of(), start_s, end_s, edit.source_duration_s, .None)?
+    let scene = ZoomScene.new(id, start_s, end_s, focal, settings)
+    edit.zoom_scenes.push(scene)
+    edit.zoom_scenes.sort_by { (a: ZoomScene, b: ZoomScene) -> std.Ordering =>
+        if a.start_s < b.start_s {
+            .Less
+        } else if a.start_s > b.start_s {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    if id >= edit.next_zoom_id && id < std.u64.MAX {
+        edit.next_zoom_id = id + 1u64
+    }
+    id
+}
+
+pub fn TimelineEdit.set_zoom_focal_point(
+    mut edit: TimelineEdit,
+    id: u64,
+    focal: UnitPoint2D,
+) fails { ZoomEditError } {
+    let clamped = UnitPoint2D.clamped(focal.x, focal.y)
+    for i in 0u64..edit.zoom_scenes.len() {
+        if edit.zoom_scenes[i].id == id {
+            let s = edit.zoom_scenes[i]
+            let _ = try {
+                edit.zoom_scenes.set(i, ZoomScene {
+                    id: s.id,
+                    start_s: s.start_s,
+                    end_s: s.end_s,
+                    scale: s.scale,
+                    focus_x: clamped.x,
+                    focus_y: clamped.y,
+                    speed: s.speed,
+                })?
+            } catch {
+                std.NotFound => {},
+            }
+            return
+        }
+    }
+    fail .SceneNotFound
+}
+
+pub fn TimelineEdit.set_zoom_settings(
+    mut edit: TimelineEdit,
+    id: u64,
+    settings: ZoomSettings,
+) fails { ZoomEditError } {
+    let clamped = ZoomSettings.clamp_scale(settings.scale)
+    for i in 0u64..edit.zoom_scenes.len() {
+        if edit.zoom_scenes[i].id == id {
+            let s = edit.zoom_scenes[i]
+            let _ = try {
+                edit.zoom_scenes.set(i, ZoomScene {
+                    id: s.id,
+                    start_s: s.start_s,
+                    end_s: s.end_s,
+                    scale: clamped,
+                    focus_x: s.focus_x,
+                    focus_y: s.focus_y,
+                    speed: settings.speed,
+                })?
+            } catch {
+                std.NotFound => {},
+            }
+            return
+        }
+    }
+    fail .SceneNotFound
+}
+
+pub fn TimelineEdit.zoom_scene_resize_bounds(edit: TimelineEdit, id: u64) -> Option<(f64, f64)> {
+    zoom_resize_bounds(edit.zoom_scenes.view_of(), id, edit.source_duration_s)
+}
+
+pub fn TimelineEdit.resize_zoom_scene(
+    mut edit: TimelineEdit,
+    id: u64,
+    start_s: f64,
+    end_s: f64,
+) fails { ZoomEditError } {
+    let idx: Option<u64> = .None
+    for i in 0u64..edit.zoom_scenes.len() {
+        if edit.zoom_scenes[i].id == id {
+            idx = .Some(i)
+            break
+        }
+    }
+    let .Some(i) = idx else { fail .SceneNotFound }
+    zoom_validate_span(edit.zoom_scenes.view_of(), start_s, end_s, edit.source_duration_s, .Some(id))?
+    let s = edit.zoom_scenes[i]
+    let _ = try {
+        edit.zoom_scenes.set(i, ZoomScene {
+            id: s.id,
+            start_s,
+            end_s,
+            scale: s.scale,
+            focus_x: s.focus_x,
+            focus_y: s.focus_y,
+            speed: s.speed,
+        })?
+    } catch {
+        std.NotFound => {},
+    }
+    edit.zoom_scenes.sort_by { (a: ZoomScene, b: ZoomScene) -> std.Ordering =>
+        if a.start_s < b.start_s {
+            .Less
+        } else if a.start_s > b.start_s {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+}
+
+pub fn TimelineEdit.clamped_moved_zoom_span(
+    edit: TimelineEdit,
+    id: u64,
+    offset_s: f64,
+) -> Option<(f64, f64)> {
+    zoom_clamped_move_span(edit.zoom_scenes.view_of(), id, offset_s, edit.source_duration_s)
+}
+
+pub fn TimelineEdit.move_zoom_scene(mut edit: TimelineEdit, id: u64, offset_s: f64) -> bool {
+    let .Some(span) = edit.clamped_moved_zoom_span(id, offset_s) else { return false }
+    try {
+        edit.resize_zoom_scene(id, span.0, span.1)?
+        true
+    } catch {
+        ZoomEditError.DuplicateId
+        | ZoomEditError.InvalidSpan
+        | ZoomEditError.OverlapsExistingScene
+        | ZoomEditError.SceneNotFound => false,
+    }
+}
+
+pub fn TimelineEdit.remove_zoom_scene(mut edit: TimelineEdit, id: u64) -> bool {
+    let before = edit.zoom_scenes.len()
+    let kept = Vec.new<ZoomScene>()
+    for s in edit.zoom_scenes {
+        if s.id != id {
+            kept.push(s)
+        }
+    }
+    edit.zoom_scenes = kept
+    edit.zoom_scenes.len() < before
+}
+
+pub fn TimelineEdit.deleted_clip_overlap(edit: TimelineEdit, scene: ZoomScene) -> ZoomDeletedOverlap {
+    let del = edit.deleted_clips()
+    zoom_deleted_overlap(scene, del.view_of())
+}
+
+pub fn TimelineEdit.zoom_scenes_overlapping_deleted(edit: TimelineEdit) -> Vec<ZoomScene> {
+    let del = edit.deleted_clips()
+    let out = Vec.new<ZoomScene>()
+    for s in edit.zoom_scenes {
+        if zoom_deleted_overlap(s, del.view_of()) != .None {
+            out.push(s)
+        }
+    }
+    out
+}
+
+pub fn TimelineEdit.clean_up_overlapping_zoom_scenes(mut edit: TimelineEdit) {
+    let del = edit.deleted_clips()
+    let kept = edit.kept_ranges()
+    edit.zoom_scenes = zoom_cleanup_overlapping(
+        edit.zoom_scenes.view_of(),
+        del.view_of(),
+        kept.view_of(),
+    )
+}
+
+// --- Source <-> Edited time mapping & playback skipping ---
+
+/// Earliest playable source time at or after `time_s`, skipping deleted clips forward.
+pub fn TimelineEdit.playable_source_time_forward(edit: TimelineEdit, time_s: f64) -> Option<f64> {
+    if !std.f64.is_finite(time_s) {
+        return .None
+    }
+    let clamped = std.f64.min(std.f64.max(0.0, time_s), edit.source_duration_s)
+    let ranges = edit.kept_ranges()
+
+    for c in edit.clips {
+        if c.deleted && clamped >= c.start_s && clamped < c.end_s {
+            for r in ranges {
+                if r.start_s >= c.end_s {
+                    return .Some(r.start_s)
+                }
+            }
+            return .None
+        }
+    }
+
+    for r in ranges {
+        if clamped < r.start_s {
+            return .Some(r.start_s)
+        }
+        if clamped <= r.end_s {
+            return .Some(clamped)
+        }
+    }
+    .None
+}
+
+/// Latest playable source time at or before `time_s`, skipping deleted clips backward.
+pub fn TimelineEdit.playable_source_time_backward(edit: TimelineEdit, time_s: f64) -> Option<f64> {
+    if !std.f64.is_finite(time_s) {
+        return .None
+    }
+    let clamped = std.f64.min(std.f64.max(0.0, time_s), edit.source_duration_s)
+    let ranges = edit.kept_ranges()
+    let n = ranges.len()
+    let idx = n
+    while idx > 0u64 {
+        idx = idx - 1u64
+        let r = ranges[idx]
+        if clamped > r.end_s {
+            return .Some(r.end_s)
+        }
+        if clamped >= r.start_s {
+            return .Some(clamped)
+        }
+    }
+    .None
+}
+
+/// Maps an edited-clock timestamp `[0, edited_duration_s]` back onto source time.
+pub fn TimelineEdit.source_time_for_edited_time(edit: TimelineEdit, edited_s: f64) -> Option<f64> {
+    let edited_dur = edit.edited_duration_s()
+    if !std.f64.is_finite(edited_s) || edited_s < 0.0 || edited_s > edited_dur {
+        return .None
+    }
+    let ranges = edit.kept_ranges()
+    let n = ranges.len()
+    let cursor = 0.0
+    for i in 0u64..n {
+        let r = ranges[i]
+        let next = cursor + r.duration_s()
+        if edited_s < next - 0.000000000001 || i + 1u64 == n {
+            let cand = std.f64.min(r.end_s, std.f64.max(r.start_s, r.start_s + edited_s - cursor))
+            if i + 1u64 < n && cand >= r.end_s {
+                return .Some(ranges[i + 1u64].start_s)
+            }
+            return .Some(cand)
+        }
+        cursor = next
+    }
+    .None
+}
+
+/// Strict source -> edited mapping; returns `.None` if `source_s` lies in deleted footage.
+pub fn TimelineEdit.edited_time_for_source_time(edit: TimelineEdit, source_s: f64) -> Option<f64> {
+    if !std.f64.is_finite(source_s) {
+        return .None
+    }
+    let ranges = edit.kept_ranges()
+    let n = ranges.len()
+    let cursor = 0.0
+    for i in 0u64..n {
+        let r = ranges[i]
+        let is_final = i + 1u64 == n && source_s == r.end_s
+        if source_s >= r.start_s && (source_s < r.end_s || is_final) {
+            return .Some(cursor + source_s - r.start_s)
+        }
+        cursor = cursor + r.duration_s()
+    }
+    .None
+}
+
+/// Total edited time corresponding to `source_s`, snapping deleted spans to the preceding boundary.
+pub fn TimelineEdit.clamped_edited_time_for_source_time(edit: TimelineEdit, source_s: f64) -> f64 {
+    if !std.f64.is_finite(source_s) {
+        return 0.0
+    }
+    let clamped = std.f64.min(std.f64.max(0.0, source_s), edit.source_duration_s)
+    let edited = 0.0
+    for r in edit.kept_ranges() {
+        if clamped < r.start_s {
+            return edited
+        }
+        if clamped <= r.end_s {
+            return edited + clamped - r.start_s
+        }
+        edited = edited + r.duration_s()
+    }
+    edit.edited_duration_s()
+}
+
+/// Steps forward or backward by `delta_s` on the edited clock (for ±5s jumps and frame stepping).
+pub fn TimelineEdit.skip_edited_seconds(
+    edit: TimelineEdit,
+    from_source_s: f64,
+    delta_s: f64,
+) -> Option<f64> {
+    if !std.f64.is_finite(delta_s) {
+        return .None
+    }
+    let cur_edited = edit.clamped_edited_time_for_source_time(from_source_s)
+    let target = std.f64.min(std.f64.max(0.0, cur_edited + delta_s), edit.edited_duration_s())
+    edit.source_time_for_edited_time(target)
+}
+
+/// Steps by `frames` (positive or negative) at `fps` across kept footage.
+pub fn TimelineEdit.step_by_frames(
+    edit: TimelineEdit,
+    from_source_s: f64,
+    frames: i64,
+    fps: f64,
+) -> Option<f64> {
+    if !std.f64.is_finite(fps) || fps <= 0.0 {
+        return .None
+    }
+    let delta_s = frames.to_f64() / fps
+    edit.skip_edited_seconds(from_source_s, delta_s)
+}
+
+/// Result of advancing or rewinding playback over deleted spans.
+@derive(Copy, Eq, Show)
+pub struct PlaybackStepResult {
+    pub source_time_s: f64,
+    pub did_skip_deleted: bool,
+    pub should_pause: bool,
+}
+
+/// Resolves forward playback at `source_s`: skips deleted clips or pauses at last kept frame.
+pub fn playback_step_forward(edit: TimelineEdit, source_s: f64) -> PlaybackStepResult {
+    let last_kept = match edit.last_kept_time_s() {
+        .Some(t) => t,
+        .None => edit.source_duration_s,
+    }
+    if !std.f64.is_finite(source_s) || source_s >= edit.source_duration_s {
+        return PlaybackStepResult {
+            source_time_s: last_kept,
+            did_skip_deleted: false,
+            should_pause: true,
+        }
+    }
+    match edit.playable_source_time_forward(source_s) {
+        .Some(t) => PlaybackStepResult {
+            source_time_s: t,
+            did_skip_deleted: t > source_s + 0.001,
+            should_pause: false,
+        },
+        .None => PlaybackStepResult {
+            source_time_s: last_kept,
+            did_skip_deleted: true,
+            should_pause: true,
+        },
+    }
+}
+
+/// Resolves reverse playback at `source_s`: skips deleted clips backward or pauses at first kept frame.
+pub fn playback_step_backward(edit: TimelineEdit, source_s: f64) -> PlaybackStepResult {
+    let first_kept = match edit.first_kept_time_s() {
+        .Some(t) => t,
+        .None => 0.0,
+    }
+    if !std.f64.is_finite(source_s) || source_s <= first_kept + 0.01 {
+        return PlaybackStepResult {
+            source_time_s: first_kept,
+            did_skip_deleted: false,
+            should_pause: true,
+        }
+    }
+    match edit.playable_source_time_backward(source_s) {
+        .Some(t) => PlaybackStepResult {
+            source_time_s: t,
+            did_skip_deleted: t < source_s - 0.001,
+            should_pause: false,
+        },
+        .None => PlaybackStepResult {
+            source_time_s: first_kept,
+            did_skip_deleted: true,
+            should_pause: true,
+        },
+    }
+}
+
+/// J / K / L playback shuttle state supporting rates: -4x, -2x, -1x, 0, 1x, 2x, 4x.
+@derive(Copy, Eq, Show)
+pub struct ShuttleState {
+    pub rate: i64,
+}
+
+pub fn ShuttleState.paused() -> ShuttleState {
+    ShuttleState { rate: 0i64 }
+}
+
+pub fn ShuttleState.press_j(mut s: ShuttleState) -> i64 {
+    if s.rate == -1i64 {
+        s.rate = -2i64
+    } else if s.rate <= -2i64 {
+        s.rate = -4i64
+    } else {
+        s.rate = -1i64
+    }
+    s.rate
+}
+
+pub fn ShuttleState.press_k(mut s: ShuttleState) -> i64 {
+    s.rate = 0i64
+    0i64
+}
+
+pub fn ShuttleState.press_l(mut s: ShuttleState) -> i64 {
+    if s.rate == 1i64 {
+        s.rate = 2i64
+    } else if s.rate >= 2i64 {
+        s.rate = 4i64
+    } else {
+        s.rate = 1i64
+    }
+    s.rate
+}
+
+pub fn ShuttleState.toggle_space(mut s: ShuttleState) -> i64 {
+    if s.rate == 0i64 {
+        s.rate = 1i64
+    } else {
+        s.rate = 0i64
+    }
+    s.rate
+}
+
+pub fn ShuttleState.is_playing(s: ShuttleState) -> bool {
+    s.rate != 0i64
+}
+
+pub fn ShuttleState.is_reverse(s: ShuttleState) -> bool {
+    s.rate < 0i64
+}
+
+pub fn ShuttleState.rate_f64(s: ShuttleState) -> f64 {
+    s.rate.to_f64()
+}
+
+// --- Compressed deleted-span timeline scale (1x..8x magnification) ---
+
+@derive(Copy, Eq, Show)
+pub struct TimelineScaleSegment {
+    pub clip_id: u64,
+    pub start_s: f64,
+    pub end_s: f64,
+    pub deleted: bool,
+    pub x: f64,
+    pub width: f64,
+}
+
+/// Maps source timestamps to horizontal points across the timeline strip.
+/// Deleted clips receive 25% of their proportional share (minimum 28pt when share permits),
+/// leaving kept footage expanded and readable across 1x-8x magnification.
+@derive(Eq, Show)
+pub struct TimelineScale {
+    pub viewport_width: f64,
+    pub magnification: f64,
+    pub content_width: f64,
+    pub segments: Vec<TimelineScaleSegment>,
+}
+
+pub fn TimelineScale.clamp_magnification(mag: f64) -> f64 {
+    if !std.f64.is_finite(mag) {
+        return TIMELINE_MIN_MAGNIFICATION
+    }
+    std.f64.min(TIMELINE_MAX_MAGNIFICATION, std.f64.max(TIMELINE_MIN_MAGNIFICATION, mag))
+}
+
+pub fn TimelineScale.new(
+    edit: TimelineEdit,
+    viewport_width: f64,
+    magnification: f64,
+) -> TimelineScale {
+    let vw = if std.f64.is_finite(viewport_width) {
+        std.f64.max(1.0, viewport_width)
+    } else {
+        1.0
+    }
+    let mag = TimelineScale.clamp_magnification(magnification)
+    let width = vw * mag
+    let duration = edit.source_duration_s
+    let deleted_widths = Vec.with_capacity<Option<f64>>(edit.clips.len())
+    let total_deleted_w = 0.0
+    for clip in edit.clips {
+        if clip.deleted {
+            let share = width * (clip.duration_s() / duration)
+            let w = std.f64.min(share, std.f64.max(TIMELINE_MIN_DELETED_WIDTH, share * TIMELINE_DELETED_SHARE))
+            deleted_widths.push(.Some(w))
+            total_deleted_w = total_deleted_w + w
+        } else {
+            deleted_widths.push(.None)
+        }
+    }
+
+    let kept_width = std.f64.max(0.0, width - total_deleted_w)
+    let kept_duration = edit.edited_duration_s()
+    let segments = Vec.with_capacity<TimelineScaleSegment>(edit.clips.len())
+    let x = 0.0
+    for i in 0u64..edit.clips.len() {
+        let clip = edit.clips[i]
+        let seg_w = match deleted_widths[i] {
+            .Some(dw) => dw,
+            .None => if kept_duration > 0.0 {
+                kept_width * (clip.duration_s() / kept_duration)
+            } else {
+                0.0
+            },
+        }
+        segments.push(TimelineScaleSegment {
+            clip_id: clip.id,
+            start_s: clip.start_s,
+            end_s: clip.end_s,
+            deleted: clip.deleted,
+            x,
+            width: seg_w,
+        })
+        x = x + seg_w
+    }
+
+    TimelineScale {
+        viewport_width: vw,
+        magnification: mag,
+        content_width: width,
+        segments,
+    }
+}
+
+pub fn TimelineScale.time_to_x(scale: TimelineScale, time_s: f64) -> f64 {
+    if !std.f64.is_finite(time_s) || scale.segments.is_empty() {
+        return 0.0
+    }
+    let first = scale.segments[0u64]
+    let last = scale.segments[scale.segments.len() - 1u64]
+    if time_s <= first.start_s {
+        return 0.0
+    }
+    if time_s >= last.end_s {
+        return scale.content_width
+    }
+    let seg = last
+    for s in scale.segments {
+        if time_s < s.end_s {
+            seg = s
+            break
+        }
+    }
+    let dur = seg.end_s - seg.start_s
+    if dur <= 0.0 {
+        return seg.x
+    }
+    let progress = (time_s - seg.start_s) / dur
+    seg.x + seg.width * progress
+}
+
+pub fn TimelineScale.x_to_time(scale: TimelineScale, x: f64) -> f64 {
+    if !std.f64.is_finite(x) || scale.segments.is_empty() {
+        return 0.0
+    }
+    let first = scale.segments[0u64]
+    let last = scale.segments[scale.segments.len() - 1u64]
+    if x <= 0.0 {
+        return first.start_s
+    }
+    if x >= scale.content_width {
+        return last.end_s
+    }
+    let seg = last
+    for s in scale.segments {
+        if x < s.x + s.width {
+            seg = s
+            break
+        }
+    }
+    if seg.width <= 0.0 {
+        return seg.start_s
+    }
+    let progress = std.f64.min(1.0, std.f64.max(0.0, (x - seg.x) / seg.width))
+    seg.start_s + (seg.end_s - seg.start_s) * progress
+}
+
+pub fn TimelineScale.translated_source_time(
+    scale: TimelineScale,
+    origin_s: f64,
+    dx: f64,
+) -> f64 {
+    if !std.f64.is_finite(origin_s) || !std.f64.is_finite(dx) {
+        return 0.0
+    }
+    scale.x_to_time(scale.time_to_x(origin_s) + dx)
+}
+
+pub fn TimelineScale.span_width(scale: TimelineScale, start_s: f64, end_s: f64) -> f64 {
+    std.f64.max(0.0, scale.time_to_x(end_s) - scale.time_to_x(start_s))
+}
+
+/// Snaps `time_s` to the closest candidate within `threshold_pt` horizontal points.
+pub fn timeline_snapped_time(
+    time_s: f64,
+    candidates: [f64],
+    scale: TimelineScale,
+    threshold_pt: f64,
+) -> f64 {
+    if !std.f64.is_finite(time_s) || !std.f64.is_finite(threshold_pt) || threshold_pt <= 0.0 {
+        return time_s
+    }
+    let pos = scale.time_to_x(time_s)
+    let best_time = time_s
+    let best_dist = threshold_pt
+    for cand in candidates {
+        if !std.f64.is_finite(cand) {
+            continue
+        }
+        let dist = std.f64.abs(scale.time_to_x(cand) - pos)
+        if dist < best_dist {
+            best_dist = dist
+            best_time = cand
+        }
+    }
+    best_time
+}
+
+/// Picks a clean ruler tick interval in seconds for `duration_s` across `width` points.
+pub fn timeline_ruler_tick_interval(duration_s: f64, width: f64) -> f64 {
+    if !std.f64.is_finite(duration_s)
+        || duration_s <= 0.0
+        || !std.f64.is_finite(width)
+        || width <= 0.0
+    {
+        return 1.0
+    }
+    let target_count = std.f64.max(2.0, width / 80.0)
+    let rough = duration_s / target_count
+    let steps = [0.25f64, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0]
+    for st in steps {
+        if st >= rough {
+            return st
+        }
+    }
+    600.0
+}
+
+priv fn two_digit(n: u64) -> str {
+    if n < 10u64 { "0${n}" } else { "${n}" }
+}
+
+/// Formats timeline time as `M:SS.d` or `M:SS.dd`.
+pub fn format_timeline_time(seconds: f64, show_hundredths: bool) -> str {
+    if !std.f64.is_finite(seconds) {
+        return if show_hundredths { "0:00.00" } else { "0:00.0" }
+    }
+    let clamped = std.f64.max(0.0, seconds)
+    if show_hundredths {
+        let hundredths = std.f64.floor(clamped * 100.0 + TIMELINE_EPSILON).to_u64()
+        let mins = hundredths / 6000u64
+        let secs = (hundredths / 100u64) % 60u64
+        let frac = hundredths % 100u64
+        let ss = two_digit(secs)
+        let ff = two_digit(frac)
+        return "${mins}:${ss}.${ff}"
+    }
+    let tenths = std.f64.floor(clamped * 10.0 + TIMELINE_EPSILON).to_u64()
+    let mins = tenths / 600u64
+    let secs = (tenths / 10u64) % 60u64
+    let frac = tenths % 10u64
+    let ss = two_digit(secs)
+    "${mins}:${ss}.${frac}"
+}
+
+// --- Per-clip thumbnail sampling plan ---
+
+pub fn thumbnail_count_for_width(width: f64) -> u64 {
+    if !std.f64.is_finite(width) || width <= 0.0 {
+        return TIMELINE_MIN_THUMB_COUNT
+    }
+    let raw = std.f64.ceil(width / TIMELINE_PREFERRED_THUMB_WIDTH).to_u64()
+    if raw < TIMELINE_MIN_THUMB_COUNT {
+        TIMELINE_MIN_THUMB_COUNT
+    } else if raw > TIMELINE_MAX_THUMB_COUNT {
+        TIMELINE_MAX_THUMB_COUNT
+    } else {
+        raw
+    }
+}
+
+pub fn thumbnail_sample_times(duration_s: f64, count: u64) -> Vec<f64> {
+    let times = Vec.new<f64>()
+    if !std.f64.is_finite(duration_s) || duration_s <= 0.0 || count == 0u64 {
+        return times
+    }
+    let denom = count.to_f64()
+    for i in 0u64..count {
+        times.push(duration_s * (i.to_f64() + 0.5) / denom)
+    }
+    times
+}
+
+@derive(Copy, Eq, Show)
+pub struct ThumbnailCell {
+    pub clip_id: u64,
+    pub cell_index: u64,
+    pub sample_index: u64,
+    pub timestamp_s: f64,
+}
+
+@derive(Eq, Show)
+pub struct ThumbnailPlan {
+    pub sample_times_s: Vec<f64>,
+    pub cells: Vec<ThumbnailCell>,
+}
+
+/// Generates a per-clip filmstrip thumbnail plan aligned with each segment's displayed width.
+pub fn plan_thumbnails(edit: TimelineEdit, scale: TimelineScale) -> ThumbnailPlan {
+    let sample_count = thumbnail_count_for_width(scale.content_width) * 2u64
+    let samples = thumbnail_sample_times(edit.source_duration_s, sample_count)
+    let cells = Vec.new<ThumbnailCell>()
+    for seg in scale.segments {
+        let cell_count_raw = std.f64.round(seg.width / TIMELINE_PREFERRED_THUMB_WIDTH).to_u64()
+        let cell_count = if cell_count_raw < 1u64 { 1u64 } else { cell_count_raw }
+        let dur = seg.end_s - seg.start_s
+        for c in 0u64..cell_count {
+            let progress = (c.to_f64() + 0.5) / cell_count.to_f64()
+            let t = seg.start_s + dur * progress
+            let idx = if sample_count > 0u64 && edit.source_duration_s > 0.0 {
+                let raw_idx = std.f64.floor((t / edit.source_duration_s) * sample_count.to_f64())
+                let clamped = std.f64.max(0.0, raw_idx).to_u64()
+                if clamped >= sample_count { sample_count - 1u64 } else { clamped }
+            } else {
+                0u64
+            }
+            cells.push(ThumbnailCell {
+                clip_id: seg.clip_id,
+                cell_index: c,
+                sample_index: idx,
+                timestamp_s: t,
+            })
+        }
+    }
+    ThumbnailPlan { sample_times_s: samples, cells }
+}
+
+// --- Descriptive undo / redo history with rapid-change coalescing ---
+
+@derive(Copy, Eq, Show)
+priv enum ZoomAdjustmentKind {
+    FocalPoint(u64),
+    Settings(u64),
+}
+
+@derive(Copy, Eq, Show)
+priv struct LastAdjustment {
+    kind: ZoomAdjustmentKind,
+    timestamp_s: f64,
+}
+
+@derive(Show)
+pub struct EditHistoryEntry {
+    pub edit: TimelineEdit,
+    pub action_name: str,
+}
+
+/// Descriptive undo/redo stack with rapid single-zoom change coalescing and undoable revert-all.
+@derive(Show)
+pub struct EditHistory {
+    priv undo_stack: Vec<EditHistoryEntry>,
+    priv redo_stack: Vec<EditHistoryEntry>,
+    priv last_adjustment: Option<LastAdjustment>,
+}
+
+pub fn EditHistory.new() -> EditHistory {
+    EditHistory {
+        undo_stack: Vec.new<EditHistoryEntry>(),
+        redo_stack: Vec.new<EditHistoryEntry>(),
+        last_adjustment: .None,
+    }
+}
+
+pub fn EditHistory.can_undo(h: EditHistory) -> bool {
+    !h.undo_stack.is_empty()
+}
+
+pub fn EditHistory.can_redo(h: EditHistory) -> bool {
+    !h.redo_stack.is_empty()
+}
+
+pub fn EditHistory.undo_count(h: EditHistory) -> u64 {
+    h.undo_stack.len()
+}
+
+pub fn EditHistory.redo_count(h: EditHistory) -> u64 {
+    h.redo_stack.len()
+}
+
+pub fn EditHistory.undo_action_name(h: EditHistory) -> Option<str> {
+    if h.undo_stack.is_empty() {
+        .None
+    } else {
+        .Some(h.undo_stack[h.undo_stack.len() - 1u64].action_name.clone())
+    }
+}
+
+pub fn EditHistory.redo_action_name(h: EditHistory) -> Option<str> {
+    if h.redo_stack.is_empty() {
+        .None
+    } else {
+        .Some(h.redo_stack[h.redo_stack.len() - 1u64].action_name.clone())
+    }
+}
+
+priv fn detect_single_zoom_adjustment(
+    previous: TimelineEdit,
+    current: TimelineEdit,
+) -> Option<ZoomAdjustmentKind> {
+    if previous.clips != current.clips {
+        return .None
+    }
+    if previous.zoom_scenes.len() != current.zoom_scenes.len() {
+        return .None
+    }
+    let changed_idx: Option<u64> = .None
+    let changed_count = 0u64
+    for i in 0u64..previous.zoom_scenes.len() {
+        let a = previous.zoom_scenes[i]
+        let b = current.zoom_scenes[i]
+        if a.id != b.id {
+            return .None
+        }
+        if a != b {
+            changed_idx = .Some(i)
+            changed_count = changed_count + 1u64
+        }
+    }
+    if changed_count != 1u64 {
+        return .None
+    }
+    let .Some(i) = changed_idx else { return .None }
+    let before = previous.zoom_scenes[i]
+    let after = current.zoom_scenes[i]
+    if before.start_s != after.start_s || before.end_s != after.end_s {
+        return .None
+    }
+    let same_settings = before.scale == after.scale && before.speed == after.speed
+    let same_focal = before.focus_x == after.focus_x && before.focus_y == after.focus_y
+    if same_settings && !same_focal {
+        .Some(.FocalPoint(after.id))
+    } else if same_focal && !same_settings {
+        .Some(.Settings(after.id))
+    } else {
+        .None
+    }
+}
+
+/// True when two edits differ only in focal point or settings of existing zoom scenes
+/// (used to debounce xattr writes during continuous slider/focus drags).
+pub fn should_debounce_edit_save(previous: TimelineEdit, current: TimelineEdit) -> bool {
+    if previous.clips != current.clips || previous.zoom_scenes.len() != current.zoom_scenes.len() {
+        return false
+    }
+    for i in 0u64..previous.zoom_scenes.len() {
+        let a = previous.zoom_scenes[i]
+        let b = current.zoom_scenes[i]
+        if a.id != b.id || a.start_s != b.start_s || a.end_s != b.end_s {
+            return false
+        }
+    }
+    true
+}
+
+/// Infers a descriptive human-readable undo label for a timeline transition.
+pub fn describe_timeline_change(previous: TimelineEdit, current: TimelineEdit) -> str {
+    let prev_del = previous.deleted_clips().len()
+    let cur_del = current.deleted_clips().len()
+    if !current.has_meaningful_changes()
+        && current.clips.len() == 1u64
+        && previous.has_meaningful_changes()
+        && (prev_del > 1u64
+            || (prev_del > 0u64 && !previous.zoom_scenes.is_empty())
+            || previous.zoom_scenes.len() > 1u64)
+    {
+        return "Revert to Original"
+    }
+
+    if previous.clips == current.clips {
+        if current.zoom_scenes.len() > previous.zoom_scenes.len() {
+            return "Add Zoom"
+        }
+        if current.zoom_scenes.len() < previous.zoom_scenes.len() {
+            return if current.zoom_scenes.is_empty() && previous.zoom_scenes.len() > 1u64 {
+                "Clean Up Zooms"
+            } else {
+                "Delete Zoom"
+            }
+        }
+        let changed_idx: Option<u64> = .None
+        let changed_count = 0u64
+        for i in 0u64..previous.zoom_scenes.len() {
+            if previous.zoom_scenes[i] != current.zoom_scenes[i] {
+                changed_idx = .Some(i)
+                changed_count = changed_count + 1u64
+            }
+        }
+        if changed_count == 1u64 {
+            if changed_idx is .Some(i) {
+                let before = previous.zoom_scenes[i]
+                let after = current.zoom_scenes[i]
+                if before.start_s != after.start_s || before.end_s != after.end_s {
+                    if std.f64.abs(before.duration_s() - after.duration_s()) < 0.000001 {
+                        return "Move Zoom"
+                    }
+                    return "Resize Zoom"
+                }
+                if before.focus_x != after.focus_x || before.focus_y != after.focus_y {
+                    return "Aim Zoom"
+                }
+                if before.scale != after.scale || before.speed != after.speed {
+                    return "Zoom Settings"
+                }
+            }
+        }
+        return "Edit Zoom"
+    }
+
+    if previous.zoom_scenes != current.zoom_scenes {
+        return "Revert to Original"
+    }
+
+    if current.clips.len() == previous.clips.len() + 1u64 && prev_del == cur_del {
+        return "Split Clip"
+    }
+    if current.clips.len() == previous.clips.len() {
+        let newly_deleted = 0u64
+        let newly_restored = 0u64
+        for i in 0u64..previous.clips.len() {
+            if !previous.clips[i].deleted && current.clips[i].deleted {
+                newly_deleted = newly_deleted + 1u64
+            }
+            if previous.clips[i].deleted && !current.clips[i].deleted {
+                newly_restored = newly_restored + 1u64
+            }
+        }
+        if newly_deleted == 1u64 && newly_restored == 0u64 {
+            return "Delete Clip"
+        }
+        if newly_restored == 1u64 && newly_deleted == 0u64 {
+            return "Restore Clip"
+        }
+    }
+    if previous.first_kept_time_s() != current.first_kept_time_s()
+        || previous.last_kept_time_s() != current.last_kept_time_s()
+    {
+        return "Trim"
+    }
+    "Timeline Edit"
+}
+
+/// Records an edit transition at `timestamp_s`, coalescing rapid same-scene zoom focus/settings edits.
+pub fn EditHistory.record(
+    mut h: EditHistory,
+    previous: TimelineEdit,
+    current: TimelineEdit,
+    action_name: Option<str>,
+    timestamp_s: f64,
+) {
+    if previous == current {
+        return
+    }
+    h.redo_stack.clear()
+    let adj = detect_single_zoom_adjustment(previous, current)
+    match (adj, h.last_adjustment) {
+        (.Some(cur_kind), .Some(last)) => {
+            if cur_kind == last.kind && (timestamp_s - last.timestamp_s) < TIMELINE_COALESCING_WINDOW_S {
+                let n = h.undo_stack.len()
+                if n > 0u64 && h.undo_stack[n - 1u64].edit == current {
+                    let _ = h.undo_stack.try_pop()
+                    h.last_adjustment = .None
+                } else {
+                    h.last_adjustment = .Some(LastAdjustment { kind: cur_kind, timestamp_s })
+                }
+                return
+            }
+        },
+        _ => {},
+    }
+    h.last_adjustment = match adj {
+        .Some(k) => .Some(LastAdjustment { kind: k, timestamp_s }),
+        .None => .None,
+    }
+    let name = match action_name {
+        .Some(explicit) => explicit.clone(),
+        .None => describe_timeline_change(previous, current),
+    }
+    h.undo_stack.push(EditHistoryEntry { edit: previous.clone(), action_name: name })
+}
+
+/// Records an undoable revert-to-original step and returns the fresh unedited timeline.
+pub fn EditHistory.revert_all(
+    mut h: EditHistory,
+    current: TimelineEdit,
+    timestamp_s: f64,
+) -> TimelineEdit {
+    let reverted = current.reverted_to_original()
+    if current.has_meaningful_changes() || current.clips.len() > 1u64 {
+        h.record(current, reverted.clone(), .Some("Revert to Original"), timestamp_s)
+    }
+    reverted
+}
+
+pub fn EditHistory.undo(mut h: EditHistory, current: TimelineEdit) -> Option<TimelineEdit> {
+    let .Some(entry) = h.undo_stack.try_pop() else { return .None }
+    h.redo_stack.push(EditHistoryEntry { edit: current.clone(), action_name: entry.action_name })
+    h.last_adjustment = .None
+    .Some(entry.edit)
+}
+
+pub fn EditHistory.redo(mut h: EditHistory, current: TimelineEdit) -> Option<TimelineEdit> {
+    let .Some(entry) = h.redo_stack.try_pop() else { return .None }
+    h.undo_stack.push(EditHistoryEntry { edit: current.clone(), action_name: entry.action_name })
+    h.last_adjustment = .None
+    .Some(entry.edit)
+}
+
+// --- Persistent edit codec (`com.rselbach.reel.edits` xattr JSON schema) ---
+
+@derive(std.Json)
+priv struct StoredClipJson {
+    start: f64,
+    end: f64,
+    isDeleted: bool,
+}
+
+@derive(std.Json)
+priv struct StoredZoomJson {
+    start: f64,
+    end: f64,
+    focalX: f64,
+    focalY: f64,
+    scale: f64,
+    transition: f64,
+}
+
+@derive(std.Json)
+priv struct StoredTimelineEditJson {
+    version: u64,
+    sourceDuration: f64,
+    clips: Vec<StoredClipJson>,
+    zoomScenes: Vec<StoredZoomJson>,
+}
+
+/// Returns true when the extended attribute should be removed instead of written.
+pub fn should_remove_edits_xattr(edit: TimelineEdit) -> bool {
+    !edit.has_meaningful_changes()
+}
+
+/// Encodes a `TimelineEdit` into the `com.rselbach.reel.edits` JSON schema.
+pub fn encode_timeline_edit_json(edit: TimelineEdit) -> str {
+    let clips = Vec.with_capacity<StoredClipJson>(edit.clips.len())
+    for c in edit.clips {
+        clips.push(StoredClipJson {
+            start: c.start_s,
+            end: c.end_s,
+            isDeleted: c.deleted,
+        })
+    }
+    let zooms = Vec.with_capacity<StoredZoomJson>(edit.zoom_scenes.len())
+    for z in edit.zoom_scenes {
+        zooms.push(StoredZoomJson {
+            start: z.start_s,
+            end: z.end_s,
+            focalX: z.focus_x,
+            focalY: z.focus_y,
+            scale: z.scale,
+            transition: z.speed.duration_s(),
+        })
+    }
+    let stored = StoredTimelineEditJson {
+        version: TIMELINE_EDITS_SCHEMA_VERSION,
+        sourceDuration: edit.source_duration_s,
+        clips,
+        zoomScenes: zooms,
+    }
+    std.json.encode(stored)
+}
+
+priv fn validate_stored_clips(clips: [StoredClipJson], source_duration_s: f64) -> bool {
+    if clips.is_empty() {
+        return false
+    }
+    let first = clips[0u64]
+    let last = clips[clips.len() - 1u64]
+    if first.start != 0.0 || std.f64.abs(last.end - source_duration_s) > TIMELINE_EPSILON {
+        return false
+    }
+    let expected_start = 0.0
+    for c in clips {
+        if !std.f64.is_finite(c.start)
+            || !std.f64.is_finite(c.end)
+            || c.start >= c.end
+            || std.f64.abs(c.start - expected_start) > TIMELINE_EPSILON
+        {
+            return false
+        }
+        expected_start = c.end
+    }
+    true
+}
+
+/// Decodes and strictly validates `com.rselbach.reel.edits` JSON by replaying all splits,
+/// deletes, and zoom scenes through `TimelineEdit`'s invariants. Incompatible, wrong-duration,
+/// or out-of-bounds payloads return `.None`.
+pub fn decode_timeline_edit_json(json: str, source_duration_s: f64) -> Option<TimelineEdit> {
+    if !std.f64.is_finite(source_duration_s) || source_duration_s <= 0.0 {
+        return .None
+    }
+    let stored = try {
+        std.json.decode<StoredTimelineEditJson>(json)?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if stored.version != TIMELINE_EDITS_SCHEMA_VERSION
+        || !std.f64.is_finite(stored.sourceDuration)
+        || stored.sourceDuration <= 0.0
+        || std.f64.abs(stored.sourceDuration - source_duration_s) > TIMELINE_DURATION_TOLERANCE_S
+    {
+        return .None
+    }
+    if !validate_stored_clips(stored.clips.view_of(), stored.sourceDuration) {
+        return .None
+    }
+    let .Some(edit) = TimelineEdit.new(source_duration_s) else { return .None }
+
+    for i in 1u64..stored.clips.len() {
+        let split_t = std.f64.min(stored.clips[i].start, source_duration_s)
+        if edit.split_clip(split_t) is .None {
+            return .None
+        }
+    }
+    for c in stored.clips {
+        if c.isDeleted {
+            let start = std.f64.min(c.start, source_duration_s)
+            let .Some(cid) = edit.clip_id_at(start) else { return .None }
+            if !edit.delete_clip(cid) {
+                return .None
+            }
+        }
+    }
+    for z in stored.zoomScenes {
+        if !std.f64.is_finite(z.start)
+            || !std.f64.is_finite(z.end)
+            || z.start < 0.0
+            || z.end > stored.sourceDuration
+        {
+            return .None
+        }
+        let clamped_end = std.f64.min(z.end, source_duration_s)
+        let .Some(focal) = UnitPoint2D.new(z.focalX, z.focalY) else { return .None }
+        let .Some(speed) = ZoomSpeed.from_duration_s(z.transition) else { return .None }
+        let settings = ZoomSettings.new(z.scale, speed)
+        let added = try {
+            let _ = edit.add_zoom_scene(z.start, clamped_end, focal, settings)?
+            true
+        } catch {
+            ZoomEditError.DuplicateId
+            | ZoomEditError.InvalidSpan
+            | ZoomEditError.OverlapsExistingScene
+            | ZoomEditError.SceneNotFound => false,
+        }
+        if !added {
+            return .None
+        }
+    }
+    .Some(edit)
+}

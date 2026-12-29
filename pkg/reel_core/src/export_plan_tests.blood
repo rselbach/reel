@@ -1,0 +1,165 @@
+namespace reel_core
+
+priv fn ep_approx(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+test "export passthrough eligibility requires EditedVideo, single kept range, and no active zooms" {
+    let .Some(edit) = TimelineEdit.new(10.0) else { assert false; return }
+    // Single kept range, no zoom -> passthrough for EditedVideo only
+    assert is_passthrough_eligible(edit, .EditedVideo)
+    assert !is_passthrough_eligible(edit, .Copy1080p)
+    assert !is_passthrough_eligible(edit, .Copy720p)
+    assert !is_passthrough_eligible(edit, .AnimatedGif)
+
+    let .Some(plan) = plan_export(edit, 2560u64, 1440u64, .EditedVideo) else {
+        assert false
+        return
+    }
+    assert plan.can_passthrough
+    assert plan.strategy == .Passthrough
+
+    // Adding an active zoom disables passthrough
+    let with_zoom = edit.clone()
+    let _ = with_zoom.add_zoom_scene(2.0, 4.0, UnitPoint2D.center(), ZoomSettings.standard())?
+    assert !is_passthrough_eligible(with_zoom, .EditedVideo)
+    let .Some(zplan) = plan_export(with_zoom, 2560u64, 1440u64, .EditedVideo) else {
+        assert false
+        return
+    }
+    assert zplan.strategy == .SpliceAndReencode
+
+    // Multiple kept ranges (middle cut) disables passthrough
+    let with_cut = edit.clone()
+    let .Some(mid) = with_cut.split_clip(3.0) else { assert false; return }
+    assert with_cut.split_clip(6.0) is .Some(_)
+    assert with_cut.delete_clip(mid)
+    assert !is_passthrough_eligible(with_cut, .EditedVideo)
+
+    // Zoom solely inside a trimmed-away start clip still allows passthrough on the single kept range
+    let trim_and_hidden_zoom = edit.clone()
+    trim_and_hidden_zoom.trim(.Start, 4.0)
+    let _ = trim_and_hidden_zoom.add_zoom_scene(1.0, 3.0, UnitPoint2D.center(), ZoomSettings.standard())?
+    assert is_passthrough_eligible(trim_and_hidden_zoom, .EditedVideo)
+}
+
+test "export dimension calculator preserves aspect ratio with even video dimensions and no upscaling" {
+    // 4K -> 1080p
+    assert calculate_export_dimensions(3840u64, 2160u64, .Copy1080p)
+        == .Some(ExportDimensions { width: 1920u64, height: 1080u64 })
+    // 4K -> 720p
+    assert calculate_export_dimensions(3840u64, 2160u64, .Copy720p)
+        == .Some(ExportDimensions { width: 1280u64, height: 720u64 })
+    // Odd source gets rounded down to even dimensions
+    let .Some(even) = calculate_export_dimensions(1921u64, 1081u64, .EditedVideo) else {
+        assert false
+        return
+    }
+    assert even.width % 2u64 == 0u64
+    assert even.height % 2u64 == 0u64
+    // Smaller than 720p never upscales
+    assert calculate_export_dimensions(640u64, 360u64, .Copy720p)
+        == .Some(ExportDimensions { width: 640u64, height: 360u64 })
+    // Zero dimensions rejected
+    assert calculate_export_dimensions(0u64, 1080u64, .Copy1080p) is .None
+}
+
+test "gif sampling plan fits 800px, caps at 12fps and 300 frames, and warns above 25s" {
+    // Landscape 1200x600 -> 800x400, Portrait 600x1200 -> 400x800, Small 300x180 -> 300x180
+    assert calculate_export_dimensions(1200u64, 600u64, .AnimatedGif)
+        == .Some(ExportDimensions { width: 800u64, height: 400u64 })
+    assert calculate_export_dimensions(600u64, 1200u64, .AnimatedGif)
+        == .Some(ExportDimensions { width: 400u64, height: 800u64 })
+    assert calculate_export_dimensions(300u64, 180u64, .AnimatedGif)
+        == .Some(ExportDimensions { width: 300u64, height: 180u64 })
+
+    // 20s edit -> 240 frames @ 12fps, no warning
+    let .Some(short_edit) = TimelineEdit.new(20.0) else { assert false; return }
+    let .Some(short_gif) = plan_gif_sampling(short_edit, 1200u64, 600u64) else {
+        assert false
+        return
+    }
+    assert short_gif.frame_times_s.len() == 240u64
+    assert ep_approx(short_gif.effective_fps, 12.0, 0.001)
+    assert short_gif.warning is .None
+    assert short_gif.loops_forever
+
+    // 50s edit -> capped at 300 frames @ 6.0fps with warning
+    let .Some(long_edit) = TimelineEdit.new(50.0) else { assert false; return }
+    let .Some(long_gif) = plan_gif_sampling(long_edit, 1200u64, 600u64) else {
+        assert false
+        return
+    }
+    assert long_gif.frame_times_s.len() == 300u64
+    assert ep_approx(long_gif.effective_fps, 6.0, 0.001)
+    let .Some(warn) = long_gif.warning else { assert false; return }
+    assert warn.contains("6.0 fps")
+}
+
+test "edit cache fingerprint is deterministic, ignores no-op splits, and changes on edits or presets" {
+    let .Some(base) = TimelineEdit.new(12.0) else { assert false; return }
+    let source = "/Users/troy/Movies/Reel/greendale-tour.mp4"
+
+    let fp_base = compute_edit_cache_fingerprint(source, base, .EditedVideo)
+    assert fp_base.hex.len() == 16u64
+    assert !needs_rendered_export_for_delivery(base)
+
+    // Split alone does not change rendered output -> same cache fingerprint
+    let split_only = base.clone()
+    let .Some(mid) = split_only.split_clip(4.0) else { assert false; return }
+    let fp_split = compute_edit_cache_fingerprint(source, split_only, .EditedVideo)
+    assert fp_split == fp_base
+
+    // Deleting a clip changes fingerprint
+    let deleted = split_only.clone()
+    assert deleted.delete_clip(mid)
+    let fp_del = compute_edit_cache_fingerprint(source, deleted, .EditedVideo)
+    assert fp_del != fp_base
+    assert needs_rendered_export_for_delivery(deleted)
+
+    // Different preset changes fingerprint
+    let fp_720 = compute_edit_cache_fingerprint(source, deleted, .Copy720p)
+    assert fp_720 != fp_del
+
+    // Adding a zoom changes fingerprint
+    let zoomed = base.clone()
+    let _ = zoomed.add_zoom_scene(2.0, 4.0, UnitPoint2D.center(), ZoomSettings.standard())?
+    let fp_zoom = compute_edit_cache_fingerprint(source, zoomed, .EditedVideo)
+    assert fp_zoom != fp_base
+}
+
+test "export progress and cancellation state machine enforces monotonicity and guards overlap" {
+    let .Some(edit) = TimelineEdit.new(8.0) else { assert false; return }
+    let st = ExportProgressState.idle()
+    assert st.can_start(edit)
+    assert !st.should_confirm_window_close()
+
+    assert st.start(.PrepareGif, .Some("abed-cache-1"))
+    assert st.is_in_flight()
+    assert st.should_confirm_window_close()
+    // Duplicate start rejected
+    assert !st.start(.ExportFile, .None)
+
+    // Monotonic progress clamped to [0, 1]
+    st.report_progress(0.4)
+    assert ep_approx(st.progress, 0.4, 0.0001)
+    st.report_progress(0.2)
+    assert ep_approx(st.progress, 0.4, 0.0001)
+    st.report_progress(1.5)
+    assert ep_approx(st.progress, 1.0, 0.0001)
+
+    // Cancellation prevents late completion
+    assert st.request_cancel()
+    assert st.status == .Cancelling
+    assert !st.finish_completed("/tmp/greendale-study-group.gif")
+    st.finish_cancelled()
+    assert st.status == .Cancelled
+    assert !st.is_in_flight()
+
+    // Fresh run completes cleanly
+    assert st.start(.ExportFile, .None)
+    assert st.finish_completed("/Users/annie/Movies/Reel/greendale-final.mp4")
+    assert st.status == .Completed
+    assert ep_approx(st.progress, 1.0, 0.0001)
+    assert st.output_path == .Some("/Users/annie/Movies/Reel/greendale-final.mp4")
+}
