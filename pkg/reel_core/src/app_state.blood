@@ -1,0 +1,2951 @@
+namespace reel_core
+
+// ============================================================================
+// Constants & Formatting Helpers
+// ============================================================================
+
+/// Cascade offset (points) applied down and to the right for each new preview window.
+pub const PREVIEW_CASCADE_OFFSET: f64 = 24.0
+
+/// Default width/height (points) used when placing a newly opened preview window.
+pub const DEFAULT_PREVIEW_WINDOW_WIDTH: f64 = 960.0
+pub const DEFAULT_PREVIEW_WINDOW_HEIGHT: f64 = 640.0
+
+/// Maximum label length for menu items before appending an ellipsis.
+pub const MENU_MAX_LABEL_LEN: u64 = 48
+pub const MENU_MAX_ERROR_LEN: u64 = 64
+
+priv fn app_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn app_is_ascii_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+/// Collapses runs of whitespace/newlines into single spaces and truncates with `…`.
+pub fn format_menu_label(raw: str, max_len: u64) -> str {
+    let collapsed = std.bytes.Bytes.with_capacity(raw.len())
+    let in_space = true
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if app_is_ascii_space(b) {
+            if !in_space {
+                collapsed.push_byte(32u8)
+                in_space = true
+            }
+        } else {
+            collapsed.push_byte(b)
+            in_space = false
+        }
+    }
+    let clean_raw = collapsed.to_str() ?? raw.clone()
+    let clean = clean_raw.trim()
+    if max_len <= 1u64 || clean.len() <= max_len {
+        return clean
+    }
+    let limit = max_len - 1u64
+    let prefix = clean[0u64..limit].trim()
+    "${prefix}…"
+}
+
+/// Normalizes a file path for preview deduplication (decodes percent-encoding,
+/// collapses duplicate slashes, trims trailing slash except root `/`).
+pub fn canonicalize_file_path(raw: str) -> str {
+    let decoded = decode_percent_encoded_path(raw.trim())
+    if decoded.is_empty() {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(decoded.len())
+    let prev_slash = false
+    for i in 0u64..decoded.len() {
+        let b = decoded.byte(i)
+        if b == 47u8 {
+            if !prev_slash {
+                out.push_byte(b)
+                prev_slash = true
+            }
+        } else {
+            out.push_byte(b)
+            prev_slash = false
+        }
+    }
+    let collapsed = out.to_str() ?? decoded
+    let end = collapsed.len()
+    while end > 1u64 && collapsed.byte(end - 1u64) == 47u8 {
+        end = end - 1u64
+    }
+    collapsed[0u64..end].clone()
+}
+
+/// Extracts the trailing filename component from a file path.
+pub fn file_name_from_path(path: str) -> str {
+    let clean = canonicalize_file_path(path)
+    if clean.is_empty() || clean == "/" {
+        return "Recording.mp4"
+    }
+    let last_slash: Option<u64> = .None
+    for i in 0u64..clean.len() {
+        if clean.byte(i) == 47u8 {
+            last_slash = .Some(i)
+        }
+    }
+    match last_slash {
+        .Some(pos) => {
+            let tail = clean[(pos + 1u64)..clean.len()].clone()
+            if tail.is_empty() { "Recording.mp4" } else { tail }
+        },
+        .None => clean,
+    }
+}
+
+// ============================================================================
+// 1. Window Identity, Placement, Slot State, Dock & Quit Policies
+// ============================================================================
+
+/// Strongly typed identifier for every window and overlay managed by `ui.app.Runner`.
+@derive(Copy, Eq, Hash, Show)
+pub enum WinId {
+    Welcome,
+    Picker,
+    Settings,
+    About,
+    Countdown,
+    CameraOverlay,
+    RegionOverlay,
+    Preview(u64),
+}
+
+/// Standard windows trigger Dock icon & regular app activation policy.
+/// Floating overlays (`Countdown`, `CameraOverlay`, `RegionOverlay`) do not.
+pub fn WinId.is_standard_window(win: WinId) -> bool {
+    match win {
+        .Welcome | .Picker | .Settings | .About | .Preview(_) => true,
+        .Countdown | .CameraOverlay | .RegionOverlay => false,
+    }
+}
+
+/// Placement directive emitted when opening a window.
+@derive(Copy, Eq, Show)
+pub enum WindowPlacement {
+    Centered,
+    Frame(ScreenRect),
+}
+
+/// Runtime lifecycle slot for a single window identity.
+@derive(Eq, Show)
+pub struct WindowSlotState {
+    pub win: WinId,
+    pub is_open: bool,
+    pub is_focused: bool,
+    pub is_minimized: bool,
+    pub frame: Option<ScreenRect>,
+    pub placement: WindowPlacement,
+}
+
+/// Centers a window of `size` inside `visible_frame` (Cocoa bottom-left coordinates).
+pub fn centered_window_frame(size: ScreenSize, visible_frame: ScreenRect) -> ScreenRect {
+    let x = visible_frame.min_x() + (visible_frame.width - size.width) * 0.5
+    let y = visible_frame.min_y() + (visible_frame.height - size.height) * 0.5
+    ScreenRect {
+        x: std.f64.round(x),
+        y: std.f64.round(y),
+        width: size.width,
+        height: size.height,
+    }
+}
+
+/// Places a new preview down and to the right of `previous` (Cocoa coordinates),
+/// keeping `base_frame` if cascading would leave `visible_frame`.
+pub fn cascaded_preview_frame(
+    base_frame: ScreenRect,
+    previous: ScreenRect,
+    visible_frame: ScreenRect,
+) -> ScreenRect {
+    let cascaded = ScreenRect {
+        x: previous.min_x() + PREVIEW_CASCADE_OFFSET,
+        y: previous.max_y() - PREVIEW_CASCADE_OFFSET - base_frame.height,
+        width: base_frame.width,
+        height: base_frame.height,
+    }
+    if visible_frame.contains_rect(cascaded) {
+        cascaded
+    } else {
+        base_frame
+    }
+}
+
+/// Returns true only if `win` is currently tracked open and visible, preventing
+/// async focus-reassertion callbacks from resurrecting closed windows.
+pub fn should_reassert_window_focus(state: AppState, win: WinId, is_visible: bool) -> bool {
+    is_visible && state.is_window_open(win)
+}
+
+/// Decision made when the user requests to quit Reel.
+@derive(Copy, Eq, Show)
+pub enum QuitDecision {
+    QuitNow,
+    DeferStopRecording,
+    ConfirmActiveExport,
+}
+
+/// Decision made when closing a preview window.
+/// Closing an edited preview never prompts because edits auto-save to xattr.
+@derive(Copy, Eq, Show)
+pub enum PreviewCloseDecision {
+    CloseNow,
+    ConfirmCancelExport,
+}
+
+/// Status item icon/accessibility state.
+@derive(Copy, Eq, Show)
+pub enum StatusItemDisplayState {
+    Idle,
+    Starting,
+    Recording,
+    Paused,
+}
+
+pub fn StatusItemDisplayState.accessibility_label(s: StatusItemDisplayState) -> str {
+    match s {
+        .Idle => "Reel",
+        .Starting => "Reel — Starting",
+        .Recording => "Reel — Recording",
+        .Paused => "Reel — Paused",
+    }
+}
+
+/// Input describing a click or keyboard activation on the macOS menu-bar status item.
+@derive(Copy, Eq, Show)
+pub struct StatusItemClick {
+    pub is_right_click: bool,
+    pub is_mouse_click: bool,
+}
+
+/// Outcome of activating the status item.
+@derive(Copy, Eq, Show)
+pub enum StatusItemClickDecision {
+    StopRecording,
+    OpenMenu,
+}
+
+/// Short system sound cues confirming capture transitions.
+@derive(Copy, Eq, Show)
+pub enum RecordingCueKind {
+    Start,
+    Stop,
+    Discard,
+    Pause,
+    Resume,
+}
+
+pub fn RecordingCueKind.sound_name(cue: RecordingCueKind) -> str {
+    match cue {
+        .Start => "Tink",
+        .Stop => "Bottle",
+        .Discard => "Funk",
+        .Pause => "Pop",
+        .Resume => "Purr",
+    }
+}
+
+/// Recovery action inferred from common recording or file error messages.
+@derive(Copy, Eq, Show)
+pub enum ErrorRecoveryAction {
+    OpenSystemSettings(PrivacyPermission),
+    ChooseOutputFolder,
+    OpenShortcutsSettings,
+}
+
+/// Infers a contextual recovery action from an error message.
+pub fn infer_error_recovery(message: str) -> Option<ErrorRecoveryAction> {
+    let lower = app_ascii_lower(message)
+    let is_perm = lower.contains("permission")
+        || lower.contains("access")
+        || lower.contains("denied")
+        || lower.contains("system settings")
+    if is_perm {
+        if lower.contains("microphone") || lower.contains("audio input") {
+            return .Some(.OpenSystemSettings(.Microphone))
+        }
+        if lower.contains("camera") {
+            return .Some(.OpenSystemSettings(.Camera))
+        }
+        if lower.contains("screen recording") {
+            return .Some(.OpenSystemSettings(.ScreenRecording))
+        }
+    }
+    if lower.contains("free space")
+        || lower.contains("disk")
+        || lower.contains("not writable")
+        || lower.contains("output directory")
+        || lower.contains("output folder")
+        || lower.contains("could not create")
+    {
+        return .Some(.ChooseOutputFolder)
+    }
+    if lower.contains("shortcut") || lower.contains("hotkey") {
+        return .Some(.OpenShortcutsSettings)
+    }
+    .None
+}
+
+// ============================================================================
+// 2. Menu Model Builder (Status Bar Menu & App Menu Bar)
+// ============================================================================
+
+/// Every command addressable from the status bar menu or main application menu bar.
+@derive(Copy, Eq, Hash, Show)
+pub enum MenuAction {
+    StartRecording,
+    QuickRecord,
+    CancelPendingStart,
+    StopRecording,
+    PauseOrResume,
+    DiscardRecording,
+    OpenRecent(u64),
+    ClearRecents,
+    OpenRecordingsFolder,
+    GrantAccess,
+    RelaunchReel,
+    OpenSettings,
+    OpenShortcutsSettings,
+    OpenAbout,
+    CheckForUpdates,
+    DismissError,
+    QuitReel,
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
+    CloseWindow,
+    MinimizeWindow,
+    BringAllToFront,
+    FocusWindow(WinId),
+    FocusPreview(u64),
+}
+
+/// Declarative menu item tree shared by macOS status menu and main menu bar.
+@derive(Eq, Show)
+pub enum MenuRow {
+    Item { id: u32, label: str, shortcut: str, enabled: bool, checked: bool },
+    Separator,
+    Submenu { label: str, items: Vec<MenuRow> },
+}
+
+pub const MENU_ID_OPEN_RECENT_BASE: u32 = 1000u32
+pub const MENU_ID_OPEN_RECENT_LIMIT: u32 = 2000u32
+pub const MENU_ID_FOCUS_PREVIEW_BASE: u32 = 10000u32
+
+/// Encodes a `MenuAction` into a stable non-zero `u32` menu tag.
+pub fn encode_menu_action_id(action: MenuAction) -> u32 {
+    match action {
+        .StartRecording => 1u32,
+        .QuickRecord => 2u32,
+        .CancelPendingStart => 3u32,
+        .StopRecording => 4u32,
+        .PauseOrResume => 5u32,
+        .DiscardRecording => 6u32,
+        .ClearRecents => 7u32,
+        .OpenRecordingsFolder => 8u32,
+        .GrantAccess => 9u32,
+        .RelaunchReel => 10u32,
+        .OpenSettings => 11u32,
+        .OpenShortcutsSettings => 12u32,
+        .OpenAbout => 13u32,
+        .CheckForUpdates => 14u32,
+        .DismissError => 15u32,
+        .QuitReel => 16u32,
+        .Undo => 17u32,
+        .Redo => 18u32,
+        .Cut => 19u32,
+        .Copy => 20u32,
+        .Paste => 21u32,
+        .SelectAll => 22u32,
+        .CloseWindow => 23u32,
+        .MinimizeWindow => 24u32,
+        .BringAllToFront => 25u32,
+        .FocusWindow(w) => match w {
+            .Welcome => 26u32,
+            .Picker => 27u32,
+            .Settings => 28u32,
+            .About => 29u32,
+            .Countdown => 30u32,
+            .CameraOverlay => 31u32,
+            .RegionOverlay => 32u32,
+            .Preview(pid) => encode_menu_action_id(.FocusPreview(pid)),
+        },
+        .OpenRecent(idx) => {
+            if idx < 1000u64 {
+                MENU_ID_OPEN_RECENT_BASE + idx.to_u32()
+            } else {
+                0u32
+            }
+        },
+        .FocusPreview(pid) => {
+            let max_pid = (std.u32.MAX - MENU_ID_FOCUS_PREVIEW_BASE).to_u64()
+            if pid <= max_pid {
+                MENU_ID_FOCUS_PREVIEW_BASE + pid.to_u32()
+            } else {
+                0u32
+            }
+        },
+    }
+}
+
+/// Decodes a `u32` menu tag back to its `MenuAction`.
+pub fn decode_menu_action_id(id: u32) -> Option<MenuAction> {
+    if id == 0u32 {
+        return .None
+    }
+    if id >= MENU_ID_FOCUS_PREVIEW_BASE {
+        return .Some(.FocusPreview((id - MENU_ID_FOCUS_PREVIEW_BASE).to_u64()))
+    }
+    if id >= MENU_ID_OPEN_RECENT_BASE && id < MENU_ID_OPEN_RECENT_LIMIT {
+        return .Some(.OpenRecent((id - MENU_ID_OPEN_RECENT_BASE).to_u64()))
+    }
+    match id {
+        1u32 => .Some(.StartRecording),
+        2u32 => .Some(.QuickRecord),
+        3u32 => .Some(.CancelPendingStart),
+        4u32 => .Some(.StopRecording),
+        5u32 => .Some(.PauseOrResume),
+        6u32 => .Some(.DiscardRecording),
+        7u32 => .Some(.ClearRecents),
+        8u32 => .Some(.OpenRecordingsFolder),
+        9u32 => .Some(.GrantAccess),
+        10u32 => .Some(.RelaunchReel),
+        11u32 => .Some(.OpenSettings),
+        12u32 => .Some(.OpenShortcutsSettings),
+        13u32 => .Some(.OpenAbout),
+        14u32 => .Some(.CheckForUpdates),
+        15u32 => .Some(.DismissError),
+        16u32 => .Some(.QuitReel),
+        17u32 => .Some(.Undo),
+        18u32 => .Some(.Redo),
+        19u32 => .Some(.Cut),
+        20u32 => .Some(.Copy),
+        21u32 => .Some(.Paste),
+        22u32 => .Some(.SelectAll),
+        23u32 => .Some(.CloseWindow),
+        24u32 => .Some(.MinimizeWindow),
+        25u32 => .Some(.BringAllToFront),
+        26u32 => .Some(.FocusWindow(.Welcome)),
+        27u32 => .Some(.FocusWindow(.Picker)),
+        28u32 => .Some(.FocusWindow(.Settings)),
+        29u32 => .Some(.FocusWindow(.About)),
+        30u32 => .Some(.FocusWindow(.Countdown)),
+        31u32 => .Some(.FocusWindow(.CameraOverlay)),
+        32u32 => .Some(.FocusWindow(.RegionOverlay)),
+        _ => .None,
+    }
+}
+
+priv fn menu_notice(label: str) -> MenuRow {
+    MenuRow.Item {
+        id: 0u32,
+        label: label.clone(),
+        shortcut: "",
+        enabled: false,
+        checked: false,
+    }
+}
+
+priv fn menu_cmd(action: MenuAction, label: str, shortcut: str) -> MenuRow {
+    MenuRow.Item {
+        id: encode_menu_action_id(action),
+        label: label.clone(),
+        shortcut: shortcut.clone(),
+        enabled: true,
+        checked: false,
+    }
+}
+
+priv fn menu_cmd_enabled(action: MenuAction, label: str, shortcut: str, enabled: bool) -> MenuRow {
+    MenuRow.Item {
+        id: encode_menu_action_id(action),
+        label: label.clone(),
+        shortcut: shortcut.clone(),
+        enabled,
+        checked: false,
+    }
+}
+
+priv fn menu_cmd_checked(action: MenuAction, label: str, checked: bool) -> MenuRow {
+    MenuRow.Item {
+        id: encode_menu_action_id(action),
+        label: label.clone(),
+        shortcut: "",
+        enabled: true,
+        checked,
+    }
+}
+
+priv fn active_hotkey_shortcut(state: AppState, action: HotkeyAction) -> str {
+    if state.hotkeys.is_failed(action) {
+        return ""
+    }
+    match state.hotkeys.bindings.get(action) {
+        .Some(binding) => binding.display_string(),
+        .None => "",
+    }
+}
+
+/// Computes the quick-record menu item label for the currently remembered target,
+/// or `.None` if no valid target is remembered/available.
+pub fn quick_record_menu_label(state: AppState) -> Option<str> {
+    let .Some(remembered) = state.settings.remembered_target else { return .None }
+    match revalidate_remembered_target(
+        remembered,
+        state.targets.displays.view_of(),
+        state.targets.windows.view_of(),
+    ) {
+        .FallbackToPicker => .None,
+        .Resolved(target) => match target {
+            .Display(d) => {
+                let names: Vec<Option<str>> = []
+                let idx: Option<u64> = .None
+                for i in 0u64..state.targets.displays.len() {
+                    let disp = state.targets.displays[i]
+                    names.push(disp.localized_name.clone())
+                    if disp.display_id == d.display_id {
+                        idx = .Some(i)
+                    }
+                }
+                let titles = format_display_titles(names.view_of())
+                match idx {
+                    .Some(i) => match quick_record_display_label(titles.view_of(), i) {
+                        .Some(lbl) => .Some(format_menu_label(lbl, MENU_MAX_LABEL_LEN + 7u64)),
+                        .None => .Some("Record Entire Screen"),
+                    },
+                    .None => .Some("Record Entire Screen"),
+                }
+            },
+            .Window(w) => {
+                let title = window_display_title(w.app_name, w.title)
+                let short = format_menu_label(title, MENU_MAX_LABEL_LEN)
+                .Some("Record ${short}")
+            },
+            .Area(_) => .Some("Record Selected Area"),
+        },
+    }
+}
+
+/// Builds the status bar menu directly from unified `AppState`.
+pub fn build_status_menu(state: AppState) -> Vec<MenuRow> {
+    let rows: Vec<MenuRow> = []
+
+    // 1. Missing Screen Recording permission gate
+    if state.permissions.screen_recording != .Granted {
+        if state.permissions.screen_recording == .NeedsRelaunch {
+            rows.push(menu_notice(PERM_RELAUNCH_HINT))
+            if state.can_relaunch {
+                rows.push(menu_cmd(.RelaunchReel, PERM_RELAUNCH, ""))
+            }
+        } else {
+            rows.push(menu_notice(PERM_REQUIRED_TITLE))
+            rows.push(menu_cmd(.GrantAccess, PERM_GRANT_ACCESS, ""))
+            if state.can_relaunch {
+                rows.push(menu_cmd(.RelaunchReel, PERM_RELAUNCH, ""))
+            }
+        }
+        rows.push(.Separator)
+        rows.push(menu_cmd(.OpenSettings, "Settings...", "⌘,"))
+        if state.can_check_updates {
+            rows.push(menu_cmd(.CheckForUpdates, "Check for Updates...", ""))
+        }
+        rows.push(menu_cmd(.OpenAbout, "About Reel", ""))
+        rows.push(menu_cmd(.QuitReel, "Quit Reel", "⌘Q"))
+        return rows
+    }
+
+    // 2. Active recording or paused
+    if state.recorder.phase == .Recording || state.recorder.phase == .Paused {
+        let elapsed = state.formatted_recording_elapsed()
+        let is_paused = state.recorder.phase == .Paused
+        let status_label = if is_paused {
+            "Paused ${elapsed}"
+        } else {
+            "Recording ${elapsed}"
+        }
+        rows.push(menu_notice(status_label))
+        rows.push(menu_cmd(
+            .PauseOrResume,
+            if is_paused { "Resume Recording" } else { "Pause Recording" },
+            active_hotkey_shortcut(state, .PauseRecording),
+        ))
+        rows.push(menu_cmd(
+            .StopRecording,
+            "Stop Recording",
+            active_hotkey_shortcut(state, .ToggleRecording),
+        ))
+        rows.push(menu_cmd(
+            .DiscardRecording,
+            "Discard Recording",
+            active_hotkey_shortcut(state, .DiscardRecording),
+        ))
+        rows.push(.Separator)
+        rows.push(menu_cmd(.QuitReel, "Quit Reel", "⌘Q"))
+        return rows
+    }
+
+    // 3. Finalizing
+    if state.recorder.phase == .Finalizing {
+        rows.push(menu_notice("Finishing Recording..."))
+        rows.push(.Separator)
+        rows.push(menu_cmd(.QuitReel, "Quit Reel", "⌘Q"))
+        return rows
+    }
+
+    // 4. Pending start (region selection or countdown)
+    if state.is_selecting_region || state.recorder.phase == .Countdown {
+        let status = if state.is_selecting_region {
+            "Selecting Area..."
+        } else {
+            "Starting Recording..."
+        }
+        let cancel_label = if state.is_selecting_region {
+            "Cancel Selection"
+        } else {
+            "Cancel Countdown"
+        }
+        rows.push(menu_notice(status))
+        rows.push(menu_cmd(
+            .CancelPendingStart,
+            cancel_label,
+            active_hotkey_shortcut(state, .ToggleRecording),
+        ))
+        rows.push(.Separator)
+        rows.push(menu_cmd(.QuitReel, "Quit Reel", "⌘Q"))
+        return rows
+    }
+
+    // 5. Idle with permission
+    let toggle_sc = active_hotkey_shortcut(state, .ToggleRecording)
+    let picker_sc = active_hotkey_shortcut(state, .OpenPicker)
+    match quick_record_menu_label(state) {
+        .Some(quick_label) => {
+            rows.push(menu_cmd(.QuickRecord, quick_label, toggle_sc))
+            rows.push(menu_cmd(.StartRecording, "Start Recording...", picker_sc))
+        },
+        .None => {
+            let start_sc = if picker_sc.is_empty() { toggle_sc } else { picker_sc }
+            rows.push(menu_cmd(.StartRecording, "Start Recording...", start_sc))
+        },
+    }
+
+    rows.push(.Separator)
+
+    // Recent Recordings submenu (up to 5 deduplicated recents + folder + clear)
+    let recent_items: Vec<MenuRow> = []
+    let count = if state.recent_recordings.len() > MAX_RECENT_RECORDINGS {
+        MAX_RECENT_RECORDINGS
+    } else {
+        state.recent_recordings.len()
+    }
+    for i in 0u64..count {
+        let name = file_name_from_path(state.recent_recordings[i])
+        recent_items.push(menu_cmd(.OpenRecent(i), format_menu_label(name, MENU_MAX_LABEL_LEN), ""))
+    }
+    if count > 0u64 {
+        recent_items.push(.Separator)
+    }
+    recent_items.push(menu_cmd(.OpenRecordingsFolder, "Open Recordings Folder", ""))
+    recent_items.push(menu_cmd_enabled(
+        .ClearRecents,
+        "Clear Recent Recordings",
+        "",
+        count > 0u64,
+    ))
+    rows.push(.Submenu { label: "Recent Recordings", items: recent_items })
+
+    // Shortcut conflict banner item
+    if !state.hotkeys.failed_actions.is_empty() {
+        rows.push(.Separator)
+        let names = ""
+        for i in 0u64..state.hotkeys.failed_actions.len() {
+            if i > 0u64 {
+                names.push(", ")
+            }
+            names.push(state.hotkeys.failed_actions[i].display_name())
+        }
+        let conflict_label = format_menu_label(
+            "Shortcut conflict: ${names} — Fix in Settings...",
+            MENU_MAX_ERROR_LEN,
+        )
+        rows.push(menu_cmd(.OpenShortcutsSettings, conflict_label, ""))
+    }
+
+    // Banner error item
+    if state.banner_error is .Some(err) {
+        rows.push(.Separator)
+        rows.push(menu_notice(format_menu_label(err, MENU_MAX_ERROR_LEN)))
+        rows.push(menu_cmd(.DismissError, "Dismiss Error", ""))
+    }
+
+    rows.push(.Separator)
+    rows.push(menu_cmd(.OpenSettings, "Settings...", "⌘,"))
+    if state.can_check_updates {
+        rows.push(menu_cmd(.CheckForUpdates, "Check for Updates...", ""))
+    }
+    rows.push(menu_cmd(.OpenAbout, "About Reel", ""))
+    rows.push(menu_cmd(.QuitReel, "Quit Reel", "⌘Q"))
+    rows
+}
+
+/// Builds the standard macOS application menu bar (Reel, File, Edit, Window).
+pub fn build_app_menu(state: AppState) -> Vec<MenuRow> {
+    let has_window = should_show_dock_icon(state)
+
+    // Reel menu
+    let app_items: Vec<MenuRow> = []
+    app_items.push(menu_cmd(.OpenAbout, "About Reel", ""))
+    if state.can_check_updates {
+        app_items.push(menu_cmd(.CheckForUpdates, "Check for Updates...", ""))
+    }
+    app_items.push(.Separator)
+    app_items.push(menu_cmd(.OpenSettings, "Settings...", "⌘,"))
+    app_items.push(.Separator)
+    app_items.push(menu_cmd(.QuitReel, "Quit Reel", "⌘Q"))
+
+    // File menu
+    let can_start = state.permissions.screen_recording == .Granted
+        && !state.recorder.is_busy()
+        && !state.is_selecting_region
+    let file_items: Vec<MenuRow> = []
+    file_items.push(menu_cmd_enabled(.StartRecording, "New Recording", "⌘N", can_start))
+    file_items.push(menu_cmd(.OpenRecordingsFolder, "Open Recordings Folder", ""))
+    file_items.push(.Separator)
+    file_items.push(menu_cmd_enabled(.CloseWindow, "Close Window", "⌘W", has_window))
+
+    // Edit menu (Undo/Redo carry descriptive action titles from the active preview)
+    let undo_label = "Undo"
+    let undo_enabled = false
+    let redo_label = "Redo"
+    let redo_enabled = false
+    if state.active_preview() is .Some(preview) {
+        undo_label = preview.undo_menu_title()
+        undo_enabled = preview.history.can_undo()
+        redo_label = preview.redo_menu_title()
+        redo_enabled = preview.history.can_redo()
+    }
+    let edit_items: Vec<MenuRow> = []
+    edit_items.push(menu_cmd_enabled(.Undo, undo_label, "⌘Z", undo_enabled))
+    edit_items.push(menu_cmd_enabled(.Redo, redo_label, "⇧⌘Z", redo_enabled))
+    edit_items.push(.Separator)
+    edit_items.push(menu_cmd(.Cut, "Cut", "⌘X"))
+    edit_items.push(menu_cmd(.Copy, "Copy", "⌘C"))
+    edit_items.push(menu_cmd(.Paste, "Paste", "⌘V"))
+    edit_items.push(menu_cmd(.SelectAll, "Select All", "⌘A"))
+
+    // Window menu
+    let window_items: Vec<MenuRow> = []
+    window_items.push(menu_cmd_enabled(.MinimizeWindow, "Minimize", "⌘M", has_window))
+    window_items.push(menu_cmd_enabled(.BringAllToFront, "Bring All to Front", "", has_window))
+    if has_window {
+        window_items.push(.Separator)
+        if state.open_welcome {
+            window_items.push(menu_cmd_checked(
+                .FocusWindow(.Welcome),
+                WELCOME_TITLE,
+                state.focused_window == .Some(.Welcome),
+            ))
+        }
+        if state.open_picker {
+            window_items.push(menu_cmd_checked(
+                .FocusWindow(.Picker),
+                "New Recording",
+                state.focused_window == .Some(.Picker),
+            ))
+        }
+        if state.open_settings {
+            window_items.push(menu_cmd_checked(
+                .FocusWindow(.Settings),
+                "Reel Settings",
+                state.focused_window == .Some(.Settings),
+            ))
+        }
+        if state.open_about {
+            window_items.push(menu_cmd_checked(
+                .FocusWindow(.About),
+                "About Reel",
+                state.focused_window == .Some(.About),
+            ))
+        }
+        for p in state.previews {
+            let is_checked = state.focused_window == .Some(.Preview(p.id))
+            window_items.push(menu_cmd_checked(.FocusPreview(p.id), p.file_name, is_checked))
+        }
+    }
+
+    let bar: Vec<MenuRow> = []
+    bar.push(.Submenu { label: "Reel", items: app_items })
+    bar.push(.Submenu { label: "File", items: file_items })
+    bar.push(.Submenu { label: "Edit", items: edit_items })
+    bar.push(.Submenu { label: "Window", items: window_items })
+    bar
+}
+
+// ============================================================================
+// 3. Preview Session State
+// ============================================================================
+
+/// Parameters used to initialize a `PreviewSession` when opening a recording.
+@derive(Eq, Show)
+pub struct PreviewOpenParams {
+    pub file_path: str,
+    pub duration_s: f64,
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+    pub cursor_track: CursorTrack,
+    pub persisted_edit_json: Option<str> = .None,
+}
+
+/// Complete editing, playback, and export state for one open preview window.
+@derive(Show)
+pub struct PreviewSession {
+    pub id: u64,
+    pub file_path: str,
+    pub file_name: str,
+    pub duration_s: f64,
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+    pub timeline: TimelineEdit,
+    pub history: EditHistory,
+    pub cursor_track: CursorTrack,
+    pub selection: TimelineSelection,
+    pub playhead_s: f64,
+    pub playing: bool,
+    pub shuttle: ShuttleState,
+    pub volume: f64,
+    pub muted: bool,
+    pub timeline_zoom: f64,
+    pub export_state: ExportProgressState,
+    pub promised_export_count: u32,
+    pub cached_export_path: Option<str>,
+    pub cached_export_fingerprint: u64,
+    pub last_saved_path: Option<str>,
+    pub status_error: Option<str>,
+    pub confirm_trash: bool,
+    pub window_frame: Option<ScreenRect>,
+}
+
+/// Outcome of mutating a preview's timeline edit.
+@derive(Copy, Eq, Show)
+pub struct PreviewEditResult {
+    pub changed: bool,
+    pub debounce_save: bool,
+    pub cache_invalidated: bool,
+}
+
+pub fn PreviewSession.new(id: u64, params: PreviewOpenParams) -> Option<PreviewSession> {
+    let canonical = canonicalize_file_path(params.file_path)
+    if canonical.is_empty() {
+        return .None
+    }
+    let .Some(base_timeline) = TimelineEdit.new(params.duration_s) else { return .None }
+    let timeline = match params.persisted_edit_json {
+        .Some(raw) => match decode_timeline_edit_json(raw, params.duration_s) {
+            .Some(restored) => restored,
+            .None => base_timeline,
+        },
+        .None => base_timeline,
+    }
+    let fps = if std.f64.is_finite(params.fps) && params.fps > 0.0 {
+        params.fps
+    } else {
+        30.0
+    }
+    let initial_playhead = timeline.first_kept_time_s() ?? 0.0
+    let fp = compute_edit_cache_fingerprint(canonical, timeline, .EditedVideo).hash
+    let name = file_name_from_path(canonical)
+    .Some(PreviewSession {
+        id,
+        file_path: canonical,
+        file_name: name,
+        duration_s: params.duration_s,
+        width: params.width,
+        height: params.height,
+        fps,
+        timeline,
+        history: EditHistory.new(),
+        cursor_track: params.cursor_track.clone(),
+        selection: .None,
+        playhead_s: initial_playhead,
+        playing: false,
+        shuttle: ShuttleState.paused(),
+        volume: 1.0,
+        muted: false,
+        timeline_zoom: TIMELINE_MIN_MAGNIFICATION,
+        export_state: ExportProgressState.idle(),
+        promised_export_count: 0u32,
+        cached_export_path: .None,
+        cached_export_fingerprint: fp,
+        last_saved_path: .None,
+        status_error: .None,
+        confirm_trash: false,
+        window_frame: .None,
+    })
+}
+
+pub fn PreviewSession.has_in_flight_export(p: PreviewSession) -> bool {
+    p.export_state.is_in_flight() || p.promised_export_count > 0u32
+}
+
+pub fn PreviewSession.should_confirm_close(p: PreviewSession) -> bool {
+    p.has_in_flight_export()
+}
+
+pub fn PreviewSession.undo_menu_title(p: PreviewSession) -> str {
+    match p.history.undo_action_name() {
+        .Some(name) if !name.is_empty() => "Undo ${name}",
+        _ => "Undo",
+    }
+}
+
+pub fn PreviewSession.redo_menu_title(p: PreviewSession) -> str {
+    match p.history.redo_action_name() {
+        .Some(name) if !name.is_empty() => "Redo ${name}",
+        _ => "Redo",
+    }
+}
+
+pub fn PreviewSession.current_fingerprint(p: PreviewSession, preset: ExportPreset) -> u64 {
+    compute_edit_cache_fingerprint(p.file_path, p.timeline, preset).hash
+}
+
+/// Persisted xattr payload for the current timeline, or `.None` if the xattr should be removed.
+pub fn PreviewSession.encoded_edits_xattr(p: PreviewSession) -> Option<str> {
+    if should_remove_edits_xattr(p.timeline) {
+        .None
+    } else {
+        .Some(encode_timeline_edit_json(p.timeline))
+    }
+}
+
+/// Recomputes the export cache fingerprint and clears `cached_export_path` if edits changed output.
+pub fn PreviewSession.sync_export_cache(mut p: PreviewSession) -> bool {
+    let next_fp = compute_edit_cache_fingerprint(p.file_path, p.timeline, .EditedVideo).hash
+    if next_fp != p.cached_export_fingerprint {
+        p.cached_export_fingerprint = next_fp
+        let had_cache = p.cached_export_path.is_some()
+        p.cached_export_path = .None
+        return had_cache
+    }
+    false
+}
+
+pub fn PreviewSession.set_cached_export(mut p: PreviewSession, path: str, preset: ExportPreset) {
+    p.cached_export_fingerprint = compute_edit_cache_fingerprint(p.file_path, p.timeline, preset).hash
+    p.cached_export_path = .Some(path.clone())
+}
+
+priv fn finalize_preview_mutation(
+    mut p: PreviewSession,
+    before: TimelineEdit,
+    action_name: Option<str>,
+    now_s: f64,
+) -> PreviewEditResult {
+    if before == p.timeline {
+        return PreviewEditResult {
+            changed: false,
+            debounce_save: false,
+            cache_invalidated: false,
+        }
+    }
+    let debounce = should_debounce_edit_save(before, p.timeline)
+    p.history.record(before, p.timeline, action_name, now_s)
+    p.selection = p.selection.validated(p.timeline)
+    if p.timeline.playable_source_time_forward(p.playhead_s) is .Some(valid_t) {
+        p.playhead_s = valid_t
+    } else if p.timeline.last_kept_time_s() is .Some(last_t) {
+        p.playhead_s = last_t
+    }
+    let invalidated = p.sync_export_cache()
+    PreviewEditResult {
+        changed: true,
+        debounce_save: debounce,
+        cache_invalidated: invalidated,
+    }
+}
+
+pub fn PreviewSession.select(mut p: PreviewSession, sel: TimelineSelection) {
+    p.selection = sel.validated(p.timeline)
+}
+
+pub fn PreviewSession.split_at(mut p: PreviewSession, time_s: f64, now_s: f64) -> PreviewEditResult {
+    let before = p.timeline.clone()
+    let .Some(right_id) = p.timeline.split_clip(time_s) else {
+        return PreviewEditResult { changed: false, debounce_save: false, cache_invalidated: false }
+    }
+    let preferred = p.timeline.preferred_clip_selection_after_split(right_id)
+    p.selection = .Clip(preferred)
+    finalize_preview_mutation(mut p, before, .Some("Split Clip"), now_s)
+}
+
+pub fn PreviewSession.delete_clip(mut p: PreviewSession, clip_id: u64, now_s: f64) -> PreviewEditResult {
+    let before = p.timeline.clone()
+    if !p.timeline.delete_clip(clip_id) {
+        return PreviewEditResult { changed: false, debounce_save: false, cache_invalidated: false }
+    }
+    finalize_preview_mutation(mut p, before, .Some("Delete Clip"), now_s)
+}
+
+pub fn PreviewSession.restore_clip(mut p: PreviewSession, clip_id: u64, now_s: f64) -> PreviewEditResult {
+    let before = p.timeline.clone()
+    if !p.timeline.restore_clip(clip_id) {
+        return PreviewEditResult { changed: false, debounce_save: false, cache_invalidated: false }
+    }
+    p.selection = .Clip(clip_id)
+    finalize_preview_mutation(mut p, before, .Some("Restore Clip"), now_s)
+}
+
+pub fn PreviewSession.trim(
+    mut p: PreviewSession,
+    edge: TrimEdge,
+    to_s: f64,
+    now_s: f64,
+) -> PreviewEditResult {
+    let before = p.timeline.clone()
+    p.timeline.trim(edge, to_s)
+    finalize_preview_mutation(mut p, before, .Some("Trim"), now_s)
+}
+
+/// Adds a non-overlapping zoom scene, seeding focal point from recorded cursor track when `.None`.
+pub fn PreviewSession.add_zoom(
+    mut p: PreviewSession,
+    start_s: f64,
+    end_s: f64,
+    focal: Option<UnitPoint2D>,
+    settings: ZoomSettings,
+    now_s: f64,
+) -> Option<u64> {
+    let before = p.timeline.clone()
+    let target_focal = match focal {
+        .Some(pt) => pt,
+        .None => p.cursor_track.seed_zoom_focal_point_for_span(start_s, end_s, .None),
+    }
+    let added_id: Option<u64> = try {
+        let zid = p.timeline.add_zoom_scene(start_s, end_s, target_focal, settings)?
+        .Some(zid)
+    } catch {
+        ZoomEditError.DuplicateId
+        | ZoomEditError.InvalidSpan
+        | ZoomEditError.OverlapsExistingScene
+        | ZoomEditError.SceneNotFound => .None,
+    }
+    let .Some(zid) = added_id else { return .None }
+    p.selection = .ZoomScene(zid)
+    let _ = finalize_preview_mutation(mut p, before, .Some("Add Zoom"), now_s)
+    .Some(zid)
+}
+
+pub fn PreviewSession.move_zoom(
+    mut p: PreviewSession,
+    scene_id: u64,
+    offset_s: f64,
+    now_s: f64,
+) -> PreviewEditResult {
+    let before = p.timeline.clone()
+    if !p.timeline.move_zoom_scene(scene_id, offset_s) {
+        return PreviewEditResult { changed: false, debounce_save: false, cache_invalidated: false }
+    }
+    p.selection = .ZoomScene(scene_id)
+    finalize_preview_mutation(mut p, before, .Some("Move Zoom"), now_s)
+}
+
+pub fn PreviewSession.resize_zoom(
+    mut p: PreviewSession,
+    scene_id: u64,
+    start_s: f64,
+    end_s: f64,
+    now_s: f64,
+) -> PreviewEditResult {
+    let before = p.timeline.clone()
+    let ok = try {
+        p.timeline.resize_zoom_scene(scene_id, start_s, end_s)?
+        true
+    } catch {
+        ZoomEditError.DuplicateId
+        | ZoomEditError.InvalidSpan
+        | ZoomEditError.OverlapsExistingScene
+        | ZoomEditError.SceneNotFound => false,
+    }
+    if !ok {
+        return PreviewEditResult { changed: false, debounce_save: false, cache_invalidated: false }
+    }
+    p.selection = .ZoomScene(scene_id)
+    finalize_preview_mutation(mut p, before, .Some("Resize Zoom"), now_s)
+}
+
+pub fn PreviewSession.set_zoom_focus(
+    mut p: PreviewSession,
+    scene_id: u64,
+    focal: UnitPoint2D,
+    now_s: f64,
+) -> PreviewEditResult {
+    let before = p.timeline.clone()
+    let ok = try {
+        p.timeline.set_zoom_focal_point(scene_id, focal)?
+        true
+    } catch {
+        ZoomEditError.DuplicateId
+        | ZoomEditError.InvalidSpan
+        | ZoomEditError.OverlapsExistingScene
+        | ZoomEditError.SceneNotFound => false,
+    }
+    if !ok {
+        return PreviewEditResult { changed: false, debounce_save: false, cache_invalidated: false }
+    }
+    p.selection = .ZoomScene(scene_id)
+    finalize_preview_mutation(mut p, before, .Some("Aim Zoom"), now_s)
+}
+
+pub fn PreviewSession.set_zoom_settings(
+    mut p: PreviewSession,
+    scene_id: u64,
+    settings: ZoomSettings,
+    now_s: f64,
+) -> PreviewEditResult {
+    let before = p.timeline.clone()
+    let ok = try {
+        p.timeline.set_zoom_settings(scene_id, settings)?
+        true
+    } catch {
+        ZoomEditError.DuplicateId
+        | ZoomEditError.InvalidSpan
+        | ZoomEditError.OverlapsExistingScene
+        | ZoomEditError.SceneNotFound => false,
+    }
+    if !ok {
+        return PreviewEditResult { changed: false, debounce_save: false, cache_invalidated: false }
+    }
+    p.selection = .ZoomScene(scene_id)
+    finalize_preview_mutation(mut p, before, .Some("Zoom Settings"), now_s)
+}
+
+pub fn PreviewSession.remove_zoom(
+    mut p: PreviewSession,
+    scene_id: u64,
+    now_s: f64,
+) -> PreviewEditResult {
+    let before = p.timeline.clone()
+    if !p.timeline.remove_zoom_scene(scene_id) {
+        return PreviewEditResult { changed: false, debounce_save: false, cache_invalidated: false }
+    }
+    finalize_preview_mutation(mut p, before, .Some("Delete Zoom"), now_s)
+}
+
+pub fn PreviewSession.clean_up_overlapping_zooms(
+    mut p: PreviewSession,
+    now_s: f64,
+) -> PreviewEditResult {
+    let before = p.timeline.clone()
+    p.timeline.clean_up_overlapping_zoom_scenes()
+    finalize_preview_mutation(mut p, before, .Some("Clean Up Zooms"), now_s)
+}
+
+pub fn PreviewSession.undo(mut p: PreviewSession) -> PreviewEditResult {
+    let .Some(restored) = p.history.undo(p.timeline) else {
+        return PreviewEditResult { changed: false, debounce_save: false, cache_invalidated: false }
+    }
+    p.timeline = restored
+    p.selection = p.selection.validated(p.timeline)
+    if p.timeline.playable_source_time_forward(p.playhead_s) is .Some(t) {
+        p.playhead_s = t
+    }
+    let invalidated = p.sync_export_cache()
+    PreviewEditResult { changed: true, debounce_save: false, cache_invalidated: invalidated }
+}
+
+pub fn PreviewSession.redo(mut p: PreviewSession) -> PreviewEditResult {
+    let .Some(restored) = p.history.redo(p.timeline) else {
+        return PreviewEditResult { changed: false, debounce_save: false, cache_invalidated: false }
+    }
+    p.timeline = restored
+    p.selection = p.selection.validated(p.timeline)
+    if p.timeline.playable_source_time_forward(p.playhead_s) is .Some(t) {
+        p.playhead_s = t
+    }
+    let invalidated = p.sync_export_cache()
+    PreviewEditResult { changed: true, debounce_save: false, cache_invalidated: invalidated }
+}
+
+pub fn PreviewSession.revert_all(mut p: PreviewSession, now_s: f64) -> PreviewEditResult {
+    let before = p.timeline.clone()
+    let reverted = p.history.revert_all(p.timeline, now_s)
+    if reverted == before {
+        return PreviewEditResult { changed: false, debounce_save: false, cache_invalidated: false }
+    }
+    p.timeline = reverted
+    p.selection = .None
+    p.playhead_s = std.f64.clamp(p.playhead_s, 0.0, p.duration_s)
+    let invalidated = p.sync_export_cache()
+    PreviewEditResult { changed: true, debounce_save: false, cache_invalidated: invalidated }
+}
+
+// --- Preview playback stepping & transport controls ---
+
+pub fn PreviewSession.seek(mut p: PreviewSession, source_s: f64) {
+    if !std.f64.is_finite(source_s) {
+        return
+    }
+    let clamped = std.f64.clamp(source_s, 0.0, p.duration_s)
+    p.playhead_s = match p.timeline.playable_source_time_forward(clamped) {
+        .Some(t) => t,
+        .None => p.timeline.last_kept_time_s() ?? clamped,
+    }
+}
+
+pub fn PreviewSession.toggle_play(mut p: PreviewSession) {
+    let rate = p.shuttle.toggle_space()
+    p.playing = rate != 0i64
+    if p.playing {
+        let last = p.timeline.last_kept_time_s() ?? p.duration_s
+        if p.playhead_s >= last - 0.01 {
+            p.playhead_s = p.timeline.first_kept_time_s() ?? 0.0
+        }
+    }
+}
+
+pub fn PreviewSession.press_j(mut p: PreviewSession) {
+    let rate = p.shuttle.press_j()
+    p.playing = rate != 0i64
+}
+
+pub fn PreviewSession.press_k(mut p: PreviewSession) {
+    let _ = p.shuttle.press_k()
+    p.playing = false
+}
+
+pub fn PreviewSession.press_l(mut p: PreviewSession) {
+    let rate = p.shuttle.press_l()
+    p.playing = rate != 0i64
+}
+
+/// Advances playback by `dt_s` according to `shuttle`, skipping deleted spans in both directions.
+pub fn PreviewSession.step_playback(mut p: PreviewSession, dt_s: f64) -> PlaybackStepResult {
+    if !p.playing || !p.shuttle.is_playing() || !std.f64.is_finite(dt_s) || dt_s <= 0.0 {
+        return PlaybackStepResult {
+            source_time_s: p.playhead_s,
+            did_skip_deleted: false,
+            should_pause: false,
+        }
+    }
+    let candidate = p.playhead_s + dt_s * p.shuttle.rate_f64()
+    let step = if p.shuttle.is_reverse() {
+        playback_step_backward(p.timeline, candidate)
+    } else {
+        playback_step_forward(p.timeline, candidate)
+    }
+    p.playhead_s = step.source_time_s
+    if step.should_pause {
+        p.playing = false
+        let _ = p.shuttle.press_k()
+    }
+    step
+}
+
+pub fn PreviewSession.skip_seconds(mut p: PreviewSession, delta_s: f64) {
+    if p.timeline.skip_edited_seconds(p.playhead_s, delta_s) is .Some(t) {
+        p.playhead_s = t
+    }
+}
+
+pub fn PreviewSession.step_frames(mut p: PreviewSession, frames: i64) {
+    let _ = p.shuttle.press_k()
+    p.playing = false
+    if p.timeline.step_by_frames(p.playhead_s, frames, p.fps) is .Some(t) {
+        p.playhead_s = t
+    }
+}
+
+pub fn PreviewSession.jump_start(mut p: PreviewSession) {
+    p.playhead_s = p.timeline.first_kept_time_s() ?? 0.0
+}
+
+pub fn PreviewSession.jump_end(mut p: PreviewSession) {
+    p.playhead_s = p.timeline.last_kept_time_s() ?? p.duration_s
+}
+
+pub fn PreviewSession.set_volume(mut p: PreviewSession, volume: f64) {
+    if std.f64.is_finite(volume) {
+        p.volume = std.f64.clamp(volume, 0.0, 1.0)
+    }
+}
+
+pub fn PreviewSession.set_muted(mut p: PreviewSession, muted: bool) {
+    p.muted = muted
+}
+
+pub fn PreviewSession.set_timeline_zoom(mut p: PreviewSession, zoom: f64) {
+    p.timeline_zoom = TimelineScale.clamp_magnification(zoom)
+}
+
+// ============================================================================
+// 4. Unified AppState, Picker/Device State, AppEffect & Pure Transitions
+// ============================================================================
+
+/// Active tab in the recording picker.
+@derive(Copy, Eq, Hash, Show)
+pub enum PickerTab {
+    Display,
+    Window,
+    Area,
+}
+
+/// Active tab in the Settings window.
+@derive(Copy, Eq, Hash, Show)
+pub enum SettingsTab {
+    General,
+    Video,
+    AudioCamera,
+    Overlays,
+    Shortcuts,
+}
+
+/// Pure audio input device descriptor synced from `reel_mac`.
+@derive(Eq, Show)
+pub struct AudioDeviceInfo {
+    pub uid: str,
+    pub name: str,
+    pub is_default: bool,
+}
+
+/// Pure camera device descriptor synced from `reel_mac`.
+@derive(Eq, Show)
+pub struct CameraDeviceInfo {
+    pub uid: str,
+    pub name: str,
+    pub is_front: bool,
+    pub is_default: bool,
+}
+
+/// Catalog and per-tab picker selection state.
+@derive(Eq, Show)
+pub struct TargetPickerState {
+    pub displays: Vec<DisplayTarget>,
+    pub windows: Vec<WindowTarget>,
+    pub audio_devices: Vec<AudioDeviceInfo>,
+    pub camera_devices: Vec<CameraDeviceInfo>,
+    pub active_tab: PickerTab,
+    pub search_query: str,
+    pub selected_display_id: Option<u32>,
+    pub selected_window_id: Option<u32>,
+    pub selected_area: Option<AreaTarget>,
+    pub overrides: TakeOverrides,
+}
+
+pub fn TargetPickerState.new() -> TargetPickerState {
+    TargetPickerState {
+        displays: [],
+        windows: [],
+        audio_devices: [],
+        camera_devices: [],
+        active_tab: .Display,
+        search_query: "",
+        selected_display_id: .None,
+        selected_window_id: .None,
+        selected_area: .None,
+        overrides: TakeOverrides.none(),
+    }
+}
+
+/// Resolves the currently selected camera's front-facing flag (defaults to true for built-in mirroring).
+pub fn TargetPickerState.is_selected_camera_front(t: TargetPickerState, camera_uid: Option<str>) -> bool {
+    match camera_uid {
+        .Some(uid) => {
+            for cam in t.camera_devices {
+                if cam.uid == uid {
+                    return cam.is_front
+                }
+            }
+            true
+        },
+        .None => {
+            for cam in t.camera_devices {
+                if cam.is_default {
+                    return cam.is_front
+                }
+            }
+            if !t.camera_devices.is_empty() {
+                t.camera_devices[0u64].is_front
+            } else {
+                true
+            }
+        },
+    }
+}
+
+/// Input snapshot passed at app launch so `on_launch` takes one structured parameter.
+@derive(Copy, Eq, Show)
+pub struct LaunchCheckInput {
+    pub screen_in_effect: bool,
+    pub screen_allowed_in_settings: bool,
+    pub mic_state: PermissionState,
+    pub cam_state: PermissionState,
+}
+
+/// Side effects described by pure state transitions and executed by `app` on `reel_mac` / `ui.app.Runner`.
+@derive(Eq, Show)
+pub enum AppEffect {
+    OpenWindow { win: WinId, placement: WindowPlacement },
+    FocusWindow { win: WinId },
+    CloseWindow { win: WinId },
+    SetDockVisible { visible: bool },
+    SyncMenus,
+    SyncStatusItem { state: StatusItemDisplayState, title: str },
+    PlaySoundCue { cue: RecordingCueKind },
+    ShowToast { message: str },
+    SaveSettings,
+    SyncHotkeys { bindings: HotkeySet },
+    SuspendHotkeys,
+    ResumeHotkeys,
+    RefreshSources,
+    ProbeScreenPermission,
+    RequestPermission { permission: PrivacyPermission },
+    OpenSystemSettings { url: str },
+    RelaunchApp,
+    StartAudioMeter { device_uid: Option<str> },
+    StopAudioMeter,
+    PrepareCameraPreview { device_uid: Option<str> },
+    DiscardCameraPreview,
+    StartCapture { target: RecordingTarget, take: TakeSettingsSnapshot },
+    SetCapturePaused { paused: bool },
+    StopCapture,
+    DiscardCapture,
+    PersistPreviewEdits { preview_id: u64, file_path: str, xattr_json: Option<str>, debounce: bool },
+    LoadAndOpenPreview { file_path: str },
+    TrashFile { path: str, preview_id: Option<u64> },
+    RevealInFinder { path: str },
+    OpenFolder { path: str },
+    StartExport { preview_id: u64, preset: ExportPreset, activity: ExportActivity },
+    CancelExport { preview_id: u64 },
+    PromptDiscardConfirmation,
+    PromptExportCloseConfirmation { preview_id: u64 },
+    PromptQuitExportConfirmation,
+    CheckForUpdates,
+    TerminateApp,
+}
+
+/// High-level user & system intents handled by `AppState.apply_intent`.
+@derive(Show)
+pub enum AppIntent {
+    Launch(LaunchCheckInput),
+    OpenWindow(WinId),
+    CloseWindow(WinId),
+    FocusWindow(WinId),
+    DismissWelcome,
+    OpenSettingsPane(SettingsTab),
+    MenuCommand { action: MenuAction, now_s: f64 },
+    HotkeyTriggered { action: HotkeyAction, now_s: f64 },
+    SuspendHotkeys,
+    ResumeHotkeys,
+    StartTarget { target: RecordingTarget, overrides: TakeOverrides, now_s: f64 },
+    BeginRegionSelection { display_id: u32, bounds: ScreenRect, backing_scale: f64 },
+    CommitRegionSelection { now_s: f64 },
+    CancelPendingStart,
+    CountdownTick { now_s: f64 },
+    CountdownStartNow { now_s: f64 },
+    RecordingStarted { now_s: f64 },
+    TogglePause { now_s: f64 },
+    RequestStopRecording { now_s: f64 },
+    RecordingFinalized { file_path: str, meta: PreviewOpenParams, now_s: f64 },
+    StreamLost { partial_path: Option<str>, meta: Option<PreviewOpenParams>, error_message: str, now_s: f64 },
+    RequestDiscard { from_shortcut: bool, now_s: f64 },
+    ConfirmDiscard { confirmed: bool, now_s: f64 },
+    RecordingDiscarded { warning: Option<str> },
+    OpenPreview(PreviewOpenParams),
+    RequestClosePreview { preview_id: u64 },
+    ConfirmClosePreviewExport { preview_id: u64, confirmed: bool },
+    RequestTrashPreview { preview_id: u64 },
+    TrashPreviewResult { preview_id: u64, ok: bool, error_message: Option<str> },
+    UpdateSettings(AppSettings),
+    ApplyProfile(CaptureProfile),
+    SaveCustomProfile { name: str, new_id: str },
+    DeleteCustomProfile { id: str },
+    UpdateCameraPlacement(CameraPlacement),
+    UpdateCameraShape(CameraShape),
+    DismissBannerError,
+    RequestQuit { now_s: f64 },
+    ConfirmQuitExport { confirmed: bool },
+}
+
+/// Unified pure-Blood application state driving every window, menu, capture, and preview.
+@derive(Show)
+pub struct AppState {
+    pub settings: AppSettings,
+    pub permissions: PermissionSnapshot,
+    pub targets: TargetPickerState,
+    pub region_state: RegionSelectionState,
+    pub region_display_id: u32,
+    pub is_selecting_region: bool,
+    pub recorder: RecorderLifecycle,
+    pub active_take: Option<TakeSettingsSnapshot>,
+    pub active_target: Option<RecordingTarget>,
+    pub last_take_overrides: TakeOverrides,
+    pub countdown: Option<CountdownModel>,
+    pub camera_overlay_visible: bool,
+    pub camera_placement: CameraPlacement,
+    pub open_welcome: bool,
+    pub open_picker: bool,
+    pub open_settings: bool,
+    pub open_about: bool,
+    pub settings_pane: SettingsTab,
+    pub focused_window: Option<WinId>,
+    pub previews: Vec<PreviewSession>,
+    pub active_preview_id: Option<u64>,
+    pub next_preview_id: u64,
+    pub hotkeys: HotkeyCoordinator,
+    pub audio_meter: AudioMeterState,
+    pub recent_recordings: Vec<str>,
+    pub about: AboutInfo,
+    pub pending_quit: bool,
+    pub pending_discard_confirm: bool,
+    pub pending_export_close_preview_id: Option<u64>,
+    pub banner_error: Option<str>,
+    pub can_relaunch: bool,
+    pub can_check_updates: bool,
+    pub last_clock_s: f64,
+    pub screen_visible_frame: ScreenRect,
+}
+
+pub fn AppState.new(settings: AppSettings, about: AboutInfo) -> AppState {
+    let clean = settings.sanitized()
+    let recents = clean.recent_recordings.clone()
+    let hotkeys = HotkeyCoordinator.new(clean.hotkeys)
+    let cam_place = clean.camera_placement
+    let default_bounds = ScreenRect { x: 0.0, y: 0.0, width: 1440.0, height: 900.0 }
+    AppState {
+        settings: clean,
+        permissions: PermissionSnapshot {},
+        targets: TargetPickerState.new(),
+        region_state: RegionSelectionState.new(default_bounds, 2.0),
+        region_display_id: 0u32,
+        is_selecting_region: false,
+        recorder: RecorderLifecycle.new(),
+        active_take: .None,
+        active_target: .None,
+        last_take_overrides: TakeOverrides.none(),
+        countdown: .None,
+        camera_overlay_visible: false,
+        camera_placement: cam_place,
+        open_welcome: false,
+        open_picker: false,
+        open_settings: false,
+        open_about: false,
+        settings_pane: .General,
+        focused_window: .None,
+        previews: [],
+        active_preview_id: .None,
+        next_preview_id: 1u64,
+        hotkeys,
+        audio_meter: AudioMeterState.new(),
+        recent_recordings: recents,
+        about: about.clone(),
+        pending_quit: false,
+        pending_discard_confirm: false,
+        pending_export_close_preview_id: .None,
+        banner_error: .None,
+        can_relaunch: true,
+        can_check_updates: false,
+        last_clock_s: 0.0,
+        screen_visible_frame: default_bounds,
+    }
+}
+
+// --- Read-only queries ---
+
+/// True whenever any standard window (`Welcome`, `Picker`, `Settings`, `About`, or `Preview`)
+/// is open; false puts Reel into menu-bar-only accessory mode.
+pub fn should_show_dock_icon(state: AppState) -> bool {
+    state.open_welcome
+        || state.open_picker
+        || state.open_settings
+        || state.open_about
+        || !state.previews.is_empty()
+}
+
+pub fn AppState.is_window_open(state: AppState, win: WinId) -> bool {
+    match win {
+        .Welcome => state.open_welcome,
+        .Picker => state.open_picker,
+        .Settings => state.open_settings,
+        .About => state.open_about,
+        .Countdown => state.countdown.is_some(),
+        .CameraOverlay => state.camera_overlay_visible,
+        .RegionOverlay => state.is_selecting_region,
+        .Preview(id) => state.preview_index(id).is_some(),
+    }
+}
+
+pub fn AppState.window_slot(state: AppState, win: WinId) -> WindowSlotState {
+    let open = state.is_window_open(win)
+    let focused = open && state.focused_window == .Some(win)
+    let frame: Option<ScreenRect> = match win {
+        .Preview(id) => match state.preview_index(id) {
+            .Some(idx) => state.previews[idx].window_frame,
+            .None => .None,
+        },
+        _ => .None,
+    }
+    let placement: WindowPlacement = match frame {
+        .Some(r) => .Frame(r),
+        .None => .Centered,
+    }
+    WindowSlotState {
+        win,
+        is_open: open,
+        is_focused: focused,
+        is_minimized: false,
+        frame,
+        placement,
+    }
+}
+
+pub fn AppState.preview_index(state: AppState, preview_id: u64) -> Option<u64> {
+    for i in 0u64..state.previews.len() {
+        if state.previews[i].id == preview_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn AppState.find_preview_by_path(state: AppState, raw_path: str) -> Option<u64> {
+    let canonical = canonicalize_file_path(raw_path)
+    if canonical.is_empty() {
+        return .None
+    }
+    for p in state.previews {
+        if p.file_path == canonical {
+            return .Some(p.id)
+        }
+    }
+    .None
+}
+
+pub fn AppState.active_preview(state: AppState) -> Option<PreviewSession> {
+    if state.active_preview_id is .Some(id) {
+        if state.preview_index(id) is .Some(idx) {
+            return .Some(state.previews[idx].clone())
+        }
+    }
+    if !state.previews.is_empty() {
+        return .Some(state.previews[state.previews.len() - 1u64].clone())
+    }
+    .None
+}
+
+pub fn AppState.has_any_in_flight_export(state: AppState) -> bool {
+    for p in state.previews {
+        if p.has_in_flight_export() {
+            return true
+        }
+    }
+    false
+}
+
+pub fn AppState.evaluate_quit(state: AppState) -> QuitDecision {
+    match state.recorder.phase {
+        .Recording | .Paused | .Finalizing => .DeferStopRecording,
+        .Idle | .Countdown | .Error => {
+            if state.has_any_in_flight_export() {
+                .ConfirmActiveExport
+            } else {
+                .QuitNow
+            }
+        },
+    }
+}
+
+pub fn AppState.evaluate_preview_close(state: AppState, preview_id: u64) -> PreviewCloseDecision {
+    if state.preview_index(preview_id) is .Some(idx) {
+        if state.previews[idx].should_confirm_close() {
+            return .ConfirmCancelExport
+        }
+    }
+    .CloseNow
+}
+
+pub fn AppState.status_item_display_state(state: AppState) -> StatusItemDisplayState {
+    match state.recorder.phase {
+        .Recording => .Recording,
+        .Paused => .Paused,
+        .Countdown => .Starting,
+        .Idle | .Finalizing | .Error => {
+            if state.is_selecting_region {
+                .Starting
+            } else {
+                .Idle
+            }
+        },
+    }
+}
+
+pub fn AppState.current_recording_elapsed_s(state: AppState) -> f64 {
+    state.recorder.active_elapsed_s(state.last_clock_s)
+}
+
+pub fn AppState.formatted_recording_elapsed(state: AppState) -> str {
+    state.recorder.formatted_elapsed(state.last_clock_s)
+}
+
+pub fn AppState.decide_status_item_click(
+    state: AppState,
+    click: StatusItemClick,
+) -> StatusItemClickDecision {
+    if state.recorder.phase == .Recording && click.is_mouse_click && !click.is_right_click {
+        .StopRecording
+    } else {
+        .OpenMenu
+    }
+}
+
+priv fn push_dock_sync_if_changed(
+    mut effects: Vec<AppEffect>,
+    was_dock_visible: bool,
+    state: AppState,
+) {
+    let now_visible = should_show_dock_icon(state)
+    if now_visible != was_dock_visible {
+        effects.push(.SetDockVisible { visible: now_visible })
+    }
+}
+
+priv fn push_status_and_menu_sync(mut effects: Vec<AppEffect>, state: AppState) {
+    let disp = state.status_item_display_state()
+    let title = match disp {
+        .Recording | .Paused => state.formatted_recording_elapsed(),
+        .Idle | .Starting => "",
+    }
+    effects.push(.SyncStatusItem { state: disp, title })
+    effects.push(.SyncMenus)
+}
+
+priv fn maybe_play_cue(mut effects: Vec<AppEffect>, state: AppState, cue: RecordingCueKind) {
+    if state.settings.play_sound_cues {
+        effects.push(.PlaySoundCue { cue })
+    }
+}
+
+priv fn next_preview_frame(state: AppState) -> ScreenRect {
+    let base = centered_window_frame(
+        ScreenSize {
+            width: DEFAULT_PREVIEW_WINDOW_WIDTH,
+            height: DEFAULT_PREVIEW_WINDOW_HEIGHT,
+        },
+        state.screen_visible_frame,
+    )
+    if state.previews.is_empty() {
+        return base
+    }
+    let last = state.previews[state.previews.len() - 1u64]
+    match last.window_frame {
+        .Some(prev_frame) => cascaded_preview_frame(base, prev_frame, state.screen_visible_frame),
+        .None => cascaded_preview_frame(base, base, state.screen_visible_frame),
+    }
+}
+
+priv fn sync_recent_recordings(mut state: AppState, next: Vec<str>) {
+    state.recent_recordings = next.clone()
+    state.settings.recent_recordings = next.clone()
+}
+
+priv fn compute_take_snapshot(
+    state: AppState,
+    overrides: TakeOverrides,
+) -> TakeSettingsSnapshot {
+    let effective_dir = if state.settings.output_directory.trim().is_empty() {
+        default_recordings_dir("")
+    } else {
+        state.settings.output_directory.clone()
+    }
+    let is_front = state.targets.is_selected_camera_front(state.settings.camera_device_id)
+    TakeSettingsSnapshot.from_settings(state.settings, overrides, effective_dir, is_front)
+}
+
+priv fn enter_capture_or_countdown(
+    mut state: AppState,
+    target: RecordingTarget,
+    overrides: TakeOverrides,
+    now_s: f64,
+) -> Vec<AppEffect> {
+    let effects: Vec<AppEffect> = []
+    if state.recorder.is_busy() || state.is_selecting_region {
+        return effects
+    }
+    if state.permissions.screen_recording != .Granted {
+        return state.open_window(.Welcome)
+    }
+
+    let was_dock = should_show_dock_icon(state)
+    state.last_clock_s = now_s
+    state.last_take_overrides = overrides
+    state.targets.overrides = TakeOverrides.none()
+
+    // Remember target for quick-record
+    let remembered = RememberedTarget.from_recording_target(target)
+    state.settings.remembered_target = .Some(remembered)
+    effects.push(.SaveSettings)
+
+    // Close picker if open during capture
+    if state.open_picker {
+        state.open_picker = false
+        if state.focused_window == .Some(.Picker) {
+            state.focused_window = .None
+        }
+        effects.push(.CloseWindow { win: .Picker })
+    }
+
+    let take = compute_take_snapshot(state, overrides)
+    state.active_target = .Some(target.clone())
+    state.active_take = .Some(take.clone())
+
+    // Pause audio metering during capture
+    if state.audio_meter.is_running {
+        state.audio_meter.stop()
+        effects.push(.StopAudioMeter)
+    }
+
+    if take.countdown_duration == 0u64 {
+        if take.record_camera {
+            state.camera_overlay_visible = true
+            effects.push(.PrepareCameraPreview { device_uid: take.camera_device_id.clone() })
+            effects.push(.OpenWindow { win: .CameraOverlay, placement: .Centered })
+        }
+        let started = try {
+            let _ = state.recorder.start_recording(now_s)?
+            true
+        } catch {
+            RecorderError.DuplicateStart
+            | RecorderError.InvalidTransition
+            | RecorderError.NotRecording
+            | RecorderError.NotPaused
+            | RecorderError.InvalidTimestamp => false,
+        }
+        if started {
+            effects.push(.StartCapture { target: target.clone(), take })
+            maybe_play_cue(mut effects, state, .Start)
+        }
+    } else {
+        let entered = try {
+            let _ = state.recorder.begin_countdown()?
+            true
+        } catch {
+            RecorderError.DuplicateStart
+            | RecorderError.InvalidTransition
+            | RecorderError.NotRecording
+            | RecorderError.NotPaused
+            | RecorderError.InvalidTimestamp => false,
+        }
+        if entered {
+            let shortcut_opt: Option<str> = match state.hotkeys.bindings.get(.ToggleRecording) {
+                .Some(b) if !state.hotkeys.is_failed(.ToggleRecording) => .Some(b.display_string()),
+                _ => .None,
+            }
+            state.countdown = .Some(CountdownModel.new(take.countdown_duration, shortcut_opt))
+            effects.push(.OpenWindow { win: .Countdown, placement: .Centered })
+            if take.record_camera {
+                state.camera_overlay_visible = true
+                effects.push(.PrepareCameraPreview { device_uid: take.camera_device_id.clone() })
+                effects.push(.OpenWindow { win: .CameraOverlay, placement: .Centered })
+            }
+        }
+    }
+
+    push_dock_sync_if_changed(mut effects, was_dock, state)
+    push_status_and_menu_sync(mut effects, state)
+    effects
+}
+
+// --- Explicit pure workflow transitions ---
+
+/// Handles launch permission preflight, welcome gate, hotkey setup, and initial source refresh.
+pub fn AppState.on_launch(mut state: AppState, input: LaunchCheckInput) -> Vec<AppEffect> {
+    let effects: Vec<AppEffect> = []
+    let was_dock = should_show_dock_icon(state)
+
+    let _ = state.permissions.refresh(
+        ScreenAccessCheck {
+            in_effect: input.screen_in_effect,
+            allowed_in_settings: input.screen_allowed_in_settings,
+        },
+        input.mic_state,
+        input.cam_state,
+    )
+
+    effects.push(.SyncHotkeys { bindings: state.hotkeys.bindings })
+
+    if should_show_welcome(state.settings.has_shown_welcome, state.permissions.screen_recording) {
+        state.open_welcome = true
+        state.focused_window = .Some(.Welcome)
+        effects.push(.OpenWindow { win: .Welcome, placement: .Centered })
+    }
+
+    // Never enumerate ScreenCaptureKit sources before screen access is granted.
+    if should_request_screen_capture_on_launch(state.permissions.screen_recording) {
+        effects.push(.RefreshSources)
+    }
+
+    push_dock_sync_if_changed(mut effects, was_dock, state)
+    push_status_and_menu_sync(mut effects, state)
+    effects
+}
+
+/// Opens or focuses a standard window (`Welcome`, `Picker`, `Settings`, `About`) or overlay.
+pub fn AppState.open_window(mut state: AppState, win: WinId) -> Vec<AppEffect> {
+    let effects: Vec<AppEffect> = []
+    let was_dock = should_show_dock_icon(state)
+
+    if state.is_window_open(win) {
+        state.focused_window = .Some(win)
+        if win is .Preview(pid) {
+            state.active_preview_id = .Some(pid)
+        }
+        effects.push(.FocusWindow { win })
+        effects.push(.SyncMenus)
+        return effects
+    }
+
+    match win {
+        .Welcome => {
+            state.open_welcome = true
+            state.focused_window = .Some(.Welcome)
+            effects.push(.OpenWindow { win: .Welcome, placement: .Centered })
+        },
+        .Picker => {
+            if state.recorder.is_busy() || state.is_selecting_region {
+                return effects
+            }
+            if state.permissions.screen_recording != .Granted {
+                return state.open_window(.Welcome)
+            }
+            state.open_picker = true
+            state.focused_window = .Some(.Picker)
+            effects.push(.OpenWindow { win: .Picker, placement: .Centered })
+            effects.push(.RefreshSources)
+            if state.settings.record_audio && state.settings.audio_source.captures_microphone() {
+                state.audio_meter.start(state.last_clock_s)
+                effects.push(.StartAudioMeter { device_uid: state.settings.audio_device_id.clone() })
+            }
+        },
+        .Settings => {
+            state.open_settings = true
+            state.focused_window = .Some(.Settings)
+            effects.push(.OpenWindow { win: .Settings, placement: .Centered })
+        },
+        .About => {
+            state.open_about = true
+            state.focused_window = .Some(.About)
+            effects.push(.OpenWindow { win: .About, placement: .Centered })
+        },
+        .Countdown | .CameraOverlay | .RegionOverlay | .Preview(_) => {
+            return effects
+        },
+    }
+
+    push_dock_sync_if_changed(mut effects, was_dock, state)
+    effects.push(.SyncMenus)
+    effects
+}
+
+/// Closes any tracked window and updates focus, dock policy, and menus.
+pub fn AppState.close_window(mut state: AppState, win: WinId) -> Vec<AppEffect> {
+    let effects: Vec<AppEffect> = []
+    if !state.is_window_open(win) {
+        return effects
+    }
+    let was_dock = should_show_dock_icon(state)
+
+    match win {
+        .Welcome => {
+            state.open_welcome = false
+            state.permissions.end_guide()
+            if !state.settings.has_shown_welcome {
+                state.settings.has_shown_welcome = true
+                effects.push(.SaveSettings)
+            }
+        },
+        .Picker => {
+            state.open_picker = false
+            if state.audio_meter.is_running {
+                state.audio_meter.stop()
+                effects.push(.StopAudioMeter)
+            }
+        },
+        .Settings => {
+            state.open_settings = false
+        },
+        .About => {
+            state.open_about = false
+        },
+        .Countdown => {
+            state.countdown = .None
+        },
+        .CameraOverlay => {
+            state.camera_overlay_visible = false
+        },
+        .RegionOverlay => {
+            state.is_selecting_region = false
+            state.region_state.cancel()
+        },
+        .Preview(pid) => {
+            let kept: Vec<PreviewSession> = []
+            for p in state.previews {
+                if p.id != pid {
+                    kept.push(p.clone())
+                }
+            }
+            state.previews = kept
+            if state.active_preview_id == .Some(pid) {
+                state.active_preview_id = if state.previews.is_empty() {
+                    .None
+                } else {
+                    .Some(state.previews[state.previews.len() - 1u64].id)
+                }
+            }
+            if state.pending_export_close_preview_id == .Some(pid) {
+                state.pending_export_close_preview_id = .None
+            }
+        },
+    }
+
+    if state.focused_window == .Some(win) {
+        state.focused_window = if !state.previews.is_empty() {
+            .Some(.Preview(state.previews[state.previews.len() - 1u64].id))
+        } else if state.open_picker {
+            .Some(.Picker)
+        } else if state.open_settings {
+            .Some(.Settings)
+        } else if state.open_welcome {
+            .Some(.Welcome)
+        } else if state.open_about {
+            .Some(.About)
+        } else {
+            .None
+        }
+    }
+
+    effects.push(.CloseWindow { win })
+    push_dock_sync_if_changed(mut effects, was_dock, state)
+    effects.push(.SyncMenus)
+    effects
+}
+
+/// Focuses an already-open window.
+pub fn AppState.focus_window(mut state: AppState, win: WinId) -> Vec<AppEffect> {
+    let effects: Vec<AppEffect> = []
+    if !state.is_window_open(win) {
+        return effects
+    }
+    state.focused_window = .Some(win)
+    if win is .Preview(pid) {
+        state.active_preview_id = .Some(pid)
+    }
+    effects.push(.FocusWindow { win })
+    effects.push(.SyncMenus)
+    effects
+}
+
+/// Dismisses Welcome; if screen recording is granted, immediately opens Picker.
+pub fn AppState.dismiss_welcome(mut state: AppState) -> Vec<AppEffect> {
+    let ready = state.permissions.screen_recording == .Granted
+    let effects = state.close_window(.Welcome)
+    if ready {
+        for e in move state.open_window(.Picker) {
+            effects.push(move e)
+        }
+    }
+    effects
+}
+
+/// Opens Settings directly to a specific tab (e.g., `.Shortcuts` from conflict banners).
+pub fn AppState.open_settings_pane(mut state: AppState, pane: SettingsTab) -> Vec<AppEffect> {
+    state.settings_pane = pane
+    state.open_window(.Settings)
+}
+
+/// Opens a recording in a Preview window, deduplicating by canonical file path and
+/// cascading each additional preview down and to the right.
+pub fn AppState.open_or_focus_preview(mut state: AppState, params: PreviewOpenParams) -> Vec<AppEffect> {
+    if state.find_preview_by_path(params.file_path) is .Some(existing_id) {
+        return state.focus_window(.Preview(existing_id))
+    }
+    let effects: Vec<AppEffect> = []
+    let was_dock = should_show_dock_icon(state)
+    let pid = state.next_preview_id
+    let .Some(session) = PreviewSession.new(pid, params) else {
+        state.banner_error = .Some("Could not open recording.")
+        effects.push(.SyncMenus)
+        return effects
+    }
+    state.next_preview_id = state.next_preview_id + 1u64
+    let frame = next_preview_frame(state)
+    session.window_frame = .Some(frame)
+    state.previews.push(session)
+    state.active_preview_id = .Some(pid)
+    state.focused_window = .Some(.Preview(pid))
+
+    effects.push(.OpenWindow { win: .Preview(pid), placement: .Frame(frame) })
+    push_dock_sync_if_changed(mut effects, was_dock, state)
+    effects.push(.SyncMenus)
+    effects
+}
+
+/// Handles a user close request on a preview window: prompts ONLY when an export is in flight.
+pub fn AppState.request_close_preview(mut state: AppState, preview_id: u64) -> Vec<AppEffect> {
+    match state.evaluate_preview_close(preview_id) {
+        .CloseNow => state.close_window(.Preview(preview_id)),
+        .ConfirmCancelExport => {
+            state.pending_export_close_preview_id = .Some(preview_id)
+            [.PromptExportCloseConfirmation { preview_id }]
+        },
+    }
+}
+
+/// Completes a confirmed or declined export-cancellation close on a preview window.
+pub fn AppState.confirm_close_preview_export(
+    mut state: AppState,
+    preview_id: u64,
+    confirmed: bool,
+) -> Vec<AppEffect> {
+    state.pending_export_close_preview_id = .None
+    if !confirmed {
+        return []
+    }
+    let effects: Vec<AppEffect> = []
+    if state.preview_index(preview_id) is .Some(idx) {
+        let _ = state.previews[idx].export_state.request_cancel()
+        state.previews[idx].export_state.finish_cancelled()
+        state.previews[idx].promised_export_count = 0u32
+        effects.push(.CancelExport { preview_id })
+    }
+    for e in move state.close_window(.Preview(preview_id)) {
+        effects.push(move e)
+    }
+    effects
+}
+
+/// Requests moving a preview's underlying file to the Trash.
+pub fn AppState.request_trash_preview(mut state: AppState, preview_id: u64) -> Vec<AppEffect> {
+    let .Some(idx) = state.preview_index(preview_id) else { return [] }
+    let path = state.previews[idx].file_path.clone()
+    state.previews[idx].confirm_trash = false
+    [.TrashFile { path, preview_id: .Some(preview_id) }]
+}
+
+/// Handles OS result of moving a preview's recording to Trash.
+pub fn AppState.on_trash_preview_result(
+    mut state: AppState,
+    preview_id: u64,
+    ok: bool,
+    error_message: Option<str>,
+) -> Vec<AppEffect> {
+    let .Some(idx) = state.preview_index(preview_id) else { return [] }
+    if !ok {
+        let msg = (error_message ?? "Could not move recording to Trash.").clone()
+        state.previews[idx].status_error = .Some(msg.clone())
+        state.banner_error = .Some(msg)
+        return [.SyncMenus]
+    }
+    let path = state.previews[idx].file_path.clone()
+    let updated = remove_recent_recording(state.recent_recordings.view_of(), path)
+    sync_recent_recordings(mut state, updated)
+    let effects = state.close_window(.Preview(preview_id))
+    effects.push(.SaveSettings)
+    effects
+}
+
+/// Starts recording a specific target with optional per-take overrides.
+pub fn AppState.start_recording_target(
+    mut state: AppState,
+    target: RecordingTarget,
+    overrides: TakeOverrides,
+    now_s: f64,
+) -> Vec<AppEffect> {
+    enter_capture_or_countdown(mut state, target, overrides, now_s)
+}
+
+/// Quick-records the remembered target if still valid; falls back to Picker otherwise.
+pub fn AppState.start_quick_record(
+    mut state: AppState,
+    overrides: TakeOverrides,
+    now_s: f64,
+) -> Vec<AppEffect> {
+    if state.recorder.is_busy() || state.is_selecting_region {
+        return []
+    }
+    if state.permissions.screen_recording != .Granted {
+        return state.open_window(.Welcome)
+    }
+    let .Some(remembered) = state.settings.remembered_target else {
+        return state.open_window(.Picker)
+    }
+    match revalidate_remembered_target(
+        remembered,
+        state.targets.displays.view_of(),
+        state.targets.windows.view_of(),
+    ) {
+        .Resolved(target) => enter_capture_or_countdown(mut state, target, overrides, now_s),
+        .FallbackToPicker => state.open_window(.Picker),
+    }
+}
+
+/// Enters interactive area selection on a display.
+pub fn AppState.begin_region_selection(
+    mut state: AppState,
+    display_id: u32,
+    bounds: ScreenRect,
+    backing_scale: f64,
+) -> Vec<AppEffect> {
+    if state.recorder.is_busy() || state.is_selecting_region {
+        return []
+    }
+    let effects: Vec<AppEffect> = []
+    let was_dock = should_show_dock_icon(state)
+    if state.open_picker {
+        state.open_picker = false
+        effects.push(.CloseWindow { win: .Picker })
+    }
+    state.is_selecting_region = true
+    state.region_display_id = display_id
+    state.region_state = RegionSelectionState.new(bounds, backing_scale)
+    effects.push(.OpenWindow { win: .RegionOverlay, placement: .Frame(bounds) })
+    push_dock_sync_if_changed(mut effects, was_dock, state)
+    push_status_and_menu_sync(mut effects, state)
+    effects
+}
+
+/// Commits the current region selection and transitions into countdown or capture.
+pub fn AppState.commit_region_selection(mut state: AppState, now_s: f64) -> Vec<AppEffect> {
+    if !state.is_selecting_region {
+        return []
+    }
+    let .Some(rect) = state.region_state.commit() else { return [] }
+    let area = AreaTarget { display_id: state.region_display_id, rect }
+    state.is_selecting_region = false
+    state.targets.selected_area = .Some(area)
+    let effects: Vec<AppEffect> = []
+    effects.push(.CloseWindow { win: .RegionOverlay })
+    let overrides = state.targets.overrides
+    for e in move enter_capture_or_countdown(mut state, .Area(area), overrides, now_s) {
+        effects.push(move e)
+    }
+    effects
+}
+
+/// Cancels an active countdown or region selection and tears down preview overlays.
+pub fn AppState.cancel_pending_start(mut state: AppState) -> Vec<AppEffect> {
+    let effects: Vec<AppEffect> = []
+    let had_pending = false
+
+    if state.is_selecting_region {
+        state.is_selecting_region = false
+        state.region_state.cancel()
+        effects.push(.CloseWindow { win: .RegionOverlay })
+        had_pending = true
+    }
+
+    if state.recorder.phase == .Countdown {
+        if state.countdown is .Some(cm) {
+            let next_cm = cm.clone()
+            next_cm.cancel()
+            state.countdown = .None
+        }
+        let _ = try {
+            state.recorder.cancel_countdown()?
+            true
+        } catch {
+            RecorderError.DuplicateStart
+            | RecorderError.InvalidTransition
+            | RecorderError.NotRecording
+            | RecorderError.NotPaused
+            | RecorderError.InvalidTimestamp => false,
+        }
+        effects.push(.CloseWindow { win: .Countdown })
+        had_pending = true
+    }
+
+    if state.camera_overlay_visible {
+        state.camera_overlay_visible = false
+        effects.push(.CloseWindow { win: .CameraOverlay })
+        effects.push(.DiscardCameraPreview)
+    }
+
+    if had_pending {
+        state.active_take = .None
+        state.active_target = .None
+        push_status_and_menu_sync(mut effects, state)
+    }
+    effects
+}
+
+priv fn launch_capture_after_countdown(mut state: AppState, now_s: f64) -> Vec<AppEffect> {
+    let effects: Vec<AppEffect> = []
+    state.last_clock_s = now_s
+    state.countdown = .None
+    effects.push(.CloseWindow { win: .Countdown })
+
+    let started = try {
+        let _ = state.recorder.start_recording(now_s)?
+        true
+    } catch {
+        RecorderError.DuplicateStart
+        | RecorderError.InvalidTransition
+        | RecorderError.NotRecording
+        | RecorderError.NotPaused
+        | RecorderError.InvalidTimestamp => false,
+    }
+    if started {
+        match (state.active_target.clone(), state.active_take.clone()) {
+            (.Some(target), .Some(take)) => {
+                effects.push(.StartCapture { target: target.clone(), take })
+                maybe_play_cue(mut effects, state, .Start)
+            },
+            _ => {},
+        }
+    }
+    push_status_and_menu_sync(mut effects, state)
+    effects
+}
+
+/// Advances the countdown by one second; starts capture automatically when it hits zero.
+pub fn AppState.tick_countdown(mut state: AppState, now_s: f64) -> Vec<AppEffect> {
+    let .Some(cm) = state.countdown.clone() else { return [] }
+    let outcome = cm.advance_tick()
+    if outcome == .Completed {
+        return launch_capture_after_countdown(mut state, now_s)
+    }
+    state.countdown = .Some(cm)
+    []
+}
+
+/// Skips remaining countdown seconds via Start Now and begins capture immediately.
+pub fn AppState.countdown_start_now(mut state: AppState, now_s: f64) -> Vec<AppEffect> {
+    let .Some(cm) = state.countdown.clone() else { return [] }
+    cm.start_now()
+    launch_capture_after_countdown(mut state, now_s)
+}
+
+/// Marks capture running at `now_s` (for direct start callbacks).
+pub fn AppState.on_recording_started(mut state: AppState, now_s: f64) -> Vec<AppEffect> {
+    state.last_clock_s = now_s
+    let effects: Vec<AppEffect> = []
+    if state.recorder.phase != .Recording {
+        let _ = try {
+            let _ = state.recorder.start_recording(now_s)?
+            true
+        } catch {
+            RecorderError.DuplicateStart
+            | RecorderError.InvalidTransition
+            | RecorderError.NotRecording
+            | RecorderError.NotPaused
+            | RecorderError.InvalidTimestamp => false,
+        }
+    }
+    push_status_and_menu_sync(mut effects, state)
+    effects
+}
+
+/// Toggles between `Recording` and `Paused` while capturing.
+pub fn AppState.toggle_pause(mut state: AppState, now_s: f64) -> Vec<AppEffect> {
+    let effects: Vec<AppEffect> = []
+    state.last_clock_s = now_s
+    if state.recorder.phase == .Recording {
+        let paused = try {
+            state.recorder.pause(now_s)?
+            true
+        } catch {
+            RecorderError.DuplicateStart
+            | RecorderError.InvalidTransition
+            | RecorderError.NotRecording
+            | RecorderError.NotPaused
+            | RecorderError.InvalidTimestamp => false,
+        }
+        if paused {
+            effects.push(.SetCapturePaused { paused: true })
+            maybe_play_cue(mut effects, state, .Pause)
+            push_status_and_menu_sync(mut effects, state)
+        }
+    } else if state.recorder.phase == .Paused {
+        let resumed = try {
+            state.recorder.resume(now_s)?
+            true
+        } catch {
+            RecorderError.DuplicateStart
+            | RecorderError.InvalidTransition
+            | RecorderError.NotRecording
+            | RecorderError.NotPaused
+            | RecorderError.InvalidTimestamp => false,
+        }
+        if resumed {
+            effects.push(.SetCapturePaused { paused: false })
+            maybe_play_cue(mut effects, state, .Resume)
+            push_status_and_menu_sync(mut effects, state)
+        }
+    }
+    effects
+}
+
+/// Begins stopping & finalizing an active or paused recording.
+pub fn AppState.request_stop_recording(mut state: AppState, now_s: f64) -> Vec<AppEffect> {
+    let effects: Vec<AppEffect> = []
+    if state.recorder.phase != .Recording && state.recorder.phase != .Paused {
+        return effects
+    }
+    state.last_clock_s = now_s
+    state.pending_discard_confirm = false
+    let ok = try {
+        state.recorder.begin_finalizing(now_s)?
+        true
+    } catch {
+        RecorderError.DuplicateStart
+        | RecorderError.InvalidTransition
+        | RecorderError.NotRecording
+        | RecorderError.NotPaused
+        | RecorderError.InvalidTimestamp => false,
+    }
+    if !ok {
+        return effects
+    }
+    if state.camera_overlay_visible {
+        state.camera_overlay_visible = false
+        effects.push(.CloseWindow { win: .CameraOverlay })
+    }
+    effects.push(.StopCapture)
+    push_status_and_menu_sync(mut effects, state)
+    effects
+}
+
+/// Completes normal finalization: records recent, runs post-recording action or deferred quit.
+pub fn AppState.on_recording_finalized(
+    mut state: AppState,
+    file_path: str,
+    meta: PreviewOpenParams,
+    now_s: f64,
+) -> Vec<AppEffect> {
+    let effects: Vec<AppEffect> = []
+    state.last_clock_s = now_s
+    if state.recorder.phase == .Finalizing {
+        let _ = try {
+            state.recorder.finish_finalizing()?
+            true
+        } catch {
+            RecorderError.DuplicateStart
+            | RecorderError.InvalidTransition
+            | RecorderError.NotRecording
+            | RecorderError.NotPaused
+            | RecorderError.InvalidTimestamp => false,
+        }
+    }
+    let post_action = match state.active_take {
+        .Some(take) => take.post_recording_action,
+        .None => state.settings.post_recording_action,
+    }
+    state.active_take = .None
+    state.active_target = .None
+
+    let canonical = canonicalize_file_path(file_path)
+    if !canonical.is_empty() {
+        let next_recents = add_recent_recording(
+            state.recent_recordings.view_of(),
+            canonical,
+            MAX_RECENT_RECORDINGS,
+        )
+        sync_recent_recordings(mut state, next_recents)
+        effects.push(.SaveSettings)
+    }
+
+    maybe_play_cue(mut effects, state, .Stop)
+    push_status_and_menu_sync(mut effects, state)
+
+    if state.pending_quit {
+        state.pending_quit = false
+        effects.push(.TerminateApp)
+        return effects
+    }
+
+    match post_action {
+        .Preview => {
+            for e in move state.open_or_focus_preview(meta) {
+                effects.push(move e)
+            }
+        },
+        .RevealInFinder => {
+            if !canonical.is_empty() {
+                effects.push(.RevealInFinder { path: canonical })
+            }
+        },
+        .DoNothing => {},
+    }
+    effects
+}
+
+/// Handles unexpected capture stream loss, saving playable partials when present.
+pub fn AppState.on_stream_loss(
+    mut state: AppState,
+    partial_path: Option<str>,
+    meta: Option<PreviewOpenParams>,
+    error_message: str,
+    now_s: f64,
+) -> Vec<AppEffect> {
+    let effects: Vec<AppEffect> = []
+    state.last_clock_s = now_s
+    if state.camera_overlay_visible {
+        state.camera_overlay_visible = false
+        effects.push(.CloseWindow { win: .CameraOverlay })
+    }
+    if state.recorder.phase == .Recording || state.recorder.phase == .Paused {
+        let _ = try {
+            state.recorder.begin_finalizing(now_s)?
+            true
+        } catch {
+            RecorderError.DuplicateStart
+            | RecorderError.InvalidTransition
+            | RecorderError.NotRecording
+            | RecorderError.NotPaused
+            | RecorderError.InvalidTimestamp => false,
+        }
+    }
+    if state.recorder.phase == .Finalizing {
+        let _ = try {
+            state.recorder.finish_finalizing()?
+            true
+        } catch {
+            RecorderError.DuplicateStart
+            | RecorderError.InvalidTransition
+            | RecorderError.NotRecording
+            | RecorderError.NotPaused
+            | RecorderError.InvalidTimestamp => false,
+        }
+    }
+    let post_action = match state.active_take {
+        .Some(take) => take.post_recording_action,
+        .None => state.settings.post_recording_action,
+    }
+    state.active_take = .None
+    state.active_target = .None
+    state.banner_error = .Some(error_message.clone())
+    maybe_play_cue(mut effects, state, .Stop)
+
+    if partial_path is .Some(raw_path) {
+        let canonical = canonicalize_file_path(raw_path)
+        if !canonical.is_empty() {
+            let next_recents = add_recent_recording(
+                state.recent_recordings.view_of(),
+                canonical,
+                MAX_RECENT_RECORDINGS,
+            )
+            sync_recent_recordings(mut state, next_recents)
+            effects.push(.SaveSettings)
+            if !state.pending_quit && post_action == .Preview {
+                if meta is .Some(open_params) {
+                    for e in move state.open_or_focus_preview(open_params) {
+                        effects.push(move e)
+                    }
+                }
+            }
+        }
+    }
+
+    push_status_and_menu_sync(mut effects, state)
+    if state.pending_quit {
+        state.pending_quit = false
+        effects.push(.TerminateApp)
+    }
+    effects
+}
+
+priv fn execute_discard_recording(mut state: AppState, now_s: f64) -> Vec<AppEffect> {
+    let effects: Vec<AppEffect> = []
+    state.last_clock_s = now_s
+    state.pending_discard_confirm = false
+    let ok = try {
+        state.recorder.begin_finalizing(now_s)?
+        true
+    } catch {
+        RecorderError.DuplicateStart
+        | RecorderError.InvalidTransition
+        | RecorderError.NotRecording
+        | RecorderError.NotPaused
+        | RecorderError.InvalidTimestamp => false,
+    }
+    if !ok {
+        return effects
+    }
+    if state.camera_overlay_visible {
+        state.camera_overlay_visible = false
+        effects.push(.CloseWindow { win: .CameraOverlay })
+    }
+    effects.push(.DiscardCapture)
+    push_status_and_menu_sync(mut effects, state)
+    effects
+}
+
+/// Requests discarding an active take, applying the >10s confirmation gate.
+pub fn AppState.request_discard_recording(
+    mut state: AppState,
+    from_shortcut: bool,
+    now_s: f64,
+) -> Vec<AppEffect> {
+    if state.recorder.phase != .Recording && state.recorder.phase != .Paused {
+        return []
+    }
+    state.last_clock_s = now_s
+    let elapsed = state.recorder.active_elapsed_s(now_s)
+    if requires_discard_confirmation(from_shortcut, elapsed) {
+        state.pending_discard_confirm = true
+        return [.PromptDiscardConfirmation]
+    }
+    execute_discard_recording(mut state, now_s)
+}
+
+/// Completes a discard confirmation dialog.
+pub fn AppState.confirm_discard_recording(
+    mut state: AppState,
+    confirmed: bool,
+    now_s: f64,
+) -> Vec<AppEffect> {
+    state.pending_discard_confirm = false
+    if !confirmed {
+        return []
+    }
+    execute_discard_recording(mut state, now_s)
+}
+
+/// Completes discard finalization without adding the take to recents.
+pub fn AppState.on_recording_discarded(
+    mut state: AppState,
+    warning: Option<str>,
+) -> Vec<AppEffect> {
+    let effects: Vec<AppEffect> = []
+    if state.recorder.phase == .Finalizing {
+        let _ = try {
+            state.recorder.finish_finalizing()?
+            true
+        } catch {
+            RecorderError.DuplicateStart
+            | RecorderError.InvalidTransition
+            | RecorderError.NotRecording
+            | RecorderError.NotPaused
+            | RecorderError.InvalidTimestamp => false,
+        }
+    }
+    state.active_take = .None
+    state.active_target = .None
+    if warning is .Some(w) {
+        state.banner_error = .Some(w.clone())
+    }
+    maybe_play_cue(mut effects, state, .Discard)
+    effects.push(.ShowToast { message: "Recording discarded" })
+    push_status_and_menu_sync(mut effects, state)
+    if state.pending_quit {
+        state.pending_quit = false
+        effects.push(.TerminateApp)
+    }
+    effects
+}
+
+/// Updates settings cleanly, synchronizing camera placement, recents, and hotkeys.
+pub fn AppState.update_settings(mut state: AppState, next: AppSettings) -> Vec<AppEffect> {
+    let clean = next.sanitized()
+    let hotkeys_changed = clean.hotkeys != state.settings.hotkeys
+    state.camera_placement = clean.camera_placement
+    state.recent_recordings = clean.recent_recordings.clone()
+    state.hotkeys.bindings = clean.hotkeys
+    state.settings = clean
+    let effects: Vec<AppEffect> = [.SaveSettings, .SyncMenus]
+    if hotkeys_changed && !state.hotkeys.is_suspended() {
+        effects.push(.SyncHotkeys { bindings: state.hotkeys.bindings })
+    }
+    effects
+}
+
+pub fn AppState.apply_capture_profile(mut state: AppState, profile: CaptureProfile) -> Vec<AppEffect> {
+    state.settings.apply_profile(profile)
+    [.SaveSettings, .SyncMenus]
+}
+
+pub fn AppState.save_custom_profile(
+    mut state: AppState,
+    name: str,
+    new_id: str,
+) -> Vec<AppEffect> {
+    if state.settings.save_current_as_profile(name, new_id).is_some() {
+        [.SaveSettings]
+    } else {
+        []
+    }
+}
+
+pub fn AppState.delete_custom_profile(mut state: AppState, id: str) -> Vec<AppEffect> {
+    if state.settings.delete_custom_profile(id) {
+        [.SaveSettings]
+    } else {
+        []
+    }
+}
+
+pub fn AppState.update_camera_placement(mut state: AppState, placement: CameraPlacement) -> Vec<AppEffect> {
+    let clean = placement.sanitized()
+    state.camera_placement = clean
+    state.settings.camera_placement = clean
+    [.SaveSettings]
+}
+
+pub fn AppState.update_camera_shape(mut state: AppState, shape: CameraShape) -> Vec<AppEffect> {
+    state.settings.camera_shape = shape
+    [.SaveSettings]
+}
+
+/// Reference-counted hotkey suspension (used while recording a new shortcut in Settings).
+pub fn AppState.suspend_hotkeys(mut state: AppState) -> Vec<AppEffect> {
+    if state.hotkeys.suspend() {
+        [.SuspendHotkeys]
+    } else {
+        []
+    }
+}
+
+pub fn AppState.resume_hotkeys(mut state: AppState) -> Vec<AppEffect> {
+    if state.hotkeys.resume() {
+        [.ResumeHotkeys, .SyncHotkeys { bindings: state.hotkeys.bindings }]
+    } else {
+        []
+    }
+}
+
+/// Dispatches a global hotkey action, ignoring triggers while hotkeys are suspended.
+pub fn AppState.dispatch_hotkey(
+    mut state: AppState,
+    action: HotkeyAction,
+    now_s: f64,
+) -> Vec<AppEffect> {
+    if state.hotkeys.is_suspended() {
+        return []
+    }
+    state.last_clock_s = now_s
+    match action {
+        .ToggleRecording => match state.recorder.phase {
+            .Finalizing => [],
+            .Recording | .Paused => state.request_stop_recording(now_s),
+            .Countdown => state.cancel_pending_start(),
+            .Idle | .Error => {
+                if state.is_selecting_region {
+                    state.cancel_pending_start()
+                } else {
+                    state.start_quick_record(TakeOverrides.none(), now_s)
+                }
+            },
+        },
+        .PauseRecording => state.toggle_pause(now_s),
+        .DiscardRecording => state.request_discard_recording(true, now_s),
+        .OpenPicker => state.open_window(.Picker),
+    }
+}
+
+/// Handles quit requests according to `QuitDecision`.
+pub fn AppState.request_quit(mut state: AppState, now_s: f64) -> Vec<AppEffect> {
+    match state.evaluate_quit() {
+        .QuitNow => [.TerminateApp],
+        .DeferStopRecording => {
+            state.pending_quit = true
+            if state.recorder.phase == .Finalizing {
+                []
+            } else {
+                state.request_stop_recording(now_s)
+            }
+        },
+        .ConfirmActiveExport => {
+            state.pending_quit = true
+            [.PromptQuitExportConfirmation]
+        },
+    }
+}
+
+/// Resolves user confirmation for quitting while an export is active.
+pub fn AppState.confirm_quit_during_export(mut state: AppState, confirmed: bool) -> Vec<AppEffect> {
+    if !confirmed {
+        state.pending_quit = false
+        return []
+    }
+    let effects: Vec<AppEffect> = []
+    for i in 0u64..state.previews.len() {
+        if state.previews[i].has_in_flight_export() {
+            let pid = state.previews[i].id
+            let _ = state.previews[i].export_state.request_cancel()
+            state.previews[i].export_state.finish_cancelled()
+            state.previews[i].promised_export_count = 0u32
+            effects.push(.CancelExport { preview_id: pid })
+        }
+    }
+    state.pending_quit = false
+    effects.push(.TerminateApp)
+    effects
+}
+
+/// Dispatches a command activated from the status bar menu or app menu bar.
+pub fn AppState.handle_menu_action(
+    mut state: AppState,
+    action: MenuAction,
+    now_s: f64,
+) -> Vec<AppEffect> {
+    state.last_clock_s = now_s
+    match action {
+        .StartRecording => state.open_window(.Picker),
+        .QuickRecord => state.start_quick_record(TakeOverrides.none(), now_s),
+        .CancelPendingStart => state.cancel_pending_start(),
+        .StopRecording => state.request_stop_recording(now_s),
+        .PauseOrResume => state.toggle_pause(now_s),
+        .DiscardRecording => state.request_discard_recording(false, now_s),
+        .OpenRecent(idx) => {
+            if idx >= state.recent_recordings.len() {
+                return []
+            }
+            let path = state.recent_recordings[idx].clone()
+            if state.find_preview_by_path(path) is .Some(pid) {
+                return state.focus_window(.Preview(pid))
+            }
+            [.LoadAndOpenPreview { file_path: path }]
+        },
+        .ClearRecents => {
+            sync_recent_recordings(mut state, [])
+            [.SaveSettings, .SyncMenus]
+        },
+        .OpenRecordingsFolder => {
+            let dir = if state.settings.output_directory.trim().is_empty() {
+                default_recordings_dir("")
+            } else {
+                state.settings.output_directory.clone()
+            }
+            [.OpenFolder { path: dir }]
+        },
+        .GrantAccess => {
+            state.permissions.begin_guide(.ScreenRecording)
+            let effects = state.open_window(.Welcome)
+            effects.push(.OpenSystemSettings { url: PrivacyPermission.ScreenRecording.settings_url() })
+            effects
+        },
+        .RelaunchReel => [.RelaunchApp],
+        .OpenSettings => state.open_window(.Settings),
+        .OpenShortcutsSettings => state.open_settings_pane(.Shortcuts),
+        .OpenAbout => state.open_window(.About),
+        .CheckForUpdates => [.CheckForUpdates],
+        .DismissError => {
+            state.banner_error = .None
+            state.recorder.clear_error()
+            [.SyncMenus]
+        },
+        .QuitReel => state.request_quit(now_s),
+        .Undo => {
+            let .Some(pid) = state.active_preview_id else { return [] }
+            let .Some(idx) = state.preview_index(pid) else { return [] }
+            let res = state.previews[idx].undo()
+            if !res.changed {
+                return []
+            }
+            let path = state.previews[idx].file_path.clone()
+            let xattr = state.previews[idx].encoded_edits_xattr()
+            [
+                .PersistPreviewEdits { preview_id: pid, file_path: path, xattr_json: xattr, debounce: false },
+                .SyncMenus,
+            ]
+        },
+        .Redo => {
+            let .Some(pid) = state.active_preview_id else { return [] }
+            let .Some(idx) = state.preview_index(pid) else { return [] }
+            let res = state.previews[idx].redo()
+            if !res.changed {
+                return []
+            }
+            let path = state.previews[idx].file_path.clone()
+            let xattr = state.previews[idx].encoded_edits_xattr()
+            [
+                .PersistPreviewEdits { preview_id: pid, file_path: path, xattr_json: xattr, debounce: false },
+                .SyncMenus,
+            ]
+        },
+        .Cut | .Copy | .Paste | .SelectAll | .MinimizeWindow | .BringAllToFront => [],
+        .CloseWindow => match state.focused_window {
+            .Some(.Preview(pid)) => state.request_close_preview(pid),
+            .Some(w) => state.close_window(w),
+            .None => [],
+        },
+        .FocusWindow(w) => state.focus_window(w),
+        .FocusPreview(pid) => state.focus_window(.Preview(pid)),
+    }
+}
+
+/// Single unified pure entry point applying any `AppIntent` and returning effects to execute.
+pub fn AppState.apply_intent(mut state: AppState, intent: AppIntent) -> Vec<AppEffect> {
+    match intent {
+        .Launch(input) => state.on_launch(input),
+        .OpenWindow(win) => state.open_window(win),
+        .CloseWindow(win) => state.close_window(win),
+        .FocusWindow(win) => state.focus_window(win),
+        .DismissWelcome => state.dismiss_welcome(),
+        .OpenSettingsPane(pane) => state.open_settings_pane(pane),
+        .MenuCommand { action, now_s } => state.handle_menu_action(action, now_s),
+        .HotkeyTriggered { action, now_s } => state.dispatch_hotkey(action, now_s),
+        .SuspendHotkeys => state.suspend_hotkeys(),
+        .ResumeHotkeys => state.resume_hotkeys(),
+        .StartTarget { target, overrides, now_s } => state.start_recording_target(target, overrides, now_s),
+        .BeginRegionSelection { display_id, bounds, backing_scale } => {
+            state.begin_region_selection(display_id, bounds, backing_scale)
+        },
+        .CommitRegionSelection { now_s } => state.commit_region_selection(now_s),
+        .CancelPendingStart => state.cancel_pending_start(),
+        .CountdownTick { now_s } => state.tick_countdown(now_s),
+        .CountdownStartNow { now_s } => state.countdown_start_now(now_s),
+        .RecordingStarted { now_s } => state.on_recording_started(now_s),
+        .TogglePause { now_s } => state.toggle_pause(now_s),
+        .RequestStopRecording { now_s } => state.request_stop_recording(now_s),
+        .RecordingFinalized { file_path, meta, now_s } => {
+            state.on_recording_finalized(file_path, meta, now_s)
+        },
+        .StreamLost { partial_path, meta, error_message, now_s } => {
+            state.on_stream_loss(partial_path, meta, error_message, now_s)
+        },
+        .RequestDiscard { from_shortcut, now_s } => {
+            state.request_discard_recording(from_shortcut, now_s)
+        },
+        .ConfirmDiscard { confirmed, now_s } => state.confirm_discard_recording(confirmed, now_s),
+        .RecordingDiscarded { warning } => state.on_recording_discarded(warning),
+        .OpenPreview(params) => state.open_or_focus_preview(params),
+        .RequestClosePreview { preview_id } => state.request_close_preview(preview_id),
+        .ConfirmClosePreviewExport { preview_id, confirmed } => {
+            state.confirm_close_preview_export(preview_id, confirmed)
+        },
+        .RequestTrashPreview { preview_id } => state.request_trash_preview(preview_id),
+        .TrashPreviewResult { preview_id, ok, error_message } => {
+            state.on_trash_preview_result(preview_id, ok, error_message)
+        },
+        .UpdateSettings(s) => state.update_settings(s),
+        .ApplyProfile(p) => state.apply_capture_profile(p),
+        .SaveCustomProfile { name, new_id } => state.save_custom_profile(name, new_id),
+        .DeleteCustomProfile { id } => state.delete_custom_profile(id),
+        .UpdateCameraPlacement(p) => state.update_camera_placement(p),
+        .UpdateCameraShape(s) => state.update_camera_shape(s),
+        .DismissBannerError => {
+            state.banner_error = .None
+            state.recorder.clear_error()
+            [.SyncMenus]
+        },
+        .RequestQuit { now_s } => state.request_quit(now_s),
+        .ConfirmQuitExport { confirmed } => state.confirm_quit_during_export(confirmed),
+    }
+}

@@ -33,7 +33,9 @@ test "zoom non-overlapping invariants for add, resize, and move within neighbors
         false
     } catch {
         ZoomEditError.InvalidSpan => true,
-        _ => false,
+        ZoomEditError.DuplicateId
+        | ZoomEditError.OverlapsExistingScene
+        | ZoomEditError.SceneNotFound => false,
     }
     assert too_short
 
@@ -43,7 +45,9 @@ test "zoom non-overlapping invariants for add, resize, and move within neighbors
         false
     } catch {
         ZoomEditError.OverlapsExistingScene => true,
-        _ => false,
+        ZoomEditError.DuplicateId
+        | ZoomEditError.InvalidSpan
+        | ZoomEditError.SceneNotFound => false,
     }
     assert overlaps
 

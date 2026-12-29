@@ -380,7 +380,7 @@ pub fn zoom_transition_state(time_s: f64, scene: ZoomScene) -> Option<ZoomFrameS
 }
 
 /// A zoom scene segment mapped onto compacted (post-cut) output time for export/playback.
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct ZoomRenderScene {
     pub output_start_s: f64,
     pub output_end_s: f64,
