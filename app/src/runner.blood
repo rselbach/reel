@@ -121,6 +121,7 @@ pub fn build_shell(m: AppModel, mut sh: ui.app.Shell<HostWin, AppMsg>) {
                 kind: .Standard {
                     initial_size: ui.Size.new(reel_ui.PICKER_WINDOW_W, reel_ui.PICKER_WINDOW_H)
                     min: .Some(ui.Size.new(640.0, 500.0))
+                    toolbar: .Unified { sidebar_w: 0.0 }
                     close: .Ask
                 }
                 theme: .Dark
@@ -143,6 +144,7 @@ pub fn build_shell(m: AppModel, mut sh: ui.app.Shell<HostWin, AppMsg>) {
                 kind: .Standard {
                     initial_size: ui.Size.new(reel_ui.SETTINGS_WINDOW_W, reel_ui.SETTINGS_WINDOW_H)
                     min: .Some(ui.Size.new(600.0, 520.0))
+                    toolbar: .Unified { sidebar_w: 0.0 }
                     close: .Ask
                 }
                 theme: .Dark
@@ -265,6 +267,7 @@ pub fn build_shell(m: AppModel, mut sh: ui.app.Shell<HostWin, AppMsg>) {
                     initial_size: ui.Size.new(reel_ui.EDITOR_WINDOW_W, reel_ui.EDITOR_WINDOW_H)
                     initial_origin: origin
                     min: .Some(ui.Size.new(760.0, 560.0))
+                    toolbar: .Unified { sidebar_w: 0.0 }
                     close: .Ask
                 }
                 theme: .Dark
@@ -1724,6 +1727,67 @@ priv fn bgra_to_rgba(src: [u8]) -> Vec<u8> {
     out
 }
 
+/// Center-crops a BGRA8 camera frame to a 1:1 square so the circular/rounded-square
+/// camera overlay never squishes a 16:9 webcam feed, optionally mirroring horizontally.
+pub fn crop_square_bgra(frame: reel_mac.ImageFrame, mirror: bool) -> reel_mac.ImageFrame {
+    let w = frame.width.to_u64()
+    let h = frame.height.to_u64()
+    if w == 0u64 || h == 0u64 || frame.bytes.len() < w * h * 4u64 {
+        return frame.clone()
+    }
+    if w == h && !mirror {
+        return frame.clone()
+    }
+    let side = if w < h { w } else { h }
+    let x0 = (w - side) / 2u64
+    let y0 = (h - side) / 2u64
+    let out = Vec.with_capacity<u8>(side * side * 4u64)
+    let src = frame.bytes.view_of()
+    for y in 0u64..side {
+        let src_row = (y0 + y) * w
+        if mirror {
+            for x in 0u64..side {
+                let sx = x0 + (side - 1u64 - x)
+                let off = (src_row + sx) * 4u64
+                out.push(src[off])
+                out.push(src[off + 1u64])
+                out.push(src[off + 2u64])
+                out.push(src[off + 3u64])
+            }
+        } else {
+            let start = (src_row + x0) * 4u64
+            let end = start + side * 4u64
+            for i in start..end {
+                out.push(src[i])
+            }
+        }
+    }
+    reel_mac.ImageFrame {
+        width: side.to_u32()
+        height: side.to_u32()
+        bytes: move out
+    }
+}
+
+priv fn is_selected_camera_front(core: reel_core.AppState) -> bool {
+    if core.settings.camera_device_id is .Some(uid) {
+        for dev in core.targets.camera_devices {
+            if dev.uid == uid {
+                return dev.is_front
+            }
+        }
+    }
+    for dev in core.targets.camera_devices {
+        if dev.is_default {
+            return dev.is_front
+        }
+    }
+    if !core.targets.camera_devices.is_empty() {
+        return core.targets.camera_devices[0u64].is_front
+    }
+    true
+}
+
 priv fn upload_bgra_frame(
     mut sh: ui.Window,
     slot_raw: u32,
@@ -1827,12 +1891,14 @@ pub fn flush_runner_ops(
         }
     }
 
-    // 3. Camera preview frame upload.
+    // 3. Camera preview frame upload (center-cropped 1:1 square so 16:9 feeds never squish).
     if std.mem.take(mut m.rt.pending_camera_frame) is .Some(frame) {
+        let should_mirror = m.ui.settings_mirror_front_camera && is_selected_camera_front(m.core)
+        let squared = crop_square_bgra(frame, should_mirror)
         let prev = m.ui.camera_image
         let next_id = prev
         let uploaded = r.with_window(.Core(.CameraOverlay), |mut sh| {
-            next_id = upload_bgra_frame(mut sh, CAMERA_EXTERNAL_SLOT_RAW, prev, frame)
+            next_id = upload_bgra_frame(mut sh, CAMERA_EXTERNAL_SLOT_RAW, prev, squared)
         })
         if uploaded {
             m.ui.camera_image = next_id

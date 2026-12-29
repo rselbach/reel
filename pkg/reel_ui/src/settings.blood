@@ -1227,7 +1227,10 @@ priv fn draw_shortcuts_tab(vm: SettingsViewModel, mut v: ui.View<SettingsMsg>, t
 pub fn draw_settings(vm: SettingsViewModel, mut v: ui.View<SettingsMsg>) {
     let t = Theme.from_prefs(vm.theme)
     let bg_st = v.style(t.window_bg())
-    let header_st = v.style(t.bar_style().with_pad_xy(SPACE_5, SPACE_3))
+    let header_st = v.style(ui.Style {
+        pad: ui.Insets { top: SPACE_3, right: SPACE_5, bottom: SPACE_3, left: 84.0 }
+        ..t.bar_style()
+    })
     let footer_st = v.style(t.bar_style().with_pad_xy(SPACE_5, SPACE_3))
     let title_st = v.style(t.text_heading())
 

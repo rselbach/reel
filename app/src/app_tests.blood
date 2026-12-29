@@ -663,3 +663,37 @@ test "settings persistence, menu diffing, discard, disk-low stop, and stream los
         assert model.core.banner_error is .Some(_)
     }
 }
+
+test "camera preview center-crops 16:9 BGRA frames to 1:1 square with optional horizontal mirror" {
+    // 6x2 BGRA frame: center 2x2 square spans columns x=2..4 on rows y=0..2.
+    let bytes: Vec<u8> = []
+    for y in 0u32..2u32 {
+        for x in 0u32..6u32 {
+            bytes.push((x * 10u32 + y).to_u8())
+            bytes.push(100u8)
+            bytes.push(200u8)
+            bytes.push(255u8)
+        }
+    }
+    let src = reel_mac.ImageFrame { width: 6u32, height: 2u32, bytes: move bytes }
+
+    let unmirrored = crop_square_bgra(src, false)
+    assert unmirrored.width == 2u32
+    assert unmirrored.height == 2u32
+    assert unmirrored.bytes.len() == 16u64
+    // Row 0: x=2 (20), x=3 (30); Row 1: x=2 (21), x=3 (31)
+    assert unmirrored.bytes[0u64] == 20u8
+    assert unmirrored.bytes[4u64] == 30u8
+    assert unmirrored.bytes[8u64] == 21u8
+    assert unmirrored.bytes[12u64] == 31u8
+
+    let mirrored = crop_square_bgra(src, true)
+    assert mirrored.width == 2u32
+    assert mirrored.height == 2u32
+    assert mirrored.bytes.len() == 16u64
+    // Row 0 mirrored: x=3 (30), x=2 (20); Row 1 mirrored: x=3 (31), x=2 (21)
+    assert mirrored.bytes[0u64] == 30u8
+    assert mirrored.bytes[4u64] == 20u8
+    assert mirrored.bytes[8u64] == 31u8
+    assert mirrored.bytes[12u64] == 21u8
+}

@@ -553,7 +553,10 @@ priv fn draw_editor_popovers(vm: EditorViewModel, mut v: ui.View<EditorMsg>, t: 
 pub fn draw_editor(vm: EditorViewModel, mut v: ui.View<EditorMsg>) {
     let t = Theme.from_prefs(vm.theme)
     let bg_st = v.style(t.window_bg())
-    let header_st = v.style(t.bar_style().with_pad_xy(SPACE_5, SPACE_2))
+    let header_st = v.style(ui.Style {
+        pad: ui.Insets { top: SPACE_2, right: SPACE_5, bottom: SPACE_2, left: 84.0 }
+        ..t.bar_style()
+    })
     let transport_st = v.style(t.bar_style().with_pad_xy(SPACE_5, SPACE_2))
     let tools_st = v.style(ui.Style {
         bg: .Some(t.desk)
