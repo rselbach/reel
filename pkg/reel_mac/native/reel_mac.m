@@ -382,6 +382,18 @@ static int32_t rm_cg_pixels(CGImageRef img, BOOL bgra, uint8_t *out, size_t cap,
     CGColorSpaceRelease(cs); if (!ctx) return -1;
     CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), img); CGContextRelease(ctx); return 0;
 }
+// Read just the selected window, in the same Quartz coordinates as SCWindow.frame.
+int32_t reel_mac_window_bounds(uint32_t wid, double *out, size_t cap) {
+    if (!out || cap < 4) return 0;
+    @autoreleasepool {
+        NSArray *rows = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, wid));
+        NSDictionary *bounds = [rows.firstObject objectForKey:(__bridge NSString *)kCGWindowBounds];
+        CGRect r;
+        if (!bounds || !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)bounds, &r) || CGRectIsEmpty(r)) return 0;
+        out[0] = r.origin.x; out[1] = r.origin.y; out[2] = r.size.width; out[3] = r.size.height;
+        return 1;
+    }
+}
 uint64_t reel_mac_enum_sources(uint8_t *out, size_t cap) {
     SCShareableContent *sc = rm_shareable();
     NSMutableArray *disp = [NSMutableArray new], *wins = [NSMutableArray new], *aud = [NSMutableArray new], *cams = [NSMutableArray new];

@@ -4,8 +4,8 @@ namespace reel_core
 // 1. Countdown sequence & ring progress math
 // ============================================================================
 
-/// Side length (points) of the square non-activating countdown HUD.
-pub const COUNTDOWN_HUD_SIZE: f64 = 184.0
+/// Transparent window around the 226pt stopwatch and controls, including shadow space.
+pub const COUNTDOWN_HUD_SIZE: f64 = 274.0
 
 /// A 2D rectangle (bottom-left origin) used for HUD, window, and compositor layout.
 @derive(Copy, Eq, Show)
@@ -61,7 +61,7 @@ pub fn countdown_ring_remaining(seconds_into_tick: f64) -> f64 {
     std.f64.min(1.0, std.f64.max(0.0, 1.0 - seconds_into_tick))
 }
 
-/// Centers the 184x184 countdown HUD over `reference`, clamping inside `screen` when provided.
+/// Centers the countdown HUD over `reference`, clamping inside `screen` when provided.
 pub fn countdown_hud_frame(
     reference: CompositorRect,
     screen: Option<CompositorRect>,
@@ -167,11 +167,13 @@ pub fn CountdownModel.set_tick_elapsed(mut m: CountdownModel, seconds_into_tick:
     }
 }
 
-pub fn CountdownModel.ring_progress(m: CountdownModel) -> f64 {
-    if m.outcome != .InProgress {
+/// A single sweep across the whole delay. Reduced motion steps only at numeral changes.
+pub fn CountdownModel.ring_progress(m: CountdownModel, reduced_motion: bool = false) -> f64 {
+    if m.outcome != .InProgress || m.total_seconds == 0u64 {
         return 0.0
     }
-    countdown_ring_remaining(m.elapsed_in_tick_s)
+    let tick = if reduced_motion { 1.0 } else { countdown_ring_remaining(m.elapsed_in_tick_s) }
+    (m.remaining_seconds.to_f64() - 1.0 + tick) / m.total_seconds.to_f64()
 }
 
 pub fn CountdownModel.advance_tick(mut m: CountdownModel) -> CountdownOutcome {

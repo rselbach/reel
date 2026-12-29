@@ -1,9 +1,9 @@
 namespace reel_ui
 
-/// Flat view model for the non-activating Countdown HUD FloatingPanel.
+/// Flat view model for the countdown overlay.
 pub struct CountdownViewModel {
     pub count: u32 = 3u32
-    /// Fraction of the current second remaining in [0.0, 1.0].
+    /// Fraction of the entire countdown remaining in [0.0, 1.0].
     pub progress: f32 = 1.0
     pub is_cancelled: bool = false
     pub shortcut_label: Option<str> = .None
@@ -27,167 +27,143 @@ pub fn CountdownViewModel.action_hint(vm: CountdownViewModel) -> str {
     }
 }
 
-/// Draws the non-activating Countdown HUD card with blurred dark surface,
-/// emptying progress ring, big countdown numeral (or cancelled X), Start Now,
-/// Cancel, and active shortcut hint.
-pub fn draw_countdown_overlay(vm: CountdownViewModel, mut v: ui.View<CountdownMsg>) {
-    let t = Theme.from_prefs(vm.theme)
-    let hud_st = v.style(ui.Style {
-        bg: .Some(t.hud_bg)
-        color: .Some(t.ink)
-        radius: RADIUS_HUD
-        border_w: if t.prefs.high_contrast { 2.0 } else { 1.0 }
-        border: .Some(if t.prefs.high_contrast { t.focus_ring } else { t.border_strong })
-        pad: ui.Insets.xy(SPACE_3, SPACE_3)
-        vibrancy: true
-        frost: 0.85
-        shadow_blur: 24.0
-        shadow_dy: 8.0
-        shadow_alpha: 0.55
-        ..ui.Style.plain()
+priv const DIAL_SIZE: f32 = 166.0
+
+priv fn dial_stroke(ink: ui.Color, width: f32) -> ui.canvas.StrokeStyle {
+    ui.canvas.StrokeStyle { ink, width, caps: ui.CAP_ROUND }
+}
+
+priv fn draw_dial(vm: CountdownViewModel, t: Theme, accent: ui.Color, mut v: ui.View<CountdownMsg>) {
+    let surface = v.style(t.hud_surface(true))
+    let size = ui.Sizing.Fixed { pt: DIAL_SIZE }
+    let white = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    let numeral = v.style(ui.Style {
+        color: .Some(white)
+        font: t.font_countdown(vm.count)
+        text_trim: .Cap
+        text_align: .Some(.Center)
     })
-    let numeral_st = v.style(ui.Style {
-        color: .Some(t.ink)
-        font: t.font_countdown()
-        text_align: .Some(ui.TextAlign.Center)
-        ..ui.Style.plain()
-    })
-    let hint_st = v.style(ui.Style {
-        color: .Some(t.dim)
-        font: t.font_caption()
-        text_align: .Some(ui.TextAlign.Center)
-        ..ui.Style.plain()
-    })
-    let cancel_btn_st = v.style(ui.Style {
-        bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.16))
-        hover_bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.24))
-        pressed_bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.32))
-        color: .Some(t.ink)
-        border_w: if t.prefs.high_contrast { 1.5 } else { 1.0 }
-        border: .Some(if t.prefs.high_contrast { t.focus_ring } else { t.border_subtle })
+    let hc = vm.theme.high_contrast
+    let progress = std.num.clamp(vm.progress, 0.0, 1.0)
+    let cancelled = vm.is_cancelled
+    v.stack("ring-group", ui.Box { w: size, h: size, style: surface }) { mut v =>
+        v.canvas_static("ring-canvas", ui.Size.new(DIAL_SIZE, DIAL_SIZE)) { mut c =>
+            let mid = DIAL_SIZE * 0.5
+            let center = ui.canvas.Pt.new(mid, mid)
+            let track = ui.Color.srgb(255u8, 255u8, 255u8, if hc { 0.32 } else { 0.13 })
+            c.arc(center, 71.0, 0.0, std.f32.TAU, dial_stroke(track, 5.0))
+            if cancelled {
+                let cross = dial_stroke(white, 5.0)
+                c.line(ui.canvas.Pt.new(mid - 16.0, mid - 16.0), ui.canvas.Pt.new(mid + 16.0, mid + 16.0), cross)
+                c.line(ui.canvas.Pt.new(mid - 16.0, mid + 16.0), ui.canvas.Pt.new(mid + 16.0, mid - 16.0), cross)
+            } else {
+                let start = -std.f32.HALF_PI
+                if progress > 0.0 {
+                    c.arc(center, 71.0, start, start + std.f32.TAU * progress, dial_stroke(accent, 5.0))
+                }
+                let minor = dial_stroke(ui.Color.srgb(255u8, 255u8, 255u8, if hc { 0.6 } else { 0.32 }), 1.0)
+                let major = dial_stroke(ui.Color.srgb(255u8, 255u8, 255u8, 0.8), 1.6)
+                for i in 0u64..60u64 {
+                    let a = i.to_f32() * std.f32.TAU / 60.0
+                    let x = std.f32.cos(a)
+                    let y = std.f32.sin(a)
+                    let long = i % 5u64 == 0u64
+                    let inner: f32 = if long { 55.0 } else { 59.0 }
+                    c.line(
+                        ui.canvas.Pt.new(mid + 62.0 * x, mid + 62.0 * y),
+                        ui.canvas.Pt.new(mid + inner * x, mid + inner * y),
+                        if long { major } else { minor },
+                    )
+                }
+            }
+        }
+        if cancelled {
+            v.describe_label("Countdown cancelled")
+        } else {
+            v.decorative()
+            // The stack shares an origin. Center the cap height inside the full canvas bounds.
+            v.text_box("countdown-numeral", "${vm.count}", size, size, numeral)
+            v.describe_live_polite()
+            v.describe_label("Starting in ${vm.count}")
+        }
+    }
+}
+
+priv fn draw_countdown_actions(vm: CountdownViewModel, t: Theme, accent: ui.Color, mut v: ui.View<CountdownMsg>) {
+    let strip = v.style(t.hud_surface())
+    let cancel = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(t.ghost_hover)
+        pressed_bg: .Some(t.ghost_pressed)
         radius: RADIUS_PILL
-        corners: ui.CornerShape.Capsule
-        pad: ui.Insets.xy(10.0, 4.0)
-        font: ui.Font { size_pt: 11.0, face: ui.FACE_SEMIBOLD, explicit_face: true, align: .Center }
-        text_align: .Some(ui.TextAlign.Center)
-        transition: t.transition_ui()
-        ..ui.Style.plain()
+        corners: .Capsule
     })
-    let start_btn_st = v.style(ui.Style {
-        bg: .Some(t.coral)
+    let start = v.style(ui.Style {
+        bg: .Some(accent)
         hover_bg: .Some(t.coral_hover)
         pressed_bg: .Some(t.coral_pressed)
-        color: .Some(t.on_accent)
-        border_w: if t.prefs.high_contrast { 1.5 } else { 0.0 }
-        border: if t.prefs.high_contrast { .Some(t.focus_ring) } else { .None }
         radius: RADIUS_PILL
-        corners: ui.CornerShape.Capsule
-        pad: ui.Insets.xy(10.0, 4.0)
-        font: ui.Font { size_pt: 11.0, face: ui.FACE_BOLD, explicit_face: true, align: .Center }
-        text_align: .Some(ui.TextAlign.Center)
-        transition: t.transition_ui()
-        ..ui.Style.plain()
+        corners: .Capsule
     })
-
-    let clamped = std.num.clamp(vm.progress, 0.0, 1.0)
-    let cancelled = vm.is_cancelled
-    let reduced = t.prefs.reduced_motion
-    let track_ink = ui.Color.srgb(255u8, 255u8, 255u8, if t.prefs.high_contrast { 0.30 } else { 0.18 })
-    let ring_ink = t.coral
-    let x_ink = t.ink
-    let ring_size: f32 = 90.0
-
-    v.stack(
-        "countdown-root",
-        ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center },
-    ) { mut v =>
-        v.col(
-            "countdown-hud",
-            ui.Box {
-                w: .Fixed { pt: COUNTDOWN_HUD_SIZE }
-                h: .Fixed { pt: COUNTDOWN_HUD_SIZE }
-                gap: SPACE_2
-                align: .Center
-                justify: .Center
-                style: hud_st
-            },
-        ) { mut v =>
-            // Emptying progress ring + numeral (or cancelled X)
-            v.stack(
-                "ring-group",
-                ui.Box {
-                    w: .Fixed { pt: ring_size }
-                    h: .Fixed { pt: ring_size }
-                    align: .Center
-                    justify: .Center
-                },
-            ) { mut v =>
-                v.canvas_static("ring-canvas", ui.Size.new(ring_size, ring_size)) { mut c =>
-                    let cx = ring_size * 0.5
-                    let cy = ring_size * 0.5
-                    let r = ring_size * 0.5 - 5.0
-                    let center = ui.canvas.Pt.new(cx, cy)
-
-                    let track_st = ui.canvas.StrokeStyle {
-                        width: 5.0
-                        ink: track_ink
-                        caps: ui.CAP_ROUND
-                        ..ui.canvas.StrokeStyle.plain(track_ink)
-                    }
-                    c.arc(center, r, 0.0, std.f32.TAU, track_st)
-
-                    if cancelled {
-                        let x_st = ui.canvas.StrokeStyle {
-                            width: 4.5
-                            ink: x_ink
-                            caps: ui.CAP_ROUND
-                            ..ui.canvas.StrokeStyle.plain(x_ink)
-                        }
-                        let d: f32 = 14.0
-                        c.line(ui.canvas.Pt.new(cx - d, cy - d), ui.canvas.Pt.new(cx + d, cy + d), x_st)
-                        c.line(ui.canvas.Pt.new(cx + d, cy - d), ui.canvas.Pt.new(cx - d, cy + d), x_st)
-                    } else {
-                        let sweep_frac = if reduced { 1.0 } else { clamped }
-                        if sweep_frac > 0.005 {
-                            let active_st = ui.canvas.StrokeStyle {
-                                width: 5.0
-                                ink: ring_ink
-                                caps: ui.CAP_ROUND
-                                ..ui.canvas.StrokeStyle.plain(ring_ink)
-                            }
-                            let start_a = -std.f32.HALF_PI
-                            let end_a = start_a + std.f32.TAU * sweep_frac
-                            c.arc(center, r, start_a, end_a, active_st)
-                        }
-                    }
-                }
-                if cancelled {
-                    v.describe_label("Countdown cancelled")
-                } else {
-                    v.decorative()
-                    v.text("countdown-numeral", "${vm.count}", numeral_st)
-                    v.describe_live_polite()
-                    v.describe_label("Starting in ${vm.count}")
-                }
+    let label = ui.Style { font: t.font_control(), text_trim: .Cap }
+    let light = v.style(label.with_color(t.ink))
+    let dark = v.style(label.with_color(t.on_accent))
+    let escape = v.style(t.text_caption().with_color(t.ink_secondary))
+    let keycap = v.style(ui.Style {
+        border_w: 1.0
+        border: .Some(t.border_strong)
+        radius: 5.0
+    })
+    let arrow = dial_stroke(t.on_accent, 1.6)
+    let button = ui.Box { h: .Fixed { pt: PRIMARY_H }, gap: SPACE_2, align: .Center, justify: .Center }
+    v.row("countdown-actions", ui.Box {
+        w: .Fixed { pt: 230.0 }, h: .Fixed { pt: 46.0 }, gap: 3.0, align: .Center, justify: .Center, style: strip
+    }) { mut v =>
+        v.row("btn-cancel", ui.Box { w: .Fixed { pt: 102.0 }, style: cancel, ..button }) { mut v =>
+            v.text("label", "Cancel", light)
+            v.decorative()
+            v.row("keycap", ui.Box {
+                w: .Fixed { pt: 27.0 }, h: .Fixed { pt: 17.0 }, align: .Center, justify: .Center, style: keycap
+            }) { mut v =>
+                v.text("esc", "esc", escape)
+                v.decorative()
             }
-
-            if !cancelled {
-                v.row(
-                    "countdown-actions",
-                    ui.Box { w: .Hug, h: .Hug, gap: SPACE_2, align: .Center, justify: .Center },
-                ) { mut v =>
-                    v.button_box("btn-cancel", "Cancel", .Hug, .Fixed { pt: 28.0 }, cancel_btn_st, .Cancel)
-                    v.describe_label("Cancel countdown")
-                    v.button_box("btn-start-now", "Start Now", .Hug, .Fixed { pt: 28.0 }, start_btn_st, .StartNow)
-                    v.describe_label("Start recording now")
-                }
-            }
-
-            v.text("countdown-hint", vm.action_hint(), hint_st)
+            v.decorative()
         }
+        v.on_click(.Cancel)
+        v.describe_label("Cancel countdown")
+        v.describe_click_label(vm.action_hint())
+        v.row("btn-start-now", ui.Box { w: .Fixed { pt: 115.0 }, style: start, ..button }) { mut v =>
+            v.text("label", "Start Now", dark)
+            v.decorative()
+            v.canvas_static("return", ui.Size.new(15.0, 14.0)) { mut c =>
+                let tip = ui.canvas.Pt.new(2.0, 9.0)
+                let bend = ui.canvas.Pt.new(12.0, 9.0)
+                c.line(tip, bend, arrow)
+                c.quad_bezier(bend, ui.canvas.Pt.new(14.0, 9.0), ui.canvas.Pt.new(14.0, 7.0), arrow)
+                c.line(ui.canvas.Pt.new(14.0, 7.0), ui.canvas.Pt.new(14.0, 2.0), arrow)
+                c.line(tip, ui.canvas.Pt.new(5.5, 5.5), arrow)
+                c.line(tip, ui.canvas.Pt.new(5.5, 12.5), arrow)
+            }
+            v.decorative()
+        }
+        v.on_click(.StartNow)
+        v.describe_label("Start recording now")
+    }
+}
 
+pub fn draw_countdown_overlay(vm: CountdownViewModel, mut v: ui.View<CountdownMsg>) {
+    let t = Theme.from_prefs(vm.theme)
+    let accent = t.hud_accent()
+    v.col("countdown-root", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.col("countdown-hud", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 14.0 }) { mut v =>
+            draw_dial(vm, t, accent, mut v)
+            if !vm.is_cancelled {
+                draw_countdown_actions(vm, t, accent, mut v)
+            }
+        }
         v.key(.Escape, ui.Mods {}, .Cancel)
-        if !cancelled {
+        if !vm.is_cancelled {
             v.key(.Enter, ui.Mods {}, .StartNow)
         }
     }

@@ -468,6 +468,7 @@ pub service Platform {
     fn bundle_info() -> BundleInfo fails { PlatformError }
 
     fn enum_sources() -> SourceCatalog fails { PlatformError }
+    fn window_bounds(id: u32) -> Option<reel_core.ScreenRect>
     fn capture_thumbnail(is_display: bool, target_id: u32, max_w: u32, max_h: u32) -> ImageFrame fails { PlatformError }
 
     fn meter_start(device_uid: str) -> MeterHandle fails { PlatformError }
@@ -671,6 +672,12 @@ pub layer Platform.Live: Platform needs { MacBridge, ui.desktop.Host } {
         let big = Vec.filled<u8>(need, 0u8)
         let got = MacBridge.enum_sources(mut big)
         decode_source_catalog(big.view_of()[0..std.num.min(got, big.len())])?
+    }
+
+    fn window_bounds(id: u32) -> Option<reel_core.ScreenRect> {
+        let rect: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+        if MacBridge.window_bounds(id, mut rect) == 0i32 { return .None }
+        .Some(reel_core.ScreenRect { x: rect[0], y: rect[1], width: rect[2], height: rect[3] })
     }
 
     fn capture_thumbnail(is_display: bool, target_id: u32, max_w: u32, max_h: u32) -> ImageFrame fails { PlatformError } {
@@ -1035,6 +1042,18 @@ pub layer Platform.Fake: Platform, FakePlatformCtrl {
 
     fn enum_sources() -> SourceCatalog fails { PlatformError } {
         state.with { mut s => fake_take_error(mut s)?; s.sources.clone() }
+    }
+    fn window_bounds(id: u32) -> Option<reel_core.ScreenRect> {
+        state.with { mut s =>
+            let bounds: Option<reel_core.ScreenRect> = .None
+            for w in s.sources.windows {
+                if w.id == id {
+                    bounds = .Some(reel_core.ScreenRect { x: w.x, y: w.y, width: w.w, height: w.h })
+                    break
+                }
+            }
+            bounds
+        }
     }
     fn capture_thumbnail(_is_display: bool, _target_id: u32, max_w: u32, max_h: u32) -> ImageFrame fails { PlatformError } {
         state.with { mut s =>

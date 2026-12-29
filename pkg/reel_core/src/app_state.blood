@@ -2236,7 +2236,9 @@ pub fn AppState.commit_region_selection(mut state: AppState, now_s: f64) -> Vec<
         return []
     }
     let .Some(rect) = state.region_state.commit() else { return [] }
-    let area = AreaTarget { display_id: state.region_display_id, rect }
+    // Remembered areas and the recorder crop are relative to the selected display.
+    let bounds = state.region_state.bounds
+    let area = AreaTarget { display_id: state.region_display_id, rect: rect.offset_by(-bounds.x, -bounds.y) }
     state.is_selecting_region = false
     state.targets.selected_area = .Some(area)
     let effects: Vec<AppEffect> = []

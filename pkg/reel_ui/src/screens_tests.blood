@@ -863,6 +863,73 @@ priv fn on_editor_h(
     cmds
 }
 
+test "editor title aligns with unified window controls and leaves room for actions at minimum width" {
+    let win = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<EditorMsg>(512, 760.0, EDITOR_WINDOW_H)
+    let name = "Greendale Community College — Troy and Abed in the Morning — Study Room F.mp4"
+    let .Some(edit) = make_edited_timeline() else {
+        assert false
+        return
+    }
+    let h = EditorHarness { vm: EditorViewModel.from_edit(name, edit) }
+    scr_step(mut scene, h, mut win, draw_editor_h)
+
+    let layout = ui.key("editor-root").child("editor-layout")
+    let header = layout.child("editor-header")
+    let title = header.child("btn-filename")
+    let .Some(label) = scene.rect_of(title.child("name")) else { assert false; return }
+    let .Some(arrow) = scene.rect_of(title.child("disclosure")) else { assert false; return }
+    let .Some(copy) = scene.rect_of(header.child("btn-copy")) else { assert false; return }
+    let .Some(more) = scene.rect_of(header.child("btn-more")) else { assert false; return }
+    let .Some(stage) = scene.rect_of(layout.child("editor-stage")) else { assert false; return }
+    assert label.x >= 100.0
+    assert label.x + label.w < arrow.x
+    assert arrow.x + arrow.w + SPACE_4 <= copy.x
+    assert more.x + more.w <= 760.0 - SPACE_5
+    for r in [label, arrow, copy, more] {
+        assert std.f32.abs(r.y + r.h * 0.5 - 26.0) <= 0.5
+        assert r.y + r.h <= stage.y
+    }
+    assert scr_a11y_has_label(scene, "${name}, Recent Recordings")
+    scr_click_rect(mut scene, mut h, arrow, draw_editor_h, on_editor_h)
+    assert h.vm.open_popover == .Recents
+}
+
+test "editor Trash confirmation centers over the window and Cancel keeps the take" {
+    let root = ui.key("editor-root")
+    let more = root.child("editor-layout").child("editor-header").child("btn-more")
+    let menu = root.child("editor-popover-layer").child("placement").child("popover-more")
+    let sheet = root.child("modal-confirm-trash").child("sheet")
+    let sizes: [(f32, f32); 2] = [(760.0, 560.0), (EDITOR_WINDOW_W, EDITOR_WINDOW_H)]
+    for size in sizes {
+        let (width, height) = size
+        let win = ui.Window.headless(.Dark)
+        let scene = ui.Scene.open<EditorMsg>(512, width, height)
+        let .Some(vm) = EditorViewModel.new("Greendale Community College campus tour.mp4", 5.0) else {
+            assert false
+            return
+        }
+        let h = EditorHarness { vm: vm }
+        scr_step(mut scene, h, mut win, draw_editor_h)
+        let .Some(trigger) = scene.rect_of(more) else { assert false; return }
+        scr_click_rect(mut scene, mut h, trigger, draw_editor_h, on_editor_h)
+        scr_step(mut scene, h, mut win, draw_editor_h)
+        let .Some(panel) = scene.rect_of(menu) else { assert false; return }
+        assert panel.y >= trigger.y + trigger.h
+        assert std.f32.abs(panel.x + panel.w - trigger.x - trigger.w) <= 0.5
+        let .Some(trash) = scene.rect_of(menu.child("more-trash")) else { assert false; return }
+        scr_click_rect(mut scene, mut h, trash, draw_editor_h, on_editor_h)
+        scr_step(mut scene, h, mut win, draw_editor_h)
+        let .Some(dialog) = scene.rect_of(sheet) else { assert false; return }
+        assert std.f32.abs(dialog.x + (dialog.w - width) * 0.5) <= 0.5
+        assert std.f32.abs(dialog.y + (dialog.h - height) * 0.5) <= 0.5
+        let .Some(cancel) = scene.rect_of(sheet.child("actions").child("cancel")) else { assert false; return }
+        scr_click_rect(mut scene, mut h, cancel, draw_editor_h, on_editor_h)
+        assert h.vm.active_modal == .None
+        assert h.msgs[h.msgs.len() - 1] == .DismissModal
+    }
+}
+
 test "editor header popovers, GIF >25s warning, export progress Cancel, and Trash modal" {
     let win = ui.Window.headless(.Dark)
     let scene = ui.Scene.open<EditorMsg>(512, EDITOR_WINDOW_W, EDITOR_WINDOW_H)
@@ -1060,6 +1127,12 @@ test "high contrast and reduced motion render cleanly across picker, settings, a
     let p_h = PickerHarness { vm: PickerViewModel { theme: prefs, ..sample_picker_vm() } }
     scr_step(mut p_scene, p_h, mut win1, draw_picker_h)
     assert p_scene.node_count() > 15 && p_scene.a11y_count() > 0
+    let .Some(p_title) = p_scene.rect_of(ui.key("picker-root").child("picker-header").child("header-title")) else {
+        assert false
+        return
+    }
+    assert p_title.x >= 92.0
+    assert std.f32.abs(p_title.y + p_title.h * 0.5 - 26.0) <= 0.5
 
     let win2 = ui.Window.headless(.Dark)
     let s_scene = ui.Scene.open<SettingsMsg>(512, SETTINGS_WINDOW_W, SETTINGS_WINDOW_H)
@@ -1068,6 +1141,12 @@ test "high contrast and reduced motion render cleanly across picker, settings, a
     let s_h = SettingsHarness { vm: s_vm }
     scr_step(mut s_scene, s_h, mut win2, draw_settings_h)
     assert s_scene.node_count() > 15 && s_scene.a11y_count() > 0
+    let .Some(s_title) = s_scene.rect_of(ui.key("settings-root").child("settings-header").child("header-title")) else {
+        assert false
+        return
+    }
+    assert s_title.x >= 92.0
+    assert std.f32.abs(s_title.y + s_title.h * 0.5 - 26.0) <= 0.5
 
     let win3 = ui.Window.headless(.Dark)
     let e_scene = ui.Scene.open<EditorMsg>(512, EDITOR_WINDOW_W, EDITOR_WINDOW_H)

@@ -31,6 +31,7 @@ pub extern service MacBridge {
     fn bundle_info(mut out: [u8]) -> u64 = "reel_mac_bundle_info"
 
     fn enum_sources(mut out: [u8]) -> u64 = "reel_mac_enum_sources"
+    fn window_bounds(id: u32, mut out: [f64]) -> i32 = "reel_mac_window_bounds"
     fn capture_thumbnail(is_display: u32, target_id: u32, max_w: u32, max_h: u32, mut out_rgba: [u8], mut out_w: u32, mut out_h: u32) -> i32 = "reel_mac_capture_thumbnail"
 
     fn meter_start(device_uid: [u8]) -> u64 = "reel_mac_meter_start"

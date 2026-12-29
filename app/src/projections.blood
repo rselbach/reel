@@ -54,6 +54,7 @@ pub struct UiTransientState {
     pub available_disk_bytes: Option<u64> = .None
     pub camera_image: ui.ImageId = ui.ImageId.none()
     pub camera_disconnected: bool = false
+    pub camera_drag: Option<reel_core.CameraPlacement> = .None
     pub preview_frames: Map<u64, ui.ImageId> = Map.new()
     pub preview_popovers: Map<u64, reel_ui.EditorPopover> = Map.new()
     pub preview_modals: Map<u64, reel_ui.EditorModal> = Map.new()
@@ -510,7 +511,7 @@ pub fn project_countdown(core: reel_core.AppState, ui_st: UiTransientState) -> r
     match core.countdown {
         .Some(cm) => reel_ui.CountdownViewModel {
             count: cm.remaining_seconds.to_u32()
-            progress: cm.ring_progress().to_f32()
+            progress: cm.ring_progress(ui_st.theme.reduced_motion).to_f32()
             is_cancelled: cm.is_cancelled()
             shortcut_label
             theme: ui_st.theme
@@ -525,10 +526,73 @@ pub fn project_countdown(core: reel_core.AppState, ui_st: UiTransientState) -> r
     }
 }
 
-pub fn camera_diameter_pt(core: reel_core.AppState) -> f32 {
-    let min_side = std.f64.min(core.screen_visible_frame.width, core.screen_visible_frame.height)
-    let raw = (min_side * core.camera_placement.size_fraction).to_f32()
-    std.num.clamp(raw, reel_ui.CAMERA_MIN_DIAMETER, 380.0)
+pub fn primary_frame(core: reel_core.AppState) -> reel_core.ScreenRect {
+    for d in core.targets.displays {
+        if d.frame.x == 0.0 && d.frame.y == 0.0 { return d.frame }
+    }
+    core.screen_visible_frame
+}
+
+/// Global bottom-left coordinates, shared by the countdown and camera panels.
+pub fn capture_bounds(core: reel_core.AppState) -> Option<reel_core.ScreenRect> {
+    let primary = primary_frame(core)
+    match core.active_target {
+        .Some(.Display(d)) => .Some(reel_core.quartz_rect_to_cocoa(d.frame, primary))
+        .Some(.Window(w)) => .Some(reel_core.quartz_rect_to_cocoa(w.frame, primary))
+        .Some(.Area(a)) => {
+            for d in core.targets.displays {
+                if d.display_id == a.display_id {
+                    let frame = reel_core.quartz_rect_to_cocoa(d.frame, primary)
+                    return .Some(a.rect.offset_by(frame.x, frame.y))
+                }
+            }
+            .Some(a.rect)
+        }
+        .None => .None
+    }
+}
+
+/// The compositing origin is a fraction of the distance the whole bubble can travel.
+@derive(Copy)
+pub struct CameraLayout {
+    pub bounds: reel_core.ScreenRect
+    pub side: f64
+    pub nx: f64
+    pub ny: f64
+}
+
+pub fn camera_layout(core: reel_core.AppState, ui_st: UiTransientState) -> CameraLayout {
+    let bounds = capture_bounds(core) ?? core.screen_visible_frame
+    let p = ui_st.camera_drag ?? core.camera_placement
+    let short = std.f64.min(bounds.width, bounds.height)
+    let nominal = std.f64.clamp(short * p.size_fraction, reel_ui.CAMERA_MIN_DIAMETER.to_f64(), 380.0)
+    // Shrink below the usual minimum for small selections, leaving room to drag.
+    let limit = std.f64.min(short, std.f64.max(60.0, short * 0.65))
+    let side = std.f64.floor(std.f64.min(nominal, limit))
+    let (nx, ny) = p.effective_origin()
+    if p.custom_x.is_none() {
+        // Corner presets leave breathing room. Free placement can reach every edge.
+        let inset = std.f64.min(24.0, (short - side) * 0.25)
+        if inset > 0.0 {
+            nx += (1.0 - 2.0 * nx) * inset / (bounds.width - side)
+            ny += (1.0 - 2.0 * ny) * inset / (bounds.height - side)
+        }
+    }
+    CameraLayout { bounds, side, nx, ny }
+}
+
+pub fn CameraLayout.panel_origin(c: CameraLayout) -> ui.app.Point {
+    let shadow = reel_ui.CAMERA_SHADOW_INSET
+    ui.app.Point {
+        x: (c.bounds.x + c.nx * (c.bounds.width - c.side)).to_f32() - shadow
+        y: (c.bounds.y + c.ny * (c.bounds.height - c.side)).to_f32() - shadow
+    }
+}
+
+pub fn CameraLayout.output_size(c: CameraLayout, short_px: f64) -> f64 {
+    let short = std.f64.min(c.bounds.width, c.bounds.height)
+    if short <= 0.0 { return 0.0 }
+    std.f64.min(short_px, std.f64.round(short_px * c.side / short))
 }
 
 pub fn project_camera_overlay(
@@ -553,7 +617,8 @@ pub fn project_camera_overlay(
         is_paused: core.recorder.phase == .Paused
         is_hovered: false
         is_disconnected: ui_st.camera_disconnected
-        diameter_pt: camera_diameter_pt(core)
+        diameter_pt: camera_layout(core, ui_st).side.to_f32()
+        dragging: ui_st.camera_drag.is_some()
         theme: ui_st.theme
     }
 }
@@ -864,6 +929,7 @@ pub fn camera_shape_u32(s: reel_core.CameraShape) -> u32 {
 }
 
 pub fn build_recorder_config(
+    camera: CameraLayout,
     target: reel_core.RecordingTarget,
     take: reel_core.TakeSettingsSnapshot,
     displays: [reel_core.DisplayTarget],
@@ -929,9 +995,8 @@ pub fn build_recorder_config(
     let out_w = std.num.max(2u64, dims.width)
     let out_h = std.num.max(2u64, dims.height)
     let bitrate = take.video_quality.estimated_bitrate(out_w, out_h, take.frame_rate)
-    let (cam_x, cam_y) = take.camera_placement.effective_origin()
     let min_dim = std.f64.min(out_w.to_f64(), out_h.to_f64())
-    let cam_size_px = std.f64.max(64.0, min_dim * take.camera_placement.size_fraction)
+    let cam_size_px = camera.output_size(min_dim)
     let (r0, g0, b0, r1, g1, b1, is_grad) = backdrop_colors(take.window_backdrop)
     let use_frame = is_window && take.frame_window_recordings
     let (wm_text, wm_pos) = match take.watermark {
@@ -960,8 +1025,8 @@ pub fn build_recorder_config(
         mic_uid: (take.audio_device_id ?? "").clone()
         capture_camera: take.record_camera
         camera_uid: (take.camera_device_id ?? "").clone()
-        cam_x
-        cam_y
+        cam_x: camera.nx
+        cam_y: camera.ny
         cam_size_px
         cam_shape: camera_shape_u32(take.camera_shape)
         cam_mirrored: take.mirror_camera

@@ -234,6 +234,63 @@ test "first launch gates SCK until screen granted then dismisses welcome to pick
 // 3. Full Capture Flow: Picker -> Region -> Countdown -> Record -> Pause -> Stop -> Preview
 // ============================================================================
 
+test "countdown follows the selected window, cancels cleanly, and catches up after a late frame" {
+    provide { std.sys.Host, ui.WindowHost, reel_mac.Platform.Fake } {
+        let home = make_test_home("countdown")
+        defer cleanup_test_home(home)
+        reel_mac.FakePlatformCtrl.set_bundle_info(greendale_bundle())
+        reel_mac.FakePlatformCtrl.set_sources(greendale_sources())
+        reel_mac.FakePlatformCtrl.set_permissions(true, true, .Authorized, .Authorized)
+        let model = init_app_model_in(home)
+        let r = ui.app.Runner.open_headless<HostWin, AppMsg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let _ = step_runner(mut r, mut model, 90.0)
+        let window = model.core.targets.windows[0u64].clone()
+        for start in [91.0f64, 95.0] {
+            let effects = model.core.apply_intent(.StartTarget {
+                target: .Window(window.clone())
+                overrides: reel_core.TakeOverrides { record_camera: .Some(true) }
+                now_s: start
+            })
+            execute_effects(mut model, move effects, start)
+            let _ = step_runner(mut r, mut model, start)
+            let .Some(origin) = model.rt.countdown_origin else { assert false; return }
+            let half = reel_core.COUNTDOWN_HUD_SIZE.to_f32() * 0.5
+            assert origin.x + half == window.frame.mid_x().to_f32()
+            assert origin.y + half == 900.0 - window.frame.mid_y().to_f32()
+            if start == 91.0 {
+                dispatch_msg(mut r, mut model, .Countdown(.Cancel), start + 0.2)
+                dispatch_msg(mut r, mut model, .TickCountdown, start + 3.0)
+                assert !r.is_open(.Core(.Countdown))
+                assert reel_mac.FakePlatformCtrl.snapshot().active_recorders.is_empty()
+            }
+        }
+        dispatch_msg(mut r, mut model, .TickCountdown, 97.75)
+        let vm = project_countdown(model.core, model.ui)
+        assert vm.count == 1u32 && std.f32.abs(vm.progress - 0.25 / 3.0) < 0.0001
+        dispatch_msg(mut r, mut model, .TickCountdown, 98.0)
+        assert !r.is_open(.Core(.Countdown))
+        assert reel_mac.FakePlatformCtrl.snapshot().active_recorders.len() == 1u64
+        let sources = greendale_sources()
+        for i in 0..sources.windows.len() {
+            if sources.windows[i].id == window.window_id {
+                sources.windows[i].x = 460.0
+                sources.windows[i].y = 125.0
+                sources.windows[i].h = 400.0
+            }
+        }
+        reel_mac.FakePlatformCtrl.set_sources(sources)
+        dispatch_msg(mut r, mut model, .TickCameraFrame, 98.5)
+        let camera = camera_layout(model.core, model.ui)
+        assert camera.bounds.x == 460.0 && camera.bounds.y == 375.0
+        assert camera.bounds.height == 400.0
+        let .Some(update) = reel_mac.FakePlatformCtrl.snapshot().last_camera_update else { assert false; return }
+        assert update.norm_x == camera.nx && update.norm_y == camera.ny
+        dispatch_msg(mut r, mut model, .QuitRequested, 99.0)
+    }
+}
+
 test "end-to-end region capture through countdown, pause, resume, stop, and preview" {
     provide { std.sys.Host, ui.WindowHost, reel_mac.Platform.Fake } {
         let home = make_test_home("capture-flow")
@@ -291,9 +348,29 @@ test "end-to-end region capture through countdown, pause, resume, stop, and prev
         assert r.is_open(.Core(.Countdown))
         assert r.is_open(.Core(.CameraOverlay))
 
-        // Tick countdown once, then hit Start Now.
+        let .Some(origin) = model.rt.countdown_origin else { assert false; return }
+        let .Some(area) = model.core.targets.selected_area else { assert false; return }
+        let half = reel_core.COUNTDOWN_HUD_SIZE.to_f32() * 0.5
+        assert origin.x + half == area.rect.mid_x().to_f32()
+        assert origin.y + half == area.rect.mid_y().to_f32()
+        assert !model.rt.countdown_keys_pending
+
+        // The panel follows the pointer. Once it catches up the local offset returns to zero.
+        let initial = camera_layout(model.core, model.ui).panel_origin()
+        dispatch_msg(mut r, mut model, .CameraOverlay(.Drag { kind: .Start, dx: 0.0, dy: 0.0 }), 105.1)
+        dispatch_msg(mut r, mut model, .CameraOverlay(.Drag { kind: .Move, dx: -51.0, dy: -29.0 }), 105.2)
+        let moved = camera_layout(model.core, model.ui).panel_origin()
+        assert moved.x == initial.x - 51.0 && moved.y == initial.y + 29.0
+        dispatch_msg(mut r, mut model, .CameraOverlay(.Drag { kind: .Move, dx: -2000.0, dy: -2000.0 }), 105.3)
+        assert model.core.settings.camera_placement.custom_x.is_none()
+        dispatch_msg(mut r, mut model, .CameraOverlay(.Drag { kind: .End, dx: 0.0, dy: 0.0 }), 105.4)
+        assert load_app_settings(home).camera_placement.effective_origin() == (0.0, 1.0)
+
+        // Late frames must keep the original deadline, including the fractional second.
         dispatch_msg(mut r, mut model, .TickCountdown, 106.1)
-        assert model.core.countdown is .Some(_)
+        let countdown = project_countdown(model.core, model.ui)
+        assert countdown.count == 2u32
+        assert std.f32.abs(countdown.progress - 1.9 / 3.0) < 0.0001
         dispatch_msg(mut r, mut model, .Countdown(.StartNow), 106.5)
 
         assert model.core.recorder.phase == .Recording
@@ -304,6 +381,17 @@ test "end-to-end region capture through countdown, pause, resume, stop, and prev
         assert snap_rec.active_recorders.len() == 1u64
         assert snap_rec.status_state == .Recording
         assert snap_rec.played_sounds.contains(.Start)
+        let .Some(handle) = model.rt.recorder else { assert false; return }
+        let .Some(cfg) = snap_rec.active_recorders.lookup(handle.raw) else { assert false; return }
+        assert cfg.cam_visible && cfg.cam_x == 0.0 && cfg.cam_y == 1.0
+
+        dispatch_msg(mut r, mut model, .CameraOverlay(.Drag { kind: .Start, dx: 0.0, dy: 0.0 }), 107.0)
+        dispatch_msg(mut r, mut model, .CameraOverlay(.Drag { kind: .Move, dx: 2000.0, dy: 2000.0 }), 107.1)
+        let .Some(live) = reel_mac.FakePlatformCtrl.snapshot().last_camera_update else { assert false; return }
+        assert live.norm_x == 1.0 && live.norm_y == 0.0 && live.size_px == cfg.cam_size_px
+        dispatch_msg(mut r, mut model, .CameraOverlay(.Drag { kind: .Cancel, dx: 0.0, dy: 0.0 }), 107.2)
+        let .Some(restored) = reel_mac.FakePlatformCtrl.snapshot().last_camera_update else { assert false; return }
+        assert restored.norm_x == cfg.cam_x && restored.norm_y == cfg.cam_y
 
         // Advance clock, pause via menu action, then resume via hotkey.
         dispatch_msg(mut r, mut model, .TickClock, 109.5)
@@ -312,6 +400,10 @@ test "end-to-end region capture through countdown, pause, resume, stop, and prev
         dispatch_msg(mut r, mut model, .NativeWake, 110.5)
         assert model.core.recorder.phase == .Paused
         assert reel_mac.FakePlatformCtrl.snapshot().status_state == .Paused
+
+        dispatch_msg(mut r, mut model, .CameraOverlay(.Drag { kind: .Start, dx: 0.0, dy: 0.0 }), 111.0)
+        dispatch_msg(mut r, mut model, .CameraOverlay(.Drag { kind: .End, dx: 2000.0, dy: 2000.0 }), 111.1)
+        assert load_app_settings(home).camera_placement.effective_origin() == (1.0, 0.0)
 
         dispatch_msg(mut r, mut model, .Hotkey(.PauseRecording), 112.5)
         assert model.core.recorder.phase == .Recording
@@ -662,6 +754,44 @@ test "settings persistence, menu diffing, discard, disk-low stop, and stream los
         assert model.core.recorder.phase == .Idle
         assert model.core.banner_error is .Some(_)
     }
+}
+
+test "camera follows a secondary display and fits its smallest selectable area" {
+    let core = reel_core.AppState.new(reel_core.AppSettings.defaults("/tmp/Greendale"), reel_core.AboutInfo.from_bundle(.None, .None))
+    let ui_st = UiTransientState {}
+    let secondary = reel_core.DisplayTarget {
+        display_id: 102u32, point_width: 1280.0, point_height: 720.0, backing_scale: 1.0
+        pixel_width: 1280u64, pixel_height: 720u64
+        frame: reel_core.ScreenRect { x: -1280.0, y: -240.0, width: 1280.0, height: 720.0 }
+    }
+    core.targets.displays = [
+        secondary.clone()
+        reel_core.DisplayTarget {
+            display_id: 101u32, point_width: 1440.0, point_height: 900.0
+            pixel_width: 2880u64, pixel_height: 1800u64
+            frame: reel_core.ScreenRect { x: 0.0, y: 0.0, width: 1440.0, height: 900.0 }
+        }
+    ]
+    core.active_target = .Some(.Display(secondary))
+    let display = camera_layout(core, ui_st)
+    assert display.bounds.x == -1280.0 && display.bounds.y == 420.0
+    assert display.output_size(720.0) == display.side
+    assert display.output_size(360.0) == display.side * 0.5
+
+    core.permissions.screen_recording = .Granted
+    let _ = core.begin_region_selection(102u32, display.bounds, 1.0)
+    core.region_state.pointer_down(reel_core.ScreenPoint { x: -1100.0, y: 500.0 }, 1u32, false)
+    core.region_state.pointer_drag(reel_core.ScreenPoint { x: -1036.0, y: 564.0 }, false)
+    core.region_state.pointer_up()
+    let _ = core.commit_region_selection(12.0)
+    let .Some(area) = core.targets.selected_area else { assert false; return }
+    assert area.rect.x == 180.0 && area.rect.y == 80.0
+    ui_st.camera_drag = .Some(core.camera_placement.with_custom_origin(1.0, 1.0))
+    let camera = camera_layout(core, ui_st)
+    assert camera.side < 64.0
+    let origin = camera.panel_origin()
+    assert origin.x + reel_ui.CAMERA_SHADOW_INSET + camera.side.to_f32() == -1036.0
+    assert origin.y + reel_ui.CAMERA_SHADOW_INSET + camera.side.to_f32() == 564.0
 }
 
 test "camera preview center-crops 16:9 BGRA frames to 1:1 square with optional horizontal mirror" {

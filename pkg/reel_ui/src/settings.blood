@@ -1227,26 +1227,10 @@ priv fn draw_shortcuts_tab(vm: SettingsViewModel, mut v: ui.View<SettingsMsg>, t
 pub fn draw_settings(vm: SettingsViewModel, mut v: ui.View<SettingsMsg>) {
     let t = Theme.from_prefs(vm.theme)
     let bg_st = v.style(t.window_bg())
-    let header_st = v.style(ui.Style {
-        pad: ui.Insets { top: SPACE_3, right: SPACE_5, bottom: SPACE_3, left: 84.0 }
-        ..t.bar_style()
-    })
     let footer_st = v.style(t.bar_style().with_pad_xy(SPACE_5, SPACE_3))
-    let title_st = v.style(t.text_heading())
 
     v.col("settings-root", ui.Box { w: .Fill, h: .Fill, style: bg_st }) { mut v =>
-        // 1. Header bar
-        v.row(
-            "settings-header",
-            ui.Box { w: .Fill, h: .Fixed { pt: 56.0 }, gap: SPACE_3, align: .Center, style: header_st },
-        ) { mut v =>
-            draw_brand_lockup(mut v, "brand", t)
-            draw_divider_v(mut v, "head-sep", 20.0, t)
-            v.text("header-title", "Settings", title_st)
-            v.describe_heading()
-            v.spacer("head-grow", .Fill, .Fixed { pt: 1.0 })
-            draw_icon_button(mut v, "btn-close", "✕", "Close Settings", false, t, .Close)
-        }
+        draw_window_title(mut v, "settings-header", "Settings", t)
 
         // 2. Tab bar + scrollable content
         v.col(

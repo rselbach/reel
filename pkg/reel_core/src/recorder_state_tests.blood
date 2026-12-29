@@ -30,7 +30,8 @@ test "countdown sequence, ring progress, HUD centering, and cancel / start-now s
     let m = CountdownModel.new(3u64, .Some("⇧⌘R"))
     assert m.hint == "Esc or ⇧⌘R to cancel"
     m.set_tick_elapsed(0.4)
-    assert rs_approx(m.ring_progress(), 0.6, 0.0001)
+    assert rs_approx(m.ring_progress(), 2.6 / 3.0, 0.0001)
+    assert m.ring_progress(true) == 1.0
     assert m.advance_tick() == .InProgress
     assert m.remaining_seconds == 2u64
     assert m.advance_tick() == .InProgress
@@ -50,6 +51,24 @@ test "countdown sequence, ring progress, HUD centering, and cancel / start-now s
     early.start_now()
     assert early.outcome == .StartedNow
     assert early.should_start_recording()
+}
+
+test "countdown ring drains once with no jump at second boundaries" {
+    for seconds in [3u64, 5u64, 10u64] {
+        let m = CountdownModel.new(seconds, .None)
+        assert m.ring_progress() == 1.0
+        for i in 0u64..seconds {
+            let start = m.ring_progress()
+            m.set_tick_elapsed(0.5)
+            assert m.ring_progress(true) == start
+            assert rs_approx(m.ring_progress(), 1.0 - (i.to_f64() + 0.5) / seconds.to_f64(), 0.0001)
+            m.set_tick_elapsed(1.0)
+            let end = m.ring_progress()
+            let _ = m.advance_tick()
+            assert end == m.ring_progress()
+        }
+        assert m.ring_progress() == 0.0 && m.should_start_recording()
+    }
 }
 
 test "recording lifecycle enforces transitions, duplicate-start guard, pause clock, and formatting" {

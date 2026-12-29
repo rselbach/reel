@@ -3,6 +3,7 @@ namespace reel_ui
 /// Preferred dimensions for the Post-Recording Editor window.
 pub const EDITOR_WINDOW_W: f32 = 1040.0
 pub const EDITOR_WINDOW_H: f32 = 800.0
+priv const EDITOR_FOOTER_H: f32 = 58.0
 
 /// Active popover menu in the Post-Recording Editor.
 @derive(Copy, Eq)
@@ -381,7 +382,7 @@ priv fn draw_video_stage(vm: EditorViewModel, mut v: ui.View<EditorMsg>, t: Them
     }
 }
 
-priv fn draw_editor_popovers(vm: EditorViewModel, mut v: ui.View<EditorMsg>, t: Theme) {
+priv fn draw_editor_popovers(vm: EditorViewModel, mut v: ui.View<EditorMsg>, t: Theme, header: ui.Box) {
     if vm.open_popover == .None || vm.open_popover == .ZoomSettings {
         return
     }
@@ -398,166 +399,198 @@ priv fn draw_editor_popovers(vm: EditorViewModel, mut v: ui.View<EditorMsg>, t: 
         ..t.elevated_style()
     })
 
-    v.stack(
-        "editor-popover-layer",
-        ui.Box {
-            w: .Fill
-            h: .Fill
-            align: .Start
-            justify: .Center
-            pad: ui.Insets.xy(SPACE_5, 64.0)
-            style: scrim_st
-        },
-    ) { mut v =>
-        v.rect("popover-dismiss-bg", ui.Box { w: .Fill, h: .Fill })
-        v.on_click(.DismissOverlay)
-
-        match vm.open_popover {
-            .Recents => {
-                v.col("popover-recents", ui.Box { w: .Fixed { pt: 280.0 }, h: .Hug, gap: 2.0, style: pop_st }) { mut v =>
-                    if vm.recents.is_empty() {
-                        v.text("recents-empty", "No recent recordings", v.style(t.text_dim()))
-                    } else {
-                        for i in 0..vm.recents.len() {
-                            let rec = vm.recents[i]
-                            let label = if rec.active { "✓ ${rec.name}" } else { rec.name.clone() }
-                            draw_menu_item(
-                                mut v,
-                                "recent-${i}",
-                                label,
-                                "",
-                                false,
-                                t,
-                                .OpenRecent(rec.path.clone()),
-                            )
-                        }
-                    }
-                    draw_divider_h(mut v, "rec-div", t)
-                    draw_menu_item(mut v, "rec-folder", "Open Recordings Folder", "", false, t, .OpenRecordingsFolder)
-                    draw_menu_item(mut v, "rec-clear", "Clear Recent List", "Files stay on disk", false, t, .ClearRecents)
-                }
-            }
-            .Export => {
-                let gif_plan = reel_core.plan_gif_sampling(vm.edit, vm.source_w, vm.source_h)
-                let gif_warn: Option<str> = match gif_plan {
-                    .Some(p) => p.warning
-                    .None => .None
-                }
-                v.col("popover-export", ui.Box { w: .Fixed { pt: 300.0 }, h: .Hug, gap: 2.0, style: pop_st }) { mut v =>
-                    draw_menu_item(
-                        mut v,
-                        "exp-edited",
-                        "Edited Video...",
-                        "Full size · MP4",
-                        false,
-                        t,
-                        .Export(.EditedVideo),
-                    )
-                    draw_menu_item(
-                        mut v,
-                        "exp-1080p",
-                        "Smaller Copy (1080p)...",
-                        "Balanced size and sharpness",
-                        false,
-                        t,
-                        .Export(.Copy1080p),
-                    )
-                    draw_menu_item(
-                        mut v,
-                        "exp-720p",
-                        "Smaller Copy (720p)...",
-                        "For chat, issues, and pull requests",
-                        false,
-                        t,
-                        .Export(.Copy720p),
-                    )
-                    draw_divider_h(mut v, "exp-div", t)
-                    let gif_sub = gif_warn ?? "Silent loop · up to 800 px"
-                    draw_menu_item(
-                        mut v,
-                        "exp-gif",
-                        "Animated GIF...",
-                        gif_sub,
-                        false,
-                        t,
-                        .Export(.AnimatedGif),
-                    )
-                    if gif_warn is .Some(warn) {
-                        v.row("gif-warn-row", ui.Box { w: .Fill, h: .Hug, gap: SPACE_2, pad: ui.Insets.xy(SPACE_3, SPACE_1), align: .Center }) { mut v =>
-                            draw_badge(mut v, "gif-warn-badge", ">25s", .Amber, t)
-                            v.text("gif-warn-text", warn, v.style(t.text_amber()))
-                        }
-                    }
-                }
-            }
-            .More => {
-                let has_overlaps = !vm.edit.zoom_scenes_overlapping_deleted().is_empty()
-                v.col("popover-more", ui.Box { w: .Fixed { pt: 260.0 }, h: .Hug, gap: 2.0, style: pop_st }) { mut v =>
-                    draw_menu_item(mut v, "more-reveal", "Reveal Original in Finder", "", false, t, .RevealOriginal)
-                    draw_menu_item(mut v, "more-copy-gif", "Copy as GIF", "", false, t, .CopyAsGif)
-                    if has_overlaps {
-                        draw_menu_item(
-                            mut v,
-                            "more-clean-zooms",
-                            "Clean Overlapping Zooms",
-                            "Trim scenes across deleted clips",
-                            false,
-                            t,
-                            .CleanOverlappingZooms,
-                        )
-                    }
-                    if vm.edit.has_meaningful_changes() {
-                        draw_menu_item(mut v, "more-revert", "Revert to Original...", "", false, t, .RequestRevertAll)
-                    }
-                    draw_divider_h(mut v, "more-div", t)
-                    draw_menu_item(mut v, "more-trash", "Move to Trash...", "", true, t, .RequestMoveToTrash)
-                }
-            }
-            .RecordAgain => {
-                v.col("popover-again", ui.Box { w: .Fixed { pt: 270.0 }, h: .Hug, gap: 2.0, style: pop_st }) { mut v =>
-                    draw_menu_item(
-                        mut v,
-                        "again-repeat",
-                        "Repeat Target",
-                        vm.last_target_label,
-                        false,
-                        t,
-                        .RecordAgainRepeat,
-                    )
-                    draw_menu_item(
-                        mut v,
-                        "again-change",
-                        "Change Target...",
-                        "Open recording picker",
-                        false,
-                        t,
-                        .RecordAgainChangeTarget,
-                    )
-                    draw_divider_h(mut v, "again-div", t)
-                    draw_menu_item(
-                        mut v,
-                        "again-discard",
-                        "Discard & Record Again",
-                        "Move this take to Trash first",
-                        true,
-                        t,
-                        .DiscardAndRecordAgain,
-                    )
-                }
-            }
-            .None | .ZoomSettings => {}
+    // A stack layers the full-window dismiss target. A column positions the
+    // content-sized panel relative to the same edges as its toolbar control.
+    let menu = vm.open_popover
+    let above = menu == .RecordAgain
+    let trailing = menu == .More || menu == .Export
+    let control_h = if menu == .Export { PRIMARY_H } else { CONTROL_H }
+    let bar_h = if above { EDITOR_FOOTER_H } else { WINDOW_HEADER_H }
+    let inset = (bar_h + control_h) * 0.5 + SPACE_2
+    let placement = ui.Box {
+        w: .Fill
+        h: .Fill
+        align: if trailing { .End } else { .Start }
+        justify: if above { .End } else { .Start }
+        pad: ui.Insets {
+            top: if above { 0.0 } else { inset }
+            bottom: if above { inset } else { 0.0 }
+            left: if above { SPACE_5 } else { header.pad.left }
+            right: header.pad.right + (if menu == .Export { ICON_BTN_SIZE + header.gap } else { 0.0 })
         }
     }
+    v.stack("editor-popover-layer", ui.Box { w: .Fill, h: .Fill, style: scrim_st }) { mut v =>
+        v.rect("popover-dismiss-bg", ui.Box { w: .Fill, h: .Fill })
+        v.on_click(.DismissOverlay)
+        v.col("placement", placement) { mut v =>
+            draw_editor_menu(vm, mut v, t, pop_st)
+        }
+    }
+}
+
+priv fn draw_editor_menu(vm: EditorViewModel, mut v: ui.View<EditorMsg>, t: Theme, pop_st: ui.StyleId) {
+    match vm.open_popover {
+        .Recents => {
+            v.col("popover-recents", ui.Box { w: .Fixed { pt: 280.0 }, h: .Hug, gap: 2.0, style: pop_st }) { mut v =>
+                if vm.recents.is_empty() {
+                    v.text("recents-empty", "No recent recordings", v.style(t.text_dim()))
+                } else {
+                    for i in 0..vm.recents.len() {
+                        let rec = vm.recents[i]
+                        let label = if rec.active { "✓ ${rec.name}" } else { rec.name.clone() }
+                        draw_menu_item(
+                            mut v,
+                            "recent-${i}",
+                            label,
+                            "",
+                            false,
+                            t,
+                            .OpenRecent(rec.path.clone()),
+                        )
+                    }
+                }
+                draw_divider_h(mut v, "rec-div", t)
+                draw_menu_item(mut v, "rec-folder", "Open Recordings Folder", "", false, t, .OpenRecordingsFolder)
+                draw_menu_item(mut v, "rec-clear", "Clear Recent List", "Files stay on disk", false, t, .ClearRecents)
+            }
+        }
+        .Export => {
+            let gif_plan = reel_core.plan_gif_sampling(vm.edit, vm.source_w, vm.source_h)
+            let gif_warn: Option<str> = match gif_plan {
+                .Some(p) => p.warning
+                .None => .None
+            }
+            v.col("popover-export", ui.Box { w: .Fixed { pt: 300.0 }, h: .Hug, gap: 2.0, style: pop_st }) { mut v =>
+                draw_menu_item(
+                    mut v,
+                    "exp-edited",
+                    "Edited Video...",
+                    "Full size · MP4",
+                    false,
+                    t,
+                    .Export(.EditedVideo),
+                )
+                draw_menu_item(
+                    mut v,
+                    "exp-1080p",
+                    "Smaller Copy (1080p)...",
+                    "Balanced size and sharpness",
+                    false,
+                    t,
+                    .Export(.Copy1080p),
+                )
+                draw_menu_item(
+                    mut v,
+                    "exp-720p",
+                    "Smaller Copy (720p)...",
+                    "For chat, issues, and pull requests",
+                    false,
+                    t,
+                    .Export(.Copy720p),
+                )
+                draw_divider_h(mut v, "exp-div", t)
+                let gif_sub = gif_warn ?? "Silent loop · up to 800 px"
+                draw_menu_item(
+                    mut v,
+                    "exp-gif",
+                    "Animated GIF...",
+                    gif_sub,
+                    false,
+                    t,
+                    .Export(.AnimatedGif),
+                )
+                if gif_warn is .Some(warn) {
+                    v.row("gif-warn-row", ui.Box { w: .Fill, h: .Hug, gap: SPACE_2, pad: ui.Insets.xy(SPACE_3, SPACE_1), align: .Center }) { mut v =>
+                        draw_badge(mut v, "gif-warn-badge", ">25s", .Amber, t)
+                        v.text("gif-warn-text", warn, v.style(t.text_amber()))
+                    }
+                }
+            }
+        }
+        .More => {
+            let has_overlaps = !vm.edit.zoom_scenes_overlapping_deleted().is_empty()
+            v.col("popover-more", ui.Box { w: .Fixed { pt: 260.0 }, h: .Hug, gap: 2.0, style: pop_st }) { mut v =>
+                draw_menu_item(mut v, "more-reveal", "Reveal Original in Finder", "", false, t, .RevealOriginal)
+                draw_menu_item(mut v, "more-copy-gif", "Copy as GIF", "", false, t, .CopyAsGif)
+                if has_overlaps {
+                    draw_menu_item(
+                        mut v,
+                        "more-clean-zooms",
+                        "Clean Overlapping Zooms",
+                        "Trim scenes across deleted clips",
+                        false,
+                        t,
+                        .CleanOverlappingZooms,
+                    )
+                }
+                if vm.edit.has_meaningful_changes() {
+                    draw_menu_item(mut v, "more-revert", "Revert to Original...", "", false, t, .RequestRevertAll)
+                }
+                draw_divider_h(mut v, "more-div", t)
+                draw_menu_item(mut v, "more-trash", "Move to Trash...", "", true, t, .RequestMoveToTrash)
+            }
+        }
+        .RecordAgain => {
+            v.col("popover-again", ui.Box { w: .Fixed { pt: 270.0 }, h: .Hug, gap: 2.0, style: pop_st }) { mut v =>
+                draw_menu_item(
+                    mut v,
+                    "again-repeat",
+                    "Repeat Target",
+                    vm.last_target_label,
+                    false,
+                    t,
+                    .RecordAgainRepeat,
+                )
+                draw_menu_item(
+                    mut v,
+                    "again-change",
+                    "Change Target...",
+                    "Open recording picker",
+                    false,
+                    t,
+                    .RecordAgainChangeTarget,
+                )
+                draw_divider_h(mut v, "again-div", t)
+                draw_menu_item(
+                    mut v,
+                    "again-discard",
+                    "Discard & Record Again",
+                    "Move this take to Trash first",
+                    true,
+                    t,
+                    .DiscardAndRecordAgain,
+                )
+            }
+        }
+        .None | .ZoomSettings => {}
+    }
+}
+
+/// Keep the disclosure indicator and actions visible at the 760pt minimum width.
+/// The full name remains available to accessibility and in the native Window menu.
+priv fn draw_recording_title(mut v: ui.View<EditorMsg>, filename: str, t: Theme) {
+    let button = v.style(t.btn_ghost(false).with_pad_xy(SPACE_2, 0.0))
+    let title = v.style(t.window_title())
+    let arrow = v.style(ui.Style.plain().with_color(t.dim))
+    // Let the text renderer ellipsize just the name, never the chevron.
+    let width = std.num.min(300.0, v.measure_text(filename, t.font_body_semibold()) + 1.0)
+    v.row(
+        "btn-filename",
+        ui.Box { w: .Hug, h: .Fixed { pt: CONTROL_H }, gap: SPACE_2, align: .Center, style: button },
+    ) { mut v =>
+        v.text_box("name", filename, .Fixed { pt: width }, .Fixed { pt: 20.0 }, title)
+        v.icon_styled("disclosure", "chevron.down", ui.Size.new(12.0, 12.0), ui.IconSpec { weight: 2u8 }, arrow)
+        v.decorative()
+    }
+    v.on_click(.TogglePopover(.Recents))
+    v.describe_label("${filename}, Recent Recordings")
 }
 
 /// Draws Reel's Post-Recording Preview & Editor window.
 pub fn draw_editor(vm: EditorViewModel, mut v: ui.View<EditorMsg>) {
     let t = Theme.from_prefs(vm.theme)
     let bg_st = v.style(t.window_bg())
-    let header_st = v.style(ui.Style {
-        pad: ui.Insets { top: SPACE_2, right: SPACE_5, bottom: SPACE_2, left: 84.0 }
-        ..t.bar_style()
-    })
+    let header = window_header(mut v, t)
     let transport_st = v.style(t.bar_style().with_pad_xy(SPACE_5, SPACE_2))
     let tools_st = v.style(ui.Style {
         bg: .Some(t.desk)
@@ -619,26 +652,9 @@ pub fn draw_editor(vm: EditorViewModel, mut v: ui.View<EditorMsg>) {
         }
 
         v.col("editor-layout", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            // 1. Header toolbar
-            v.row(
-                "editor-header",
-                ui.Box { w: .Fill, h: .Fixed { pt: 60.0 }, gap: SPACE_2, align: .Center, style: header_st },
-            ) { mut v =>
-                draw_brand_lockup(mut v, "brand", t)
-                draw_divider_v(mut v, "head-sep", 20.0, t)
-
-                draw_ghost_button(
-                    mut v,
-                    "btn-filename",
-                    "${vm.filename} ▾",
-                    false,
-                    t,
-                    .TogglePopover(.Recents),
-                )
-                if has_edits {
-                    draw_badge(mut v, "edits-saved-badge", "Edits saved in Reel", .Lavender, t)
-                }
-
+            // The recording is the window title and the entry point to Recents.
+            v.row("editor-header", header) { mut v =>
+                draw_recording_title(mut v, vm.filename, t)
                 v.spacer("head-grow", .Fill, .Fixed { pt: 1.0 })
 
                 draw_ghost_button(mut v, "btn-copy", "Copy", is_exporting, t, .CopyVideo)
@@ -856,7 +872,7 @@ pub fn draw_editor(vm: EditorViewModel, mut v: ui.View<EditorMsg>) {
                 "editor-footer",
                 ui.Box {
                     w: .Fill
-                    h: .Fixed { pt: 58.0 }
+                    h: .Fixed { pt: EDITOR_FOOTER_H }
                     gap: SPACE_2
                     align: .Center
                     style: footer_st
@@ -919,7 +935,7 @@ pub fn draw_editor(vm: EditorViewModel, mut v: ui.View<EditorMsg>) {
         }
 
         // 7. Popovers
-        draw_editor_popovers(vm, mut v, t)
+        draw_editor_popovers(vm, mut v, t, header)
 
         // 8. Confirmation modals (Move to Trash, Revert to Original, Close during export)
         draw_confirm_sheet(

@@ -116,7 +116,7 @@ priv fn draw_kit(app: KitApp, mut v: ui.View<KitMsg>) {
     let bg = v.style(t.window_bg().with_pad_all(SPACE_4))
     v.stack("kit-stack", ui.Box { w: .Fill, h: .Fill, style: bg }) { mut v =>
         v.col("kit-col", ui.Box { w: .Fill, h: .Fill, gap: SPACE_3 }) { mut v =>
-            draw_brand_lockup(mut v, "brand", t)
+            draw_brand_mark(mut v, "brand", 28.0, t)
             v.row("btns", ui.Box { w: .Fill, h: .Hug, gap: SPACE_2, align: .Center }) { mut v =>
                 draw_primary_button(mut v, "btn-primary", "Record", false, t, .Primary)
                 draw_soft_button(mut v, "btn-soft", "Settings", false, t, .Soft)
@@ -461,9 +461,34 @@ priv fn on_countdown_h(
     cmds
 }
 
+test "countdown dial centers every numeral and keeps the action strip fixed" {
+    let win = ui.Window.headless(.Dark)
+    let side = reel_core.COUNTDOWN_HUD_SIZE.to_f32()
+    let scene = ui.Scene.open<CountdownMsg>(128, side, side)
+    let h = CountdownHarness { vm: CountdownViewModel {} }
+    let hud = ui.key("countdown-root").child("countdown-hud")
+    let dial = hud.child("ring-group")
+    for n in 1u32..11u32 {
+        h.vm.count = n
+        h.vm.progress = n.to_f32() / 10.0
+        scene.invalidate()
+        step_headless(mut scene, h, mut win, draw_countdown_h)
+        let .Some(ring) = scene.rect_of(dial.child("ring-canvas")) else { assert false; return }
+        let .Some(digit) = scene.rect_of(dial.child("countdown-numeral")) else { assert false; return }
+        let .Some(strip) = scene.rect_of(hud.child("countdown-actions")) else { assert false; return }
+        assert ring.w == ring.h && ring.w == 166.0
+        assert digit.x == ring.x && digit.y == ring.y && digit.w == ring.w && digit.h == ring.h
+        assert ring.x * 2.0 + ring.w == side
+        assert strip.x * 2.0 + strip.w == side
+        assert strip.y - ring.y - ring.h == 14.0
+        assert ring.y == side - strip.y - strip.h
+    }
+}
+
 test "countdown overlay renders ring, numeral, buttons, shortcuts, and cancelled X state" {
     let win = ui.Window.headless(.Dark)
-    let scene = ui.Scene.open<CountdownMsg>(128, COUNTDOWN_HUD_SIZE, COUNTDOWN_HUD_SIZE)
+    let side = reel_core.COUNTDOWN_HUD_SIZE.to_f32()
+    let scene = ui.Scene.open<CountdownMsg>(128, side, side)
     let h = CountdownHarness {
         vm: CountdownViewModel {
             count: 3u32
@@ -533,6 +558,62 @@ priv fn on_camera_h(
 ) -> ui.Cmds<CameraOverlayMsg> {
     h.msgs.push(msg)
     cmds
+}
+
+test "camera image stays centered and hovering reveals unclipped controls at every size" {
+    let win = ui.Window.headless(.Dark)
+    let bubble = ui.key("camera-root").child("camera-bubble")
+    let controls = bubble.child("camera-chrome-col").child("camera-controls")
+    let image = bubble.child("camera-mask").child("camera-image")
+    for side in [CAMERA_MIN_DIAMETER, 60.0, 135.0, 180.0, 380.0] {
+        let panel = side + 2.0 * CAMERA_SHADOW_INSET
+        let scene = ui.Scene.open<CameraOverlayMsg>(128, panel, panel)
+        let h = CameraHarness { vm: CameraOverlayViewModel {
+            image: ui.ImageId.external(ui.ExternalSlot { raw: 1u32 })
+            diameter_pt: side
+        } }
+        step_headless(mut scene, h, mut win, draw_camera_h)
+        assert scene.rect_of(controls).is_none()
+        let .Some(frame) = scene.rect_of(image) else { assert false; return }
+        assert frame.x == CAMERA_SHADOW_INSET && frame.y == CAMERA_SHADOW_INSET
+        assert frame.w == side && frame.h == side
+
+        scene.input_with(mut h, .Move { x: panel * 0.5, y: panel * 0.5 }, draw_camera_h, on_camera_h)
+        step_headless(mut scene, h, mut win, draw_camera_h)
+        let .Some(strip) = scene.rect_of(controls) else { assert false; return }
+        assert strip.x * 2.0 + strip.w == panel
+        assert strip.w <= side && strip.y + strip.h == frame.y + side
+        let .Some(hide) = scene.rect_of(controls.child("btn-hide")) else { assert false; return }
+        assert hide.x + hide.w <= strip.x + strip.w
+        click_rect_center(mut scene, mut h, hide, draw_camera_h, on_camera_h)
+        assert h.msgs == [.Hide]
+
+        h.vm.shape = .RoundedSquare
+        scene.input_with(mut h, .Move { x: 1.0, y: 1.0 }, draw_camera_h, on_camera_h)
+        step_headless(mut scene, h, mut win, draw_camera_h)
+        assert scene.rect_of(controls).is_none()
+        let .Some(square) = scene.rect_of(image) else { assert false; return }
+        assert square.x == frame.x && square.y == frame.y && square.w == side && square.h == side
+    }
+}
+
+test "camera drag keeps pointer capture outside the mask and hides the hover strip" {
+    let win = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<CameraOverlayMsg>(128, 220.0, 220.0)
+    let h = CameraHarness { vm: CameraOverlayViewModel { diameter_pt: 180.0, is_hovered: true, is_paused: true } }
+    step_headless(mut scene, h, mut win, draw_camera_h)
+    scene.input_with(mut h, .Down { x: 86.0, y: 90.0 }, draw_camera_h, on_camera_h)
+    h.vm.dragging = true
+    scene.invalidate()
+    step_headless(mut scene, h, mut win, draw_camera_h)
+    assert !a11y_has_label(scene, "Hide camera overlay")
+    scene.input_with(mut h, .Move { x: -10.0, y: 150.0 }, draw_camera_h, on_camera_h)
+    scene.input_with(mut h, .Up { x: -10.0, y: 150.0 }, draw_camera_h, on_camera_h)
+    assert h.msgs == [
+        .Drag { kind: .Start, dx: 0.0, dy: 0.0 }
+        .Drag { kind: .Move, dx: -96.0, dy: 60.0 }
+        .Drag { kind: .End, dx: -96.0, dy: 60.0 }
+    ]
 }
 
 test "camera overlay renders circle/square, paused badge, external slot, and hover controls" {

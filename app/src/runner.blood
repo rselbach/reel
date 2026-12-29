@@ -26,14 +26,22 @@ priv fn has_playing_preview(m: AppModel) -> bool {
     false
 }
 
-priv fn camera_overlay_origin(core: reel_core.AppState, diam: f32) -> ui.app.Point {
-    let margin = 24.0
-    let (nx, ny) = core.camera_placement.effective_origin()
-    let avail_w = std.f64.max(0.0, core.screen_visible_frame.width - diam.to_f64() - margin * 2.0)
-    let avail_h = std.f64.max(0.0, core.screen_visible_frame.height - diam.to_f64() - margin * 2.0)
-    let x = core.screen_visible_frame.x + margin + nx * avail_w
-    let y = core.screen_visible_frame.y + margin + ny * avail_h
-    ui.app.Point { x: x.to_f32(), y: y.to_f32() }
+priv fn hud_rect(r: reel_core.ScreenRect) -> reel_core.CompositorRect {
+    reel_core.CompositorRect { x: r.x, y: r.y, width: r.width, height: r.height }
+}
+
+pub fn countdown_origin(core: reel_core.AppState) -> Option<ui.app.Point> {
+    let .Some(target) = capture_bounds(core) else { return .None }
+    let primary = primary_frame(core)
+    let displays = core.targets.displays
+    let screens: Vec<reel_core.CompositorRect> = []
+    for d in displays {
+        screens.push(hud_rect(reel_core.quartz_rect_to_cocoa(d.frame, primary)))
+    }
+    let reference = hud_rect(target)
+    let screen = reel_core.countdown_containing_screen(reference, screens.view_of())
+    let frame = reel_core.countdown_hud_frame(reference, screen)
+    .Some(ui.app.Point { x: frame.x.to_f32(), y: frame.y.to_f32() })
 }
 
 priv fn motion_pref(m: AppModel) -> ui.MotionPref {
@@ -71,7 +79,7 @@ pub fn build_shell(m: AppModel, mut sh: ui.app.Shell<HostWin, AppMsg>) {
 
     // Conditional timers (zero unnecessary idle wakeups).
     if m.core.countdown.is_some() {
-        sh.every("countdown", std.time.millis(100i64), .TickCountdown)
+        sh.every("countdown", std.time.millis(16i64), .TickCountdown)
     }
     if m.core.recorder.phase == .Recording || m.core.recorder.phase == .Paused {
         sh.every("recording-clock", std.time.millis(500i64), .TickClock)
@@ -180,20 +188,14 @@ pub fn build_shell(m: AppModel, mut sh: ui.app.Shell<HostWin, AppMsg>) {
         }
     }
 
-    // 5. Countdown HUD (FloatingPanel: NonActivating, screen_share_private)
+    // OverlayHud leaves the desktop visible between the dial and controls.
     if m.core.countdown.is_some() {
-        let hud_side = reel_ui.COUNTDOWN_HUD_SIZE + 24.0
+        let hud_side = reel_core.COUNTDOWN_HUD_SIZE.to_f32()
         sh.window_with(
             .Core(.Countdown),
             "Countdown",
             ui.app.WindowSpec {
-                kind: .FloatingPanel {
-                    size: ui.Size.new(hud_side, hud_side)
-                    focus: .NonActivating
-                    ignores_mouse: false
-                    close: .Hide
-                    visible: true
-                }
+                kind: .OverlayHud { size: ui.Size.new(hud_side, hud_side), origin: m.rt.countdown_origin }
                 theme: .Dark
                 motion
                 screen_share_private: true
@@ -201,22 +203,18 @@ pub fn build_shell(m: AppModel, mut sh: ui.app.Shell<HostWin, AppMsg>) {
         )
     }
 
-    // 6. Camera Overlay (FloatingPanel: NonActivating, screen_share_private)
+    // Keep transparent shadow space outside the visible camera frame.
     if m.core.camera_overlay_visible {
-        let diam = camera_diameter_pt(m.core)
-        let panel_side = diam + 16.0
-        let origin = camera_overlay_origin(m.core, panel_side)
+        let camera = camera_layout(m.core, m.ui)
+        let panel_side = camera.side.to_f32() + 2.0 * reel_ui.CAMERA_SHADOW_INSET
+        let origin = camera.panel_origin()
         sh.window_with(
             .Core(.CameraOverlay),
             "Camera Preview",
             ui.app.WindowSpec {
-                kind: .FloatingPanel {
+                kind: .OverlayHud {
                     size: ui.Size.new(panel_side, panel_side)
                     origin: .Some(origin)
-                    focus: .NonActivating
-                    ignores_mouse: false
-                    close: .Hide
-                    visible: true
                 }
                 theme: .Dark
                 motion
@@ -325,6 +323,8 @@ pub fn draw_window(win: HostWin, m: AppModel, mut v: ui.View<AppMsg>) {
             }
         }
         .Core(.Countdown) => {
+            v.key(.Hotkey { id: reel_core.KEY_ESCAPE.to_u32() }, ui.Mods {}, .Countdown(.Cancel))
+            v.key(.Hotkey { id: reel_core.KEY_RETURN.to_u32() }, ui.Mods {}, .Countdown(.StartNow))
             v.scope("countdown", wrap_countdown) { mut cv =>
                 reel_ui.draw_countdown_overlay(project_countdown(m.core, m.ui), mut cv)
             }
@@ -491,7 +491,7 @@ priv fn start_from_picker(
                 }
             }
             let (disp_id, bounds, scale): (u32, reel_core.ScreenRect, f64) = match picker_selected_display(m.core) {
-                .Some(d) => (d.display_id, d.frame, d.backing_scale)
+                .Some(d) => (d.display_id, reel_core.quartz_rect_to_cocoa(d.frame, primary_frame(m.core)), d.backing_scale)
                 .None => (0u32, m.core.screen_visible_frame, 2.0)
             }
             let effs = m.core.apply_intent(.BeginRegionSelection {
@@ -950,16 +950,19 @@ priv fn handle_settings_msg(
         .SetCameraShape(sh) => {
             let effs = m.core.apply_intent(.UpdateCameraShape(sh))
             execute_effects(mut m, move effs, now_s)
+            push_camera_update_to_recorder(m)
         }
         .SetCameraSize(sz) => {
             let next_p = m.core.camera_placement.with_size_fraction(sz.fraction())
             let effs = m.core.apply_intent(.UpdateCameraPlacement(next_p))
             execute_effects(mut m, move effs, now_s)
+            push_camera_update_to_recorder(m)
         }
         .SetCameraCorner(corner) => {
             let next_p = m.core.camera_placement.with_corner(corner)
             let effs = m.core.apply_intent(.UpdateCameraPlacement(next_p))
             execute_effects(mut m, move effs, now_s)
+            push_camera_update_to_recorder(m)
         }
         .ToggleMirrorFrontCamera => {
             m.ui.settings_mirror_front_camera = !m.ui.settings_mirror_front_camera
@@ -1039,12 +1042,11 @@ priv fn handle_settings_msg(
 
 priv fn push_camera_update_to_recorder(m: AppModel) needs { reel_mac.Platform } {
     let .Some(rh) = m.rt.recorder else { return }
-    let (nx, ny) = m.core.camera_placement.effective_origin()
-    let diam = camera_diameter_pt(m.core).to_f64()
+    let camera = camera_layout(m.core, m.ui)
     let update = reel_mac.CameraOverlayUpdate {
-        norm_x: nx
-        norm_y: ny
-        size_px: diam * 2.0
+        norm_x: camera.nx
+        norm_y: camera.ny
+        size_px: camera.output_size(m.rt.capture_short_px)
         shape: camera_shape_u32(m.core.settings.camera_shape)
         visible: m.core.camera_overlay_visible
     }
@@ -1054,12 +1056,28 @@ priv fn push_camera_update_to_recorder(m: AppModel) needs { reel_mac.Platform } 
     }
 }
 
+priv fn refresh_camera_window(mut m: AppModel, now_s: f64) needs { reel_mac.Platform } {
+    let .Some(.Window(w)) = m.core.active_target else { return }
+    if now_s - m.rt.last_window_check_s < 0.1 { return }
+    m.rt.last_window_check_s = now_s
+    let .Some(frame) = reel_mac.Platform.window_bounds(w.window_id) else { return }
+    if frame == w.frame { return }
+    let resized = frame.width != w.frame.width || frame.height != w.frame.height
+    m.core.active_target = .Some(.Window(reel_core.WindowTarget { frame, ..w.clone() }))
+    if m.core.countdown.is_some() { m.rt.countdown_origin = countdown_origin(m.core) }
+    if resized { push_camera_update_to_recorder(m) }
+}
+
 priv fn handle_camera_msg(
     mut m: AppModel,
     move msg: reel_ui.CameraOverlayMsg,
     now_s: f64,
 ) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, reel_mac.Platform } {
     match move msg {
+        .Drag { kind, dx, dy } => {
+            // Multiple move events can arrive before the panel has actually moved.
+            m.rt.pending_camera_drag = .Some((kind, dx, dy))
+        }
         .ToggleShape => {
             let next: reel_core.CameraShape = if m.core.settings.camera_shape == .Circle {
                 .RoundedSquare
@@ -1614,17 +1632,15 @@ pub fn handle_app_msg(
             drain_platform_events(mut m, now_s)
         }
         .TickCountdown => {
-            if m.core.countdown is .Some(cm) {
-                let elapsed = std.f64.max(0.0, now_s - m.rt.countdown_tick_started_s)
-                if elapsed >= 1.0 {
-                    m.rt.countdown_tick_started_s = now_s
-                    let effs = m.core.apply_intent(.CountdownTick { now_s })
-                    execute_effects(mut m, move effs, now_s)
-                } else {
-                    let updated = cm.clone()
-                    updated.set_tick_elapsed(elapsed)
-                    m.core.countdown = .Some(updated)
-                }
+            // Preserve fractional time across numeral changes, even after a late frame.
+            while m.core.countdown.is_some() && now_s >= m.rt.countdown_tick_started_s + 1.0 {
+                m.rt.countdown_tick_started_s += 1.0
+                let effs = m.core.apply_intent(.CountdownTick { now_s })
+                execute_effects(mut m, move effs, now_s)
+            }
+            if std.mem.take(mut m.core.countdown) is .Some(cm) {
+                cm.set_tick_elapsed(now_s - m.rt.countdown_tick_started_s)
+                m.core.countdown = .Some(move cm)
             }
         }
         .TickClock => {
@@ -1689,6 +1705,7 @@ pub fn handle_app_msg(
             }
         }
         .TickCameraFrame => {
+            refresh_camera_window(mut m, now_s)
             if m.rt.camera is .Some(ch) {
                 if (try reel_mac.Platform.camera_copy_frame(ch)) is Ok(.Some(frame)) {
                     m.rt.pending_camera_frame = .Some(move frame)
@@ -1806,12 +1823,61 @@ priv fn upload_bgra_frame(
     sh.replace_image(base_id, rgba.view_of(), frame.width.to_u64(), frame.height.to_u64())
 }
 
+/// The pointer is reported relative to the moving panel. Apply the latest offset
+/// to the panel's actual origin once per turn, preserving the initial grab point.
+priv fn flush_camera_drag(
+    mut r: ui.app.Runner<HostWin, AppMsg>,
+    mut m: AppModel,
+) needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Clock, reel_mac.Platform } {
+    let event = std.mem.take(mut m.rt.pending_camera_drag)
+    if !m.core.camera_overlay_visible {
+        m.ui.camera_drag = .None
+        return
+    }
+    let .Some((kind, dx, dy)) = event else { return }
+    if kind == .Cancel {
+        m.ui.camera_drag = .None
+    } else {
+        let camera = camera_layout(m.core, m.ui)
+        let placement = m.ui.camera_drag ?? m.core.camera_placement
+        if dx != 0.0 || dy != 0.0 {
+            let point = camera.panel_origin()
+            let _ = r.with_window(.Core(.CameraOverlay), |mut sh| {
+                if sh.panel_origin() is .Some((x, y)) {
+                    point = ui.app.Point { x, y }
+                }
+            })
+            let x = (point.x + reel_ui.CAMERA_SHADOW_INSET + dx).to_f64() - camera.bounds.x
+            let y = (point.y + reel_ui.CAMERA_SHADOW_INSET - dy).to_f64() - camera.bounds.y
+            let w = camera.bounds.width - camera.side
+            let h = camera.bounds.height - camera.side
+            placement = placement.with_custom_origin(
+                if w > 0.0 { x / w } else { camera.nx },
+                if h > 0.0 { y / h } else { camera.ny },
+            )
+        }
+        if kind == .End {
+            m.ui.camera_drag = .None
+            if placement != m.core.camera_placement {
+                let effects = m.core.apply_intent(.UpdateCameraPlacement(placement))
+                execute_effects(mut m, move effects, m.core.last_clock_s)
+            }
+        } else {
+            m.ui.camera_drag = .Some(placement)
+        }
+    }
+    push_camera_update_to_recorder(m)
+    r.invalidate(.Core(.CameraOverlay))
+    r.wake_now()
+}
+
 /// Applies queued Runner / `ui.Window` side effects (Dock visibility, global hotkeys,
 /// camera/preview/thumbnail texture uploads, and quit) after a turn.
 pub fn flush_runner_ops(
     mut r: ui.app.Runner<HostWin, AppMsg>,
     mut m: AppModel,
-) needs { ui.WindowHost, reel_mac.Platform } {
+) needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Clock, reel_mac.Platform } {
+    flush_camera_drag(mut r, mut m)
     // 1. Dock icon activation policy (Regular vs Accessory).
     if std.mem.take(mut m.rt.pending_dock_visible) is .Some(visible) {
         let _ = r.with_window(.Anchor, |mut sh| {
@@ -1838,6 +1904,18 @@ pub fn flush_runner_ops(
         let _ = match try reel_mac.Platform.begin_file_drag(host, path) {
             Ok(_) => true
             Err(_) => false
+        }
+    }
+
+    // The transparent HUD never takes focus. Its two shortcuts are owned by the
+    // temporary window so closing it releases both keys, including on cancel.
+    if m.rt.countdown_keys_pending && m.core.countdown.is_some() {
+        if r.with_window(.Core(.Countdown), |mut sh| {
+            for code in [reel_core.KEY_ESCAPE, reel_core.KEY_RETURN] {
+                let _ = sh.register_hotkey(code.to_u32(), code.to_u32(), ui.Mods {})
+            }
+        }) {
+            m.rt.countdown_keys_pending = false
         }
     }
 

@@ -48,6 +48,9 @@ pub struct AppRuntime {
     pub pending_file_drag: Option<(reel_core.WinId, str)> = .None
     pub welcome_floating: bool = false
     pub pending_quit_runner: bool = false
+    pub capture_short_px: f64 = 0.0
+    pub last_window_check_s: f64 = 0.0
+    pub pending_camera_drag: Option<(ui.DragKind, f32, f32)> = .None
     pub pending_camera_frame: Option<reel_mac.ImageFrame> = .None
     pub pending_preview_frames: Vec<(u64, reel_mac.ImageFrame)> = []
     pub pending_display_thumbs: Vec<(u32, reel_mac.ImageFrame)> = []
@@ -56,6 +59,8 @@ pub struct AppRuntime {
     pub registered_hotkeys: Vec<reel_core.HotkeyAction> = []
     pub last_playback_tick_s: f64 = 0.0
     pub countdown_tick_started_s: f64 = 0.0
+    pub countdown_keys_pending: bool = false
+    pub countdown_origin: Option<ui.app.Point> = .None
     pub custom_profile_seq: u64 = 1u64
     pub export_temp_seq: u64 = 1u64
 }
@@ -674,6 +679,7 @@ priv fn start_capture_effect(
     ) ?? "${out_dir}/Reel-Recording.mp4"
 
     let (cfg, bitrate) = build_recorder_config(
+        camera_layout(m.core, m.ui),
         target,
         take,
         m.core.targets.displays.view_of(),
@@ -683,6 +689,9 @@ priv fn start_capture_effect(
         m.ui.settings_frame_shadow,
     )
 
+    m.rt.capture_short_px = std.num.min(cfg.width, cfg.height).to_f64()
+    cfg.cam_visible = m.core.camera_overlay_visible && take.record_camera
+    cfg.cam_shape = camera_shape_u32(m.core.settings.camera_shape)
     let free_bytes = reel_mac.Platform.disk_free_bytes(out_dir)
     m.ui.available_disk_bytes = free_bytes
     if reel_core.check_disk_preflight(free_bytes, bitrate, out_dir) is .Block { message } {
@@ -842,6 +851,8 @@ pub fn execute_effects(
             .OpenWindow { win, .. } => {
                 if win == .Countdown {
                     m.rt.countdown_tick_started_s = now_s
+                    m.rt.countdown_origin = countdown_origin(m.core)
+                    m.rt.countdown_keys_pending = true
                 }
                 if win == .RegionOverlay {
                     m.ui.region_viewport_w = m.core.region_state.bounds.width.to_f32()

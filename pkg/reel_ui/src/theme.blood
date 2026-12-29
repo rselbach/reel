@@ -16,7 +16,6 @@ pub const RADIUS_MD: f32 = 9.0
 pub const RADIUS_LG: f32 = 12.0
 pub const RADIUS_XL: f32 = 14.0
 pub const RADIUS_WINDOW: f32 = 16.0
-pub const RADIUS_HUD: f32 = 36.0
 pub const RADIUS_PILL: f32 = 999.0
 
 /// Touch/pointer target heights (34–40pt scale from design study).
@@ -234,15 +233,6 @@ pub fn Theme.transition_ui(t: Theme) -> ui.Transition {
 // Typography
 // ---------------------------------------------------------------------------
 
-pub fn Theme.font_brand(_t: Theme) -> ui.Font {
-    ui.Font {
-        size_pt: 23.0
-        face: ui.FACE_BOLD
-        explicit_face: true
-        letter_spacing: -0.6
-    }
-}
-
 pub fn Theme.font_title(_t: Theme) -> ui.Font {
     ui.Font {
         size_pt: 22.0
@@ -321,9 +311,9 @@ pub fn Theme.font_clock(t: Theme) -> ui.Font {
     t.font_mono(13.0)
 }
 
-pub fn Theme.font_countdown(_t: Theme) -> ui.Font {
+pub fn Theme.font_countdown(_t: Theme, count: u32) -> ui.Font {
     ui.Font {
-        size_pt: 46.0
+        size_pt: if count >= 10u32 { 63.0 } else { 72.0 }
         face: ui.FACE_BOLD
         explicit_face: true
         tabular_digits: true
@@ -372,8 +362,34 @@ pub fn Theme.tone_border(t: Theme, tone: Tone) -> ui.Color {
 // Reusable ui.Style helpers
 // ---------------------------------------------------------------------------
 
+pub fn Theme.hud_accent(t: Theme) -> ui.Color {
+    if t.prefs.high_contrast { t.coral } else { ui.Color.srgb(255u8, 112u8, 88u8, 1.0) }
+}
+
+pub fn Theme.hud_surface(t: Theme, large: bool = false) -> ui.Style {
+    let alpha: f32 = if t.prefs.high_contrast { 1.0 } else { 0.94 }
+    ui.Style {
+        gradient: .Some(ui.Gradient {
+            from: ui.Color.srgb(37u8, 38u8, 46u8, alpha)
+            to: ui.Color.srgb(12u8, 13u8, 19u8, alpha)
+            vertical: true
+            rim_alpha: if t.prefs.high_contrast { 1.0 } else { 0.08 }
+        })
+        border_w: 1.0
+        radius: RADIUS_PILL
+        corners: .Capsule
+        shadow_blur: if large { 18.0 } else { 12.0 }
+        shadow_dy: if large { 7.0 } else { 4.0 }
+        shadow_alpha: 0.38
+    }
+}
+
 pub fn Theme.window_bg(t: Theme) -> ui.Style {
     ui.Style.plain().with_bg(t.desk).with_color(t.ink).with_font(t.font_body())
+}
+
+pub fn Theme.window_title(t: Theme) -> ui.Style {
+    ui.Style { text_trim: .Cap, ..t.text_body_semibold() }
 }
 
 pub fn Theme.bar_style(t: Theme) -> ui.Style {

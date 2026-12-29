@@ -81,12 +81,28 @@ pub fn draw_brand_mark<Msg>(mut v: ui.View<Msg>, key: str, size: f32, t: Theme) 
     v.decorative()
 }
 
-/// Brand mark paired with the bold humanist "Reel" wordmark.
-pub fn draw_brand_lockup<Msg>(mut v: ui.View<Msg>, key: str, t: Theme) {
-    let title_st = v.style(ui.Style.plain().with_color(t.ink).with_font(t.font_brand()))
-    v.row(key, ui.Box { w: .Hug, h: .Hug, gap: SPACE_2, align: .Center }) { mut v =>
-        draw_brand_mark(mut v, "mark", 28.0, t)
-        v.text("wordmark", APP_NAME, title_st)
+pub const WINDOW_HEADER_H: f32 = 52.0
+
+/// The unified macOS toolbar centers the traffic lights 26pt from the top.
+/// Leave 20pt after the green button, including the title's 8pt hit padding.
+pub fn window_header<Msg>(mut v: ui.View<Msg>, t: Theme) -> ui.Box {
+    ui.Box {
+        w: .Fill
+        h: .Fixed { pt: WINDOW_HEADER_H }
+        gap: SPACE_2
+        align: .Center
+        pad: ui.Insets { left: 92.0, right: SPACE_5 }
+        style: v.style(t.bar_style())
+    }
+}
+
+/// Simple windows use the same title position as the editor's recording menu.
+pub fn draw_window_title<Msg>(mut v: ui.View<Msg>, key: str, title: str, t: Theme) {
+    let header = window_header(mut v, t)
+    let title_st = v.style(t.window_title().with_pad_xy(SPACE_2, 0.0))
+    v.row(key, header) { mut v =>
+        v.text("header-title", title, title_st)
+        v.describe_heading()
     }
 }
 
@@ -505,7 +521,7 @@ pub fn draw_confirm_sheet<Msg: std.Clone>(
     let body_st = v.style(t.text_secondary())
     let confirm_variant = if spec.destructive { ButtonVariant.Danger } else { ButtonVariant.Primary }
 
-    v.stack(key, ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: scrim_st }) { mut v =>
+    v.col(key, ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: scrim_st }) { mut v =>
         v.col(
             "sheet",
             ui.Box {
