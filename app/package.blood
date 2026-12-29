@@ -1,0 +1,13 @@
+Package {
+    name: "reel"
+    version: "0.8.0"
+    entry: "reel.main"
+    deps: [
+        Dep { name: "reel_core", source: .Path { path: "../pkg/reel_core" }, caps: [.Fs, .Env, .Clock] }
+        Dep { name: "reel_mac", source: .Path { path: "../pkg/reel_mac" }, caps: [.Fs, .Env, .Clock, .Process], allow_ffi: true }
+        Dep { name: "reel_ui", source: .Path { path: "../pkg/reel_ui" }, caps: [.Fs, .Env, .Clock], allow_ffi: true }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+    ]
+}

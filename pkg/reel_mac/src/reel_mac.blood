@@ -1,0 +1,9 @@
+namespace reel_mac
+
+pub extern service MacBridge {
+    fn version() -> u32 = "reel_mac_version"
+}
+
+pub fn bridge_version() -> u32 needs { MacBridge } {
+    MacBridge.version()
+}

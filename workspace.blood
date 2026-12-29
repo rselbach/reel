@@ -1,0 +1,3 @@
+Workspace {
+    members: ["pkg/reel_core", "pkg/reel_mac", "pkg/reel_ui", "app"]
+}

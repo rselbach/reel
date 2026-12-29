@@ -1,0 +1,7 @@
+namespace reel
+
+pub fn main() -> u8 {
+    let _ = reel_core.VERSION
+    let _ = reel_ui.THEME_NAME
+    0u8
+}

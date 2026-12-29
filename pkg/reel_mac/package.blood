@@ -1,0 +1,33 @@
+Package {
+    name: "reel_mac"
+    version: "0.8.0"
+    caps: [.Fs, .Env, .Clock, .Process]
+    test_caps: [.Fs, .Env, .Clock, .Process, .Stdio]
+    deps: [
+        Dep { name: "reel_core", source: .Path { path: "../reel_core" }, caps: [.Fs, .Env, .Clock] }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: ["reel_mac_*"]
+        macos: Link {
+            c_sources: ["native/reel_mac.m"]
+            include_dirs: ["native"]
+            c_flags: ["-std=c23", "-fobjc-arc"]
+            frameworks: [
+                "AppKit",
+                "ScreenCaptureKit",
+                "AVFoundation",
+                "CoreMedia",
+                "CoreVideo",
+                "CoreImage",
+                "CoreAudio",
+                "AudioToolbox",
+                "CoreGraphics",
+                "ImageIO",
+                "UniformTypeIdentifiers",
+                "ServiceManagement",
+                "QuartzCore",
+            ]
+        }
+    } }
+}
