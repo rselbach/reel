@@ -1,0 +1,957 @@
+namespace reel_ui
+
+/// Preferred dimensions for the New Recording picker dialog.
+pub const PICKER_WINDOW_W: f32 = 760.0
+pub const PICKER_WINDOW_H: f32 = 620.0
+
+/// Target category tab inside the New Recording picker.
+@derive(Copy, Eq)
+pub enum PickerTab {
+    Display
+    Window
+    Area
+}
+
+pub fn PickerTab.label(tab: PickerTab) -> str {
+    match tab {
+        .Display => "Display"
+        .Window => "Window"
+        .Area => "Area"
+    }
+}
+
+pub fn PickerTab.index(tab: PickerTab) -> u64 {
+    match tab {
+        .Display => 0u64
+        .Window => 1u64
+        .Area => 2u64
+    }
+}
+
+pub fn PickerTab.from_index(ix: u64) -> PickerTab {
+    match ix {
+        1u64 => .Window
+        2u64 => .Area
+        _ => .Display
+    }
+}
+
+/// Area selection mode on the Area tab.
+@derive(Copy, Eq)
+pub enum PickerAreaChoice {
+    NewArea
+    LastArea
+}
+
+/// Device option shown in the per-take audio/camera selectors.
+pub struct PickerDeviceOption {
+    pub id: str
+    pub name: str
+    pub disconnected: bool = false
+}
+
+/// Card data for a single display or window candidate in the picker grid.
+pub struct PickerCardItem {
+    pub id: u64
+    pub title: str
+    pub subtitle: str = ""
+    pub app_name: str = ""
+    pub badge: Option<str> = .None
+    pub thumb: Option<ui.ImageId> = .None
+    pub thumb_loading: bool = false
+    pub selected: bool = false
+}
+
+/// Flat view model for the New Recording viewfinder dialog.
+pub struct PickerViewModel {
+    pub active_tab: PickerTab = .Display
+    pub has_screen_permission: bool = true
+    pub search_query: str = ""
+    pub displays: Vec<PickerCardItem> = []
+    pub windows: Vec<PickerCardItem> = []
+    pub total_window_count: u64 = 0u64
+    pub area_choice: PickerAreaChoice = .NewArea
+    pub last_area_label: Option<str> = .None
+    pub last_area_subtitle: Option<str> = .None
+    pub record_audio: bool = false
+    pub audio_source: reel_core.AudioSource = .Mic
+    pub audio_devices: Vec<PickerDeviceOption> = []
+    pub selected_audio_device_id: Option<str> = .None
+    pub audio_warning: Option<str> = .None
+    pub audio_level: f32 = 0.0
+    pub audio_clipped: bool = false
+    pub record_camera: bool = false
+    pub camera_devices: Vec<PickerDeviceOption> = []
+    pub selected_camera_device_id: Option<str> = .None
+    pub camera_warning: Option<str> = .None
+    pub video_profile_summary: str = "Native · 30 fps · H.264"
+    pub audio_device_menu_open: bool = false
+    pub camera_device_menu_open: bool = false
+    pub theme: ThemePrefs = ThemePrefs {}
+}
+
+/// User intents emitted by the New Recording picker.
+@derive(Eq)
+pub enum PickerMsg {
+    SelectTab(PickerTab)
+    SearchChanged(str)
+    ClearSearch
+    FocusSearch
+    Refresh
+    GrantScreenPermission
+    SelectDisplay(u64)
+    ActivateDisplay(u64)
+    SelectWindow(u64)
+    ActivateWindow(u64)
+    SelectArea(PickerAreaChoice)
+    ActivateArea(PickerAreaChoice)
+    MoveSelection(i32)
+    ToggleAudio
+    CycleAudioSource
+    ToggleAudioDeviceMenu
+    SelectAudioDevice(Option<str>)
+    ToggleCamera
+    ToggleCameraDeviceMenu
+    SelectCameraDevice(Option<str>)
+    OpenVideoSettings
+    OpenSettings
+    StartRecording
+    Cancel
+}
+
+priv fn picker_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn picker_card_matches(card: PickerCardItem, query: str) -> bool {
+    let trimmed = query.trim()
+    if trimmed.is_empty() {
+        return true
+    }
+    let q = picker_ascii_lower(trimmed)
+    picker_ascii_lower(card.title).contains(q)
+        || picker_ascii_lower(card.app_name).contains(q)
+        || picker_ascii_lower(card.subtitle).contains(q)
+}
+
+/// Returns the indices of `vm.windows` matching `vm.search_query`.
+pub fn PickerViewModel.visible_window_indices(vm: PickerViewModel) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..vm.windows.len() {
+        if picker_card_matches(vm.windows[i], vm.search_query) {
+            out.push(i)
+        }
+    }
+    out
+}
+
+/// True when the active tab holds a valid recordable selection and screen access is granted.
+pub fn PickerViewModel.has_valid_selection(vm: PickerViewModel) -> bool {
+    if !vm.has_screen_permission {
+        return false
+    }
+    match vm.active_tab {
+        .Display => {
+            for item in vm.displays {
+                if item.selected { return true }
+            }
+            false
+        }
+        .Window => {
+            let visible = vm.visible_window_indices()
+            for idx in visible {
+                if vm.windows[idx].selected { return true }
+            }
+            false
+        }
+        .Area => {
+            match vm.area_choice {
+                .NewArea => true
+                .LastArea => vm.last_area_label.is_some()
+            }
+        }
+    }
+}
+
+/// Label for the primary Start CTA ("Select Area..." when drawing a new area).
+pub fn PickerViewModel.start_button_label(vm: PickerViewModel) -> str {
+    if vm.active_tab == .Area && vm.area_choice == .NewArea {
+        "Select Area..."
+    } else {
+        "Start Recording"
+    }
+}
+
+priv fn picker_selected_device_name(
+    devices: [PickerDeviceOption],
+    selected_id: Option<str>,
+) -> str {
+    let .Some(sel_id) = selected_id else {
+        return "System Default"
+    }
+    for dev in devices {
+        if dev.id == sel_id {
+            return if dev.disconnected {
+                "${dev.name} (Disconnected)"
+            } else {
+                dev.name.clone()
+            }
+        }
+    }
+    "System Default"
+}
+
+priv fn picker_audio_source_short(source: reel_core.AudioSource) -> str {
+    match source {
+        .Off => "Audio Off"
+        .Mic => "Microphone"
+        .System => "System Audio"
+        .Both => "Mic + System"
+    }
+}
+
+priv fn draw_card_thumbnail(
+    mut v: ui.View<PickerMsg>,
+    key: str,
+    item: PickerCardItem,
+    is_display: bool,
+    t: Theme,
+) {
+    let thumb_w: f32 = 316.0
+    let thumb_h: f32 = 148.0
+    let frame_st = v.style(ui.Style {
+        bg: .Some(t.deep)
+        radius: RADIUS_SM
+        clip_children: true
+        border_w: 1.0
+        border: .Some(t.border_subtle)
+        ..ui.Style.plain()
+    })
+
+    v.stack(
+        key,
+        ui.Box {
+            w: .Fill
+            h: .Fixed { pt: thumb_h }
+            align: .Center
+            justify: .Center
+            style: frame_st
+        },
+    ) { mut v =>
+        if item.thumb is .Some(img) {
+            if !img.is_none() {
+                v.image("img", ui.Size.new(thumb_w, thumb_h), img)
+                v.describe_image("Preview of ${item.title}")
+            } else {
+                draw_thumb_placeholder(mut v, "ph", item.thumb_loading, is_display, t)
+            }
+        } else {
+            draw_thumb_placeholder(mut v, "ph", item.thumb_loading, is_display, t)
+        }
+
+        if item.badge is .Some(dim_badge) {
+            v.row(
+                "badge-row",
+                ui.Box {
+                    w: .Fill
+                    h: .Fill
+                    align: .End
+                    justify: .End
+                    pad: ui.Insets.all(SPACE_2)
+                },
+            ) { mut v =>
+                draw_badge(mut v, "res-badge", dim_badge, .Neutral, t)
+            }
+        }
+    }
+}
+
+priv fn draw_thumb_placeholder(
+    mut v: ui.View<PickerMsg>,
+    key: str,
+    loading: bool,
+    is_display: bool,
+    t: Theme,
+) {
+    let bg = t.deep
+    let line_ink = if loading { t.lavender.with_alpha(0.35) } else { t.dim.with_alpha(0.35) }
+    let fill_ink = if loading { t.control_hover } else { t.control }
+    let coral = t.coral
+
+    v.canvas_static(key, ui.Size.new(280.0, 140.0)) { mut c =>
+        canvas_fill_rect(mut c, 0.0, 0.0, 280.0, 140.0, bg)
+        let st = ui.canvas.StrokeStyle {
+            width: 1.5
+            ink: line_ink
+            caps: ui.CAP_ROUND
+            ..ui.canvas.StrokeStyle.plain(line_ink)
+        }
+        if is_display {
+            // Display bezel + stand silhouette
+            canvas_fill_rect(mut c, 74.0, 24.0, 132.0, 80.0, fill_ink)
+            c.line(ui.canvas.Pt.new(74.0, 24.0), ui.canvas.Pt.new(206.0, 24.0), st)
+            c.line(ui.canvas.Pt.new(206.0, 24.0), ui.canvas.Pt.new(206.0, 104.0), st)
+            c.line(ui.canvas.Pt.new(206.0, 104.0), ui.canvas.Pt.new(74.0, 104.0), st)
+            c.line(ui.canvas.Pt.new(74.0, 104.0), ui.canvas.Pt.new(74.0, 24.0), st)
+            c.line(ui.canvas.Pt.new(140.0, 104.0), ui.canvas.Pt.new(140.0, 118.0), st)
+            c.line(ui.canvas.Pt.new(112.0, 118.0), ui.canvas.Pt.new(168.0, 118.0), st)
+        } else {
+            // Window frame + titlebar dots silhouette
+            canvas_fill_rect(mut c, 64.0, 22.0, 152.0, 96.0, fill_ink)
+            c.line(ui.canvas.Pt.new(64.0, 40.0), ui.canvas.Pt.new(216.0, 40.0), st)
+            canvas_fill_circle(mut c, 76.0, 31.0, 3.0, 10u32, coral.with_alpha(0.7))
+            canvas_fill_circle(mut c, 86.0, 31.0, 3.0, 10u32, line_ink)
+            canvas_fill_circle(mut c, 96.0, 31.0, 3.0, 10u32, line_ink)
+        }
+        if loading {
+            canvas_fill_rect(mut c, 92.0, 62.0, 96.0, 6.0, line_ink)
+            canvas_fill_rect(mut c, 110.0, 74.0, 60.0, 6.0, line_ink.with_alpha(0.5))
+        }
+    }
+    v.decorative()
+}
+
+priv fn draw_picker_card(
+    mut v: ui.View<PickerMsg>,
+    key: str,
+    item: PickerCardItem,
+    is_display: bool,
+    t: Theme,
+    move on_click_msg: PickerMsg,
+) {
+    let border_col = if item.selected { t.coral } else { t.line }
+    let border_w = if item.selected { 2.0 } else { t.border_w }
+    let card_st = v.style(ui.Style {
+        bg: .Some(t.card)
+        hover_bg: .Some(t.control_hover)
+        pressed_bg: .Some(t.control_pressed)
+        border_w: border_w
+        border: .Some(border_col)
+        hover_border: .Some(if item.selected { t.coral_hover } else { t.border_strong })
+        radius: RADIUS_LG
+        pad: ui.Insets.all(SPACE_2)
+        transition: t.transition_ui()
+        ..ui.Style.plain()
+    })
+    let title_st = v.style(t.text_body_semibold())
+    let sub_st = v.style(t.text_dim())
+
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: SPACE_2, style: card_st }) { mut v =>
+        draw_card_thumbnail(mut v, "thumb", item, is_display, t)
+        v.col("meta", ui.Box { w: .Fill, h: .Hug, gap: 2.0, pad: ui.Insets.xy(SPACE_1, 0.0) }) { mut v =>
+            v.text("title", item.title, title_st)
+            if !item.subtitle.is_empty() {
+                v.text("sub", item.subtitle, sub_st)
+            } else if !item.app_name.is_empty() && item.app_name != item.title {
+                v.text("sub", item.app_name, sub_st)
+            }
+        }
+    }
+    v.on_click(move on_click_msg)
+    v.describe_radio(item.selected)
+    v.describe_label(item.title)
+}
+
+priv fn draw_area_card(
+    mut v: ui.View<PickerMsg>,
+    key: str,
+    title: str,
+    subtitle: str,
+    is_new_area: bool,
+    selected: bool,
+    disabled: bool,
+    t: Theme,
+    move on_click_msg: PickerMsg,
+) {
+    let border_col = if selected && !disabled { t.coral } else { t.line }
+    let border_w = if selected && !disabled { 2.0 } else { t.border_w }
+    let card_st = v.style(ui.Style {
+        bg: .Some(t.card)
+        hover_bg: .Some(t.control_hover)
+        pressed_bg: .Some(t.control_pressed)
+        border_w: border_w
+        border: .Some(border_col)
+        radius: RADIUS_LG
+        pad: ui.Insets.all(SPACE_3)
+        opacity: if disabled { 0.42 } else { 1.0 }
+        transition: t.transition_ui()
+        ..ui.Style.plain()
+    })
+    let title_st = v.style(t.text_body_semibold())
+    let sub_st = v.style(t.text_dim())
+    let box_bg = t.deep
+    let accent = if selected && !disabled { t.coral } else { t.dim }
+
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: SPACE_2, style: card_st }) { mut v =>
+        v.canvas_static("art", ui.Size.new(280.0, 128.0)) { mut c =>
+            canvas_fill_rect(mut c, 0.0, 0.0, 280.0, 128.0, box_bg)
+            let st = ui.canvas.StrokeStyle {
+                width: 2.0
+                ink: accent
+                caps: ui.CAP_ROUND
+                ..ui.canvas.StrokeStyle.plain(accent)
+            }
+            if is_new_area {
+                // Viewfinder corner brackets
+                c.line(ui.canvas.Pt.new(86.0, 32.0), ui.canvas.Pt.new(108.0, 32.0), st)
+                c.line(ui.canvas.Pt.new(86.0, 32.0), ui.canvas.Pt.new(86.0, 52.0), st)
+                c.line(ui.canvas.Pt.new(194.0, 32.0), ui.canvas.Pt.new(172.0, 32.0), st)
+                c.line(ui.canvas.Pt.new(194.0, 32.0), ui.canvas.Pt.new(194.0, 52.0), st)
+                c.line(ui.canvas.Pt.new(86.0, 96.0), ui.canvas.Pt.new(108.0, 96.0), st)
+                c.line(ui.canvas.Pt.new(86.0, 96.0), ui.canvas.Pt.new(86.0, 76.0), st)
+                c.line(ui.canvas.Pt.new(194.0, 96.0), ui.canvas.Pt.new(172.0, 96.0), st)
+                c.line(ui.canvas.Pt.new(194.0, 96.0), ui.canvas.Pt.new(194.0, 76.0), st)
+                // Center crosshair
+                c.line(ui.canvas.Pt.new(132.0, 64.0), ui.canvas.Pt.new(148.0, 64.0), st)
+                c.line(ui.canvas.Pt.new(140.0, 56.0), ui.canvas.Pt.new(140.0, 72.0), st)
+            } else {
+                // Remembered rectangle highlight
+                canvas_fill_rect(mut c, 82.0, 28.0, 116.0, 72.0, accent.with_alpha(0.18))
+                c.line(ui.canvas.Pt.new(82.0, 28.0), ui.canvas.Pt.new(198.0, 28.0), st)
+                c.line(ui.canvas.Pt.new(198.0, 28.0), ui.canvas.Pt.new(198.0, 100.0), st)
+                c.line(ui.canvas.Pt.new(198.0, 100.0), ui.canvas.Pt.new(82.0, 100.0), st)
+                c.line(ui.canvas.Pt.new(82.0, 100.0), ui.canvas.Pt.new(82.0, 28.0), st)
+            }
+        }
+        v.decorative()
+        v.text("title", title, title_st)
+        v.text_box("sub", subtitle, .Fill, .Hug, sub_st)
+    }
+    if !disabled {
+        v.on_click(move on_click_msg)
+    }
+    v.describe_radio(selected && !disabled)
+    v.describe_label(title)
+}
+
+priv struct EmptyStateSpec {
+    heading: str
+    detail: str
+    action_label: str
+    primary_action: bool = false
+}
+
+priv fn draw_empty_state(
+    mut v: ui.View<PickerMsg>,
+    key: str,
+    spec: EmptyStateSpec,
+    t: Theme,
+    move action_msg: PickerMsg,
+) {
+    let card_st = v.style(t.card_style().with_pad_all(SPACE_6))
+    let head_st = v.style(t.text_heading())
+    let detail_st = v.style(ui.Style {
+        text_align: .Some(ui.TextAlign.Center)
+        ..t.text_secondary()
+    })
+    v.col(
+        key,
+        ui.Box {
+            w: .Fill
+            h: .Hug
+            gap: SPACE_3
+            align: .Center
+            justify: .Center
+            style: card_st
+        },
+    ) { mut v =>
+        v.text("heading", spec.heading, head_st)
+        v.describe_heading()
+        v.text_box("detail", spec.detail, .Fill, .Hug, detail_st)
+        if !spec.action_label.is_empty() {
+            if spec.primary_action {
+                draw_primary_button(mut v, "action", spec.action_label, false, t, move action_msg)
+            } else {
+                draw_soft_button(mut v, "action", spec.action_label, false, t, move action_msg)
+            }
+        }
+    }
+}
+
+priv fn draw_window_groups(
+    vm: PickerViewModel,
+    visible_indices: [u64],
+    mut v: ui.View<PickerMsg>,
+    t: Theme,
+) {
+    let group_head_st = v.style(ui.Style.plain().with_color(t.dim).with_font(t.font_caption()))
+    let cols: [ui.GridTrack; 2] = [.Fr { n: 1.0 }, .Fr { n: 1.0 }]
+
+    // Discover distinct app names in visible order
+    let seen_apps: Vec<str> = []
+    for idx in visible_indices {
+        let app = vm.windows[idx].app_name
+        let key_app = if app.trim().is_empty() { "Other Windows" } else { app.clone() }
+        if !seen_apps.contains(key_app) {
+            seen_apps.push(move key_app)
+        }
+    }
+
+    v.col("window-groups", ui.Box { w: .Fill, h: .Hug, gap: SPACE_4 }) { mut v =>
+        for g in 0..seen_apps.len() {
+            let group_name = seen_apps[g]
+            v.col("group-${g}", ui.Box { w: .Fill, h: .Hug, gap: SPACE_2 }) { mut v =>
+                v.text("group-title", group_name, group_head_st)
+                v.describe_heading()
+                v.grid("group-grid", ui.Box { w: .Fill, h: .Hug, gap: SPACE_3 }, cols) { mut v =>
+                    for idx in visible_indices {
+                        let item = vm.windows[idx]
+                        let item_app = if item.app_name.trim().is_empty() {
+                            "Other Windows"
+                        } else {
+                            item.app_name.clone()
+                        }
+                        if item_app == group_name {
+                            let msg = if item.selected {
+                                PickerMsg.ActivateWindow(item.id)
+                            } else {
+                                PickerMsg.SelectWindow(item.id)
+                            }
+                            draw_picker_card(mut v, "win-${item.id}", item, false, t, move msg)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_device_picker_menu(
+    mut v: ui.View<PickerMsg>,
+    key: str,
+    devices: [PickerDeviceOption],
+    selected_id: Option<str>,
+    is_audio: bool,
+    t: Theme,
+) {
+    let menu_st = v.style(t.elevated_style().with_pad_all(SPACE_2))
+    let item_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(t.ghost_hover)
+        pressed_bg: .Some(t.ghost_pressed)
+        color: .Some(t.ink)
+        radius: RADIUS_SM
+        pad: ui.Insets.xy(SPACE_2, 6.0)
+        font: t.font_small()
+        ..ui.Style.plain()
+    })
+    let active_st = v.style(ui.Style {
+        bg: .Some(t.control)
+        hover_bg: .Some(t.control_hover)
+        color: .Some(t.coral)
+        radius: RADIUS_SM
+        pad: ui.Insets.xy(SPACE_2, 6.0)
+        font: t.font_control()
+        ..ui.Style.plain()
+    })
+
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: menu_st }) { mut v =>
+        let def_on = selected_id.is_none()
+        let def_msg = if is_audio {
+            PickerMsg.SelectAudioDevice(.None)
+        } else {
+            PickerMsg.SelectCameraDevice(.None)
+        }
+        let def_lbl = if def_on { "✓ System Default" } else { "System Default" }
+        v.button_box("dev-default", def_lbl, .Fill, .Fixed { pt: 30.0 }, if def_on { active_st } else { item_st }, move def_msg)
+        v.describe_label("System Default")
+
+        for i in 0..devices.len() {
+            let dev = devices[i]
+            let is_sel = match selected_id {
+                .Some(sid) => sid == dev.id
+                .None => false
+            }
+            let prefix = if is_sel { "✓ " } else { "" }
+            let suffix = if dev.disconnected { " (Disconnected)" } else { "" }
+            let lbl = "${prefix}${dev.name}${suffix}"
+            let msg = if is_audio {
+                PickerMsg.SelectAudioDevice(.Some(dev.id.clone()))
+            } else {
+                PickerMsg.SelectCameraDevice(.Some(dev.id.clone()))
+            }
+            v.button_box("dev-${i}", lbl, .Fill, .Fixed { pt: 30.0 }, if is_sel { active_st } else { item_st }, move msg)
+            v.describe_label(dev.name)
+        }
+    }
+}
+
+/// Draws the New Recording viewfinder picker dialog.
+pub fn draw_picker(vm: PickerViewModel, mut v: ui.View<PickerMsg>) {
+    let t = Theme.from_prefs(vm.theme)
+    let bg_st = v.style(t.window_bg())
+    let header_st = v.style(t.bar_style().with_pad_xy(SPACE_5, SPACE_3))
+    let footer_st = v.style(t.bar_style().with_pad_xy(SPACE_5, SPACE_3))
+    let title_st = v.style(t.text_heading())
+    let body_semi_st = v.style(t.text_body_semibold())
+    let body_st = v.style(t.text_body())
+    let dim_st = v.style(t.text_dim())
+    let warn_st = v.style(t.text_amber())
+    let search_st = v.style(ui.Style {
+        bg: .Some(t.input_bg)
+        color: .Some(t.ink)
+        border_w: t.border_w
+        border: .Some(t.border_strong)
+        radius: RADIUS_MD
+        pad: ui.Insets.xy(SPACE_3, 6.0)
+        font: t.font_small()
+        ..ui.Style.plain()
+    })
+    let strip_card_st = v.style(t.card_style().with_pad_all(SPACE_3))
+    let cols: [ui.GridTrack; 2] = [.Fr { n: 1.0 }, .Fr { n: 1.0 }]
+
+    let has_selection = vm.has_valid_selection()
+    let start_label = vm.start_button_label()
+
+    v.col("picker-root", ui.Box { w: .Fill, h: .Fill, style: bg_st }) { mut v =>
+        // 1. Header bar
+        v.row(
+            "picker-header",
+            ui.Box { w: .Fill, h: .Fixed { pt: 56.0 }, gap: SPACE_3, align: .Center, style: header_st },
+        ) { mut v =>
+            draw_brand_lockup(mut v, "brand", t)
+            draw_divider_v(mut v, "head-sep", 20.0, t)
+            v.text("header-title", "New Recording", title_st)
+            v.describe_heading()
+            v.spacer("head-grow", .Fill, .Fixed { pt: 1.0 })
+            draw_icon_button(mut v, "btn-close", "✕", "Close New Recording", false, t, .Cancel)
+        }
+
+        // 2. Main scrollable viewfinder body
+        v.col(
+            "picker-body",
+            ui.Box {
+                w: .Fill
+                h: .Fill
+                gap: SPACE_3
+                pad: ui.Insets.xy(SPACE_5, SPACE_4)
+            },
+        ) { mut v =>
+            // Tab bar + Search (Window tab) + Refresh (Display/Window)
+            v.row("picker-toolbar", ui.Box { w: .Fill, h: .Hug, gap: SPACE_2, align: .Center }) { mut v =>
+                let tab_labels: [str; 3] = ["Display", "Window", "Area"]
+                draw_segmented_tabs(
+                    mut v,
+                    "picker-tabs",
+                    tab_labels,
+                    vm.active_tab.index(),
+                    t,
+                ) { ix =>
+                    PickerMsg.SelectTab(PickerTab.from_index(ix))
+                }
+
+                v.spacer("tb-grow", .Fill, .Fixed { pt: 1.0 })
+
+                if vm.active_tab == .Window {
+                    v.field(
+                        "window-search",
+                        "Search windows",
+                        vm.search_query,
+                        ui.FieldSpec {
+                            w: .Fixed { pt: 210.0 }
+                            h: .Fixed { pt: CONTROL_H }
+                            style: search_st
+                        },
+                    ) { move next =>
+                        PickerMsg.SearchChanged(move next)
+                    }
+                    if !vm.search_query.is_empty() {
+                        draw_icon_button(mut v, "clear-search", "✕", "Clear search", false, t, .ClearSearch)
+                    }
+                }
+
+                if vm.active_tab != .Area {
+                    draw_soft_button(mut v, "btn-refresh", "↻ Refresh", false, t, .Refresh)
+                }
+            }
+
+            // Target selection area
+            v.scroll("picker-scroll", ui.Box { w: .Fill, h: .Fill, gap: SPACE_3 }) { mut v =>
+                if !vm.has_screen_permission {
+                    draw_empty_state(
+                        mut v,
+                        "missing-permission",
+                        EmptyStateSpec {
+                            heading: "Screen Recording Permission Required"
+                            detail: "Reel needs Screen & System Audio Recording access before it can list displays and windows."
+                            action_label: "Grant Access..."
+                            primary_action: true
+                        },
+                        t,
+                        .GrantScreenPermission,
+                    )
+                } else {
+                    match vm.active_tab {
+                        .Display => {
+                            if vm.displays.is_empty() {
+                                draw_empty_state(
+                                    mut v,
+                                    "empty-displays",
+                                    EmptyStateSpec {
+                                        heading: "No displays detected."
+                                        detail: "Connect a display or refresh to check available screens."
+                                        action_label: "Refresh"
+                                    },
+                                    t,
+                                    .Refresh,
+                                )
+                            } else {
+                                v.grid("display-grid", ui.Box { w: .Fill, h: .Hug, gap: SPACE_3 }, cols) { mut v =>
+                                    for i in 0..vm.displays.len() {
+                                        let item = vm.displays[i]
+                                        let msg = if item.selected {
+                                            PickerMsg.ActivateDisplay(item.id)
+                                        } else {
+                                            PickerMsg.SelectDisplay(item.id)
+                                        }
+                                        draw_picker_card(mut v, "disp-${item.id}", item, true, t, move msg)
+                                    }
+                                }
+                            }
+                        }
+                        .Window => {
+                            let effective_total = if vm.total_window_count > vm.windows.len() {
+                                vm.total_window_count
+                            } else {
+                                vm.windows.len()
+                            }
+                            if effective_total == 0u64 {
+                                draw_empty_state(
+                                    mut v,
+                                    "empty-windows",
+                                    EmptyStateSpec {
+                                        heading: "No open windows found."
+                                        detail: "Minimized windows and windows on other Spaces are hidden by macOS. Open or unminimize a window, then refresh."
+                                        action_label: "Refresh"
+                                    },
+                                    t,
+                                    .Refresh,
+                                )
+                            } else {
+                                let visible = vm.visible_window_indices()
+                                if visible.is_empty() {
+                                    draw_empty_state(
+                                        mut v,
+                                        "no-match-windows",
+                                        EmptyStateSpec {
+                                            heading: "No windows match your search."
+                                            detail: "Try a different app or window title, or clear the search filter."
+                                            action_label: "Clear Search"
+                                        },
+                                        t,
+                                        .ClearSearch,
+                                    )
+                                } else {
+                                    draw_window_groups(vm, visible.view_of(), mut v, t)
+                                }
+                            }
+                        }
+                        .Area => {
+                            v.grid("area-grid", ui.Box { w: .Fill, h: .Hug, gap: SPACE_3 }, cols) { mut v =>
+                                let new_sel = vm.area_choice == .NewArea
+                                let new_msg = if new_sel {
+                                    PickerMsg.ActivateArea(.NewArea)
+                                } else {
+                                    PickerMsg.SelectArea(.NewArea)
+                                }
+                                draw_area_card(
+                                    mut v,
+                                    "area-new",
+                                    "New Area",
+                                    "Drag across the screen to choose an area, then click Record or press Return.",
+                                    true,
+                                    new_sel,
+                                    false,
+                                    t,
+                                    move new_msg,
+                                )
+
+                                let has_last = vm.last_area_label.is_some()
+                                let last_title = vm.last_area_label ?? "Last Area"
+                                let last_sub = if has_last {
+                                    vm.last_area_subtitle ?? "Records the same part of the screen as last time."
+                                } else {
+                                    "No previous area saved yet."
+                                }
+                                let last_sel = vm.area_choice == .LastArea && has_last
+                                let last_msg = if last_sel {
+                                    PickerMsg.ActivateArea(.LastArea)
+                                } else {
+                                    PickerMsg.SelectArea(.LastArea)
+                                }
+                                draw_area_card(
+                                    mut v,
+                                    "area-last",
+                                    last_title,
+                                    last_sub,
+                                    false,
+                                    last_sel,
+                                    !has_last,
+                                    t,
+                                    move last_msg,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. Per-take strip (Audio, Camera, Video profile summary)
+            v.col("per-take-strip", ui.Box { w: .Fill, h: .Hug, gap: SPACE_2, style: strip_card_st }) { mut v =>
+                v.row("take-header", ui.Box { w: .Fill, h: .Hug, gap: SPACE_2, align: .Center }) { mut v =>
+                    v.text("take-title", "For this recording", body_semi_st)
+                    v.spacer("take-grow", .Fill, .Fixed { pt: 1.0 })
+                    draw_soft_button(
+                        mut v,
+                        "video-profile-summary",
+                        vm.video_profile_summary,
+                        false,
+                        t,
+                        .OpenVideoSettings,
+                    )
+                }
+
+                draw_divider_h(mut v, "take-div-1", t)
+
+                // Audio row
+                v.row("audio-row", ui.Box { w: .Fill, h: .Hug, gap: SPACE_2, align: .Center }) { mut v =>
+                    draw_soft_button(
+                        mut v,
+                        "audio-source-btn",
+                        picker_audio_source_short(vm.audio_source),
+                        false,
+                        t,
+                        .CycleAudioSource,
+                    )
+                    v.spacer("audio-grow", .Fill, .Fixed { pt: 1.0 })
+                    if vm.record_audio && vm.audio_source.captures_microphone() {
+                        draw_audio_meter(mut v, "audio-meter", vm.audio_level, true, vm.audio_clipped, t)
+                        let dev_name = picker_selected_device_name(
+                            vm.audio_devices.view_of(),
+                            vm.selected_audio_device_id,
+                        )
+                        draw_soft_button(
+                            mut v,
+                            "audio-device-btn",
+                            "${dev_name} ▾",
+                            false,
+                            t,
+                            .ToggleAudioDeviceMenu,
+                        )
+                    } else if vm.record_audio && vm.audio_source == .System {
+                        v.text("sys-audio-note", "Mac system audio", dim_st)
+                    }
+                    draw_toggle(mut v, "audio-toggle", "Record audio", vm.record_audio, false, t, .ToggleAudio)
+                }
+
+                if vm.audio_device_menu_open && vm.record_audio && vm.audio_source.captures_microphone() {
+                    draw_device_picker_menu(
+                        mut v,
+                        "audio-device-menu",
+                        vm.audio_devices.view_of(),
+                        vm.selected_audio_device_id,
+                        true,
+                        t,
+                    )
+                }
+
+                if vm.audio_warning is .Some(warn) {
+                    v.row("audio-warn-row", ui.Box { w: .Fill, h: .Hug, gap: SPACE_2, align: .Center }) { mut v =>
+                        draw_badge(mut v, "audio-warn-badge", "!", .Amber, t)
+                        v.text_box("audio-warn-text", warn, .Fill, .Hug, warn_st)
+                    }
+                }
+
+                draw_divider_h(mut v, "take-div-2", t)
+
+                // Camera row
+                v.row("camera-row", ui.Box { w: .Fill, h: .Hug, gap: SPACE_2, align: .Center }) { mut v =>
+                    v.text("camera-label", "Camera", body_st)
+                    v.spacer("camera-grow", .Fill, .Fixed { pt: 1.0 })
+                    if vm.record_camera {
+                        let cam_name = picker_selected_device_name(
+                            vm.camera_devices.view_of(),
+                            vm.selected_camera_device_id,
+                        )
+                        draw_soft_button(
+                            mut v,
+                            "camera-device-btn",
+                            "${cam_name} ▾",
+                            false,
+                            t,
+                            .ToggleCameraDeviceMenu,
+                        )
+                    }
+                    draw_toggle(mut v, "camera-toggle", "Record camera", vm.record_camera, false, t, .ToggleCamera)
+                }
+
+                if vm.camera_device_menu_open && vm.record_camera {
+                    draw_device_picker_menu(
+                        mut v,
+                        "camera-device-menu",
+                        vm.camera_devices.view_of(),
+                        vm.selected_camera_device_id,
+                        false,
+                        t,
+                    )
+                }
+
+                if vm.camera_warning is .Some(warn) {
+                    v.row("camera-warn-row", ui.Box { w: .Fill, h: .Hug, gap: SPACE_2, align: .Center }) { mut v =>
+                        draw_badge(mut v, "camera-warn-badge", "!", .Amber, t)
+                        v.text_box("camera-warn-text", warn, .Fill, .Hug, warn_st)
+                    }
+                }
+            }
+        }
+
+        // 4. Footer bar
+        v.row(
+            "picker-footer",
+            ui.Box { w: .Fill, h: .Fixed { pt: 58.0 }, gap: SPACE_2, align: .Center, style: footer_st },
+        ) { mut v =>
+            draw_soft_button(mut v, "btn-settings", "Settings", false, t, .OpenSettings)
+            v.spacer("foot-grow", .Fill, .Fixed { pt: 1.0 })
+            draw_soft_button(mut v, "btn-cancel", "Cancel", false, t, .Cancel)
+            draw_primary_button(
+                mut v,
+                "btn-start",
+                start_label,
+                !has_selection,
+                t,
+                .StartRecording,
+            )
+        }
+
+        // 5. Keyboard shortcuts: ⌘1/2/3 tabs, ⌘F search, ⌘R refresh, Esc clears search or cancels, Return starts, arrows navigate
+        let cmd = ui.Mods { cmd: true }
+        v.key(.Char { ch: 49u32 }, cmd, .SelectTab(.Display))
+        v.key(.Char { ch: 50u32 }, cmd, .SelectTab(.Window))
+        v.key(.Char { ch: 51u32 }, cmd, .SelectTab(.Area))
+        v.key(.Char { ch: 102u32 }, cmd, .FocusSearch)
+        v.key(.Char { ch: 114u32 }, cmd, .Refresh)
+
+        if vm.active_tab == .Window && !vm.search_query.is_empty() {
+            v.key(.Escape, ui.Mods {}, .ClearSearch)
+        } else {
+            v.key(.Escape, ui.Mods {}, .Cancel)
+        }
+
+        if has_selection {
+            v.key(.Enter, ui.Mods {}, .StartRecording)
+        }
+        v.key(.Left, ui.Mods {}, .MoveSelection(-1))
+        v.key(.Up, ui.Mods {}, .MoveSelection(-1))
+        v.key(.Right, ui.Mods {}, .MoveSelection(1))
+        v.key(.Down, ui.Mods {}, .MoveSelection(1))
+    }
+}

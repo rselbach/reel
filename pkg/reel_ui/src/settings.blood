@@ -1,0 +1,1315 @@
+namespace reel_ui
+
+/// Preferred dimensions for the 5-tab Settings window.
+pub const SETTINGS_WINDOW_W: f32 = 660.0
+pub const SETTINGS_WINDOW_H: f32 = 640.0
+
+/// Top-level tabs of Reel's Settings window.
+@derive(Copy, Eq)
+pub enum SettingsTab {
+    General
+    Video
+    AudioAndCamera
+    Overlays
+    Shortcuts
+}
+
+pub fn SettingsTab.label(tab: SettingsTab) -> str {
+    match tab {
+        .General => "General"
+        .Video => "Video"
+        .AudioAndCamera => "Audio & Camera"
+        .Overlays => "Overlays"
+        .Shortcuts => "Shortcuts"
+    }
+}
+
+pub fn SettingsTab.index(tab: SettingsTab) -> u64 {
+    match tab {
+        .General => 0u64
+        .Video => 1u64
+        .AudioAndCamera => 2u64
+        .Overlays => 3u64
+        .Shortcuts => 4u64
+    }
+}
+
+pub fn SettingsTab.from_index(ix: u64) -> SettingsTab {
+    match ix {
+        1u64 => .Video
+        2u64 => .AudioAndCamera
+        3u64 => .Overlays
+        4u64 => .Shortcuts
+        _ => .General
+    }
+}
+
+/// Selectable hardware input device entry in Audio & Camera settings.
+pub struct SettingsDeviceItem {
+    pub id: str
+    pub name: str
+}
+
+/// Flat view model for Reel's 5-tab Settings window.
+pub struct SettingsViewModel {
+    pub active_tab: SettingsTab = .General
+    pub settings: reel_core.AppSettings
+    pub is_recording: bool = false
+    // General runtime status
+    pub launch_at_login_error: Option<str> = .None
+    pub output_dir_display: str = "Movies / Reel"
+    pub output_dir_error: Option<str> = .None
+    pub output_dir_fallback_warning: Option<str> = .None
+    // Video profiles & storage estimation
+    pub saving_profile: bool = false
+    pub new_profile_name: str = ""
+    pub display_pixel_w: u64 = 2560u64
+    pub display_pixel_h: u64 = 1440u64
+    pub available_disk_bytes: Option<u64> = .None
+    // Audio & Camera runtime status
+    pub audio_devices: Vec<SettingsDeviceItem> = []
+    pub audio_warning: Option<str> = .None
+    pub audio_level: f32 = 0.0
+    pub audio_clipped: bool = false
+    pub camera_devices: Vec<SettingsDeviceItem> = []
+    pub camera_warning: Option<str> = .None
+    pub mirror_front_camera: bool = true
+    // Overlays window framing parameters
+    pub window_frame_padding_pt: u32 = 32u32
+    pub window_frame_corner_radius_pt: u32 = 12u32
+    pub window_frame_shadow: bool = true
+    // Shortcuts runtime status
+    pub recording_hotkey_for: Option<reel_core.HotkeyAction> = .None
+    pub failed_hotkey_actions: Vec<reel_core.HotkeyAction> = []
+    pub shortcut_error: Option<str> = .None
+    pub theme: ThemePrefs = ThemePrefs {}
+}
+
+/// User intents emitted by the Settings window.
+@derive(Eq)
+pub enum SettingsMsg {
+    SelectTab(SettingsTab)
+    Close
+    // General
+    ToggleLaunchAtLogin
+    ToggleSoundCues
+    SetAskWhereToSave(bool)
+    ChooseOutputFolder
+    ResetOutputFolder
+    SetPostRecordingAction(reel_core.PostRecordingAction)
+    // Video
+    ApplyProfile(str)
+    BeginSaveProfile
+    UpdateNewProfileName(str)
+    ConfirmSaveProfile
+    CancelSaveProfile
+    DeleteCustomProfile(str)
+    SetCountdown(reel_core.CountdownDuration)
+    ToggleShowCursor
+    ToggleHighlightClicks
+    SetResolution(reel_core.VideoResolution)
+    SetFrameRate(reel_core.FrameRate)
+    SetCodec(reel_core.VideoCodec)
+    SetQuality(reel_core.VideoQuality)
+    // Audio & Camera
+    SetAudioSource(reel_core.AudioSource)
+    ToggleRecordAudio
+    SelectAudioDevice(Option<str>)
+    SetMicVolume(f32)
+    SetSystemVolume(f32)
+    ToggleSeparateAudioTracks
+    ToggleRecordCamera
+    SelectCameraDevice(Option<str>)
+    SetCameraShape(reel_core.CameraShape)
+    SetCameraSize(reel_core.CameraSize)
+    SetCameraCorner(reel_core.CameraCorner)
+    ToggleMirrorFrontCamera
+    // Overlays
+    ToggleWindowFraming
+    SetWindowFramePadding(u32)
+    SetWindowFrameCornerRadius(u32)
+    ToggleWindowFrameShadow
+    SetWindowBackdrop(reel_core.WindowBackdrop)
+    ToggleWatermark
+    SetWatermarkText(str)
+    SetWatermarkPosition(reel_core.WatermarkPosition)
+    // Shortcuts
+    StartRecordingHotkey(reel_core.HotkeyAction)
+    CancelRecordingHotkey
+    ClearHotkey(reel_core.HotkeyAction)
+    RestoreDefaultHotkeys
+}
+
+pub fn SettingsViewModel.defaults() -> SettingsViewModel {
+    SettingsViewModel {
+        active_tab: .General
+        settings: reel_core.AppSettings.defaults("/Users/troy/Movies/Reel")
+    }
+}
+
+priv fn draw_setting_row(
+    mut v: ui.View<SettingsMsg>,
+    key: str,
+    title: str,
+    detail: str,
+    t: Theme,
+    control: (mut ui.View<SettingsMsg>) -> (),
+) {
+    let title_st = v.style(t.text_body_semibold())
+    let detail_st = v.style(t.text_dim())
+    v.row(
+        key,
+        ui.Box {
+            w: .Fill
+            h: .Hug
+            gap: SPACE_3
+            align: .Center
+            justify: .SpaceBetween
+            min_h: 42.0
+        },
+    ) { mut v =>
+        v.col("label-col", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            v.text("title", title, title_st)
+            if !detail.is_empty() {
+                v.text_box("detail", detail, .Fill, .Hug, detail_st)
+            }
+        }
+        control(mut v)
+    }
+}
+
+priv fn draw_inline_banner(
+    mut v: ui.View<SettingsMsg>,
+    key: str,
+    text: str,
+    tone: Tone,
+    t: Theme,
+) {
+    let st = v.style(ui.Style {
+        bg: .Some(t.tone_bg(tone))
+        border_w: t.border_w
+        border: .Some(t.tone_border(tone))
+        radius: RADIUS_MD
+        pad: ui.Insets.xy(SPACE_3, SPACE_2)
+        ..ui.Style.plain()
+    })
+    let txt_st = v.style(ui.Style.plain().with_color(t.tone_fg(tone)).with_font(t.font_small()))
+    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: SPACE_2, align: .Center, style: st }) { mut v =>
+        draw_badge(mut v, "icon", "!", tone, t)
+        v.text_box("msg", text, .Fill, .Hug, txt_st)
+    }
+}
+
+priv fn draw_choice_chip(
+    mut v: ui.View<SettingsMsg>,
+    key: str,
+    label: str,
+    selected: bool,
+    t: Theme,
+    move msg: SettingsMsg,
+) {
+    let st = if selected {
+        v.style(ui.Style {
+            bg: .Some(t.coral_soft)
+            hover_bg: .Some(t.coral_soft)
+            color: .Some(t.coral)
+            border_w: if t.prefs.high_contrast { 1.5 } else { 1.0 }
+            border: .Some(t.coral)
+            radius: RADIUS_MD
+            pad: ui.Insets.xy(SPACE_3, 6.0)
+            font: t.font_control()
+            text_align: .Some(ui.TextAlign.Center)
+            ..ui.Style.plain()
+        })
+    } else {
+        v.style(t.btn_soft(false))
+    }
+    v.button_box(key, label, .Hug, .Fixed { pt: CONTROL_H }, st, move msg)
+    v.describe_radio(selected)
+    v.describe_label(label)
+}
+
+priv fn draw_general_tab(vm: SettingsViewModel, mut v: ui.View<SettingsMsg>, t: Theme) {
+    let dim_st = v.style(t.text_dim())
+    let body_st = v.style(t.text_body())
+
+    v.col("tab-general", ui.Box { w: .Fill, h: .Hug, gap: SPACE_4 }) { mut v =>
+        draw_section_card(mut v, "card-startup", "Startup & Feedback", t) { mut v =>
+            draw_setting_row(
+                mut v,
+                "row-login",
+                "Launch at login",
+                "Keep Reel ready in your menu bar when you sign in.",
+                t,
+            ) { mut v =>
+                draw_toggle(
+                    mut v,
+                    "toggle-login",
+                    "Launch at login",
+                    vm.settings.launch_at_login,
+                    false,
+                    t,
+                    .ToggleLaunchAtLogin,
+                )
+            }
+            if vm.launch_at_login_error is .Some(err) {
+                draw_inline_banner(mut v, "login-err", err, .Amber, t)
+            }
+
+            draw_divider_h(mut v, "div-cues", t)
+
+            draw_setting_row(
+                mut v,
+                "row-cues",
+                "Sound cues",
+                "Play subtle audio feedback when recording starts and stops.",
+                t,
+            ) { mut v =>
+                draw_toggle(
+                    mut v,
+                    "toggle-cues",
+                    "Sound cues",
+                    vm.settings.play_sound_cues,
+                    false,
+                    t,
+                    .ToggleSoundCues,
+                )
+            }
+        }
+
+        draw_section_card(mut v, "card-saving", "Save Destination", t) { mut v =>
+            let dest_labels: [str; 2] = ["Fixed folder", "Ask each time"]
+            let dest_ix: u64 = if vm.settings.ask_where_to_save { 1u64 } else { 0u64 }
+            draw_setting_row(
+                mut v,
+                "row-save-mode",
+                "Save recordings to",
+                if vm.settings.ask_where_to_save {
+                    "Used as the starting folder in the Save dialog, and if you click Cancel."
+                } else {
+                    "Save takes automatically into one folder without a Save prompt."
+                },
+                t,
+            ) { mut v =>
+                draw_segmented_tabs(mut v, "save-mode-tabs", dest_labels, dest_ix, t) { ix =>
+                    SettingsMsg.SetAskWhereToSave(ix == 1u64)
+                }
+            }
+
+            draw_divider_h(mut v, "div-folder", t)
+
+            let folder_label = if vm.settings.ask_where_to_save {
+                "Fallback folder"
+            } else {
+                "Folder"
+            }
+            draw_setting_row(mut v, "row-folder", folder_label, "", t) { mut v =>
+                v.row("folder-controls", ui.Box { w: .Hug, h: .Hug, gap: SPACE_2, align: .Center }) { mut v =>
+                    v.text("folder-name", vm.output_dir_display, body_st)
+                    draw_soft_button(mut v, "choose-folder", "Choose...", false, t, .ChooseOutputFolder)
+                }
+            }
+
+            if vm.output_dir_fallback_warning is .Some(warn) {
+                v.row("fallback-warn-row", ui.Box { w: .Fill, h: .Hug, gap: SPACE_2, align: .Center }) { mut v =>
+                    v.text_box("fallback-text", warn, .Fill, .Hug, dim_st)
+                    draw_soft_button(mut v, "use-default-folder", "Use Default", false, t, .ResetOutputFolder)
+                }
+            }
+
+            if vm.output_dir_error is .Some(err) {
+                draw_inline_banner(mut v, "folder-err", err, .Danger, t)
+            }
+
+            draw_divider_h(mut v, "div-after", t)
+
+            let after_labels: [str; 3] = ["Preview", "Reveal in Finder", "Do nothing"]
+            let after_ix: u64 = match vm.settings.post_recording_action {
+                .Preview => 0u64
+                .RevealInFinder => 1u64
+                .DoNothing => 2u64
+            }
+            draw_setting_row(mut v, "row-after", "When a recording ends", "", t) { mut v =>
+                draw_segmented_tabs(mut v, "after-tabs", after_labels, after_ix, t) { ix =>
+                    let act = match ix {
+                        1u64 => reel_core.PostRecordingAction.RevealInFinder
+                        2u64 => reel_core.PostRecordingAction.DoNothing
+                        _ => reel_core.PostRecordingAction.Preview
+                    }
+                    SettingsMsg.SetPostRecordingAction(act)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_video_tab(vm: SettingsViewModel, mut v: ui.View<SettingsMsg>, t: Theme) {
+    let dim_st = v.style(t.text_dim())
+    let mono_st = v.style(t.text_mono(12.0))
+    let input_st = v.style(ui.Style {
+        bg: .Some(t.input_bg)
+        color: .Some(t.ink)
+        border_w: t.border_w
+        border: .Some(t.border_strong)
+        radius: RADIUS_MD
+        pad: ui.Insets.xy(SPACE_3, 6.0)
+        font: t.font_small()
+        ..ui.Style.plain()
+    })
+
+    let all_profiles = vm.settings.all_profiles()
+    let matched = vm.settings.matching_profile()
+
+    v.col("tab-video", ui.Box { w: .Fill, h: .Hug, gap: SPACE_4 }) { mut v =>
+        // Capture Profiles section
+        draw_section_card(mut v, "card-profiles", "Capture Profiles", t) { mut v =>
+            v.row("profile-header", ui.Box { w: .Fill, h: .Hug, gap: SPACE_2, align: .Center }) { mut v =>
+                if matched is .Some(active_p) {
+                    draw_badge(mut v, "active-profile-badge", "Active: ${active_p.name}", .Coral, t)
+                } else {
+                    draw_badge(mut v, "active-profile-badge", "Custom", .Neutral, t)
+                }
+                v.spacer("prof-grow", .Fill, .Fixed { pt: 1.0 })
+                draw_soft_button(mut v, "btn-save-profile", "Save Profile...", false, t, .BeginSaveProfile)
+                if matched is .Some(active_p) {
+                    if !active_p.is_built_in {
+                        draw_danger_button(
+                            mut v,
+                            "btn-delete-profile",
+                            "Delete",
+                            false,
+                            t,
+                            .DeleteCustomProfile(active_p.id.clone()),
+                        )
+                    }
+                }
+            }
+
+            // Built-in & custom profile picker buttons
+            let cols: [ui.GridTrack; 2] = [.Fr { n: 1.0 }, .Fr { n: 1.0 }]
+            v.grid("profile-grid", ui.Box { w: .Fill, h: .Hug, gap: SPACE_2 }, cols) { mut v =>
+                for i in 0..all_profiles.len() {
+                    let p = all_profiles[i]
+                    let is_active = match matched {
+                        .Some(m) => m.id == p.id
+                        .None => false
+                    }
+                    let tag = if p.is_built_in { p.name.clone() } else { "${p.name} (Custom)" }
+                    draw_choice_chip(
+                        mut v,
+                        "profile-${i}",
+                        tag,
+                        is_active,
+                        t,
+                        .ApplyProfile(p.id.clone()),
+                    )
+                }
+            }
+
+            if vm.saving_profile {
+                v.row("save-profile-form", ui.Box { w: .Fill, h: .Hug, gap: SPACE_2, align: .Center }) { mut v =>
+                    v.field(
+                        "new-profile-name",
+                        "Profile name",
+                        vm.new_profile_name,
+                        ui.FieldSpec { w: .Fill, h: .Fixed { pt: CONTROL_H }, style: input_st },
+                    ) { move next =>
+                        SettingsMsg.UpdateNewProfileName(move next)
+                    }
+                    let blank = vm.new_profile_name.trim().is_empty()
+                    draw_primary_button(mut v, "confirm-save-profile", "Save", blank, t, .ConfirmSaveProfile)
+                    draw_soft_button(mut v, "cancel-save-profile", "Cancel", false, t, .CancelSaveProfile)
+                }
+            }
+        }
+
+        // Capture options: Countdown, Cursor, Click highlights
+        draw_section_card(mut v, "card-capture", "Capture", t) { mut v =>
+            let cd_labels: [str; 4] = ["Off", "3s", "5s", "10s"]
+            let cd_ix: u64 = match vm.settings.countdown_duration {
+                0u64 => 0u64
+                5u64 => 2u64
+                10u64 => 3u64
+                _ => 1u64
+            }
+            draw_setting_row(mut v, "row-countdown", "Countdown", "", t) { mut v =>
+                draw_segmented_tabs(mut v, "countdown-tabs", cd_labels, cd_ix, t) { ix =>
+                    let cd = match ix {
+                        0u64 => reel_core.CountdownDuration.Off
+                        2u64 => reel_core.CountdownDuration.Sec5
+                        3u64 => reel_core.CountdownDuration.Sec10
+                        _ => reel_core.CountdownDuration.Sec3
+                    }
+                    SettingsMsg.SetCountdown(cd)
+                }
+            }
+
+            draw_divider_h(mut v, "div-cursor", t)
+
+            draw_setting_row(mut v, "row-cursor", "Show cursor", "Include the pointer in captured video.", t) { mut v =>
+                draw_toggle(
+                    mut v,
+                    "toggle-cursor",
+                    "Show cursor",
+                    vm.settings.show_cursor,
+                    false,
+                    t,
+                    .ToggleShowCursor,
+                )
+            }
+
+            draw_divider_h(mut v, "div-clicks", t)
+
+            draw_setting_row(mut v, "row-clicks", "Highlight clicks", "Pulse a subtle ring on mouse clicks and drags.", t) { mut v =>
+                draw_toggle(
+                    mut v,
+                    "toggle-clicks",
+                    "Highlight clicks",
+                    vm.settings.highlight_clicks,
+                    false,
+                    t,
+                    .ToggleHighlightClicks,
+                )
+            }
+        }
+
+        // Format options: Resolution, FPS, Codec, Quality + Storage summary
+        draw_section_card(mut v, "card-format", "Video Format", t) { mut v =>
+            let res_labels: [str; 4] = ["Native", "1440p", "1080p", "720p"]
+            let res_ix: u64 = match vm.settings.video_resolution {
+                .Native => 0u64
+                .P1440 => 1u64
+                .P1080 => 2u64
+                .P720 => 3u64
+            }
+            draw_setting_row(mut v, "row-res", "Resolution cap", "", t) { mut v =>
+                draw_segmented_tabs(mut v, "res-tabs", res_labels, res_ix, t) { ix =>
+                    let res = match ix {
+                        1u64 => reel_core.VideoResolution.P1440
+                        2u64 => reel_core.VideoResolution.P1080
+                        3u64 => reel_core.VideoResolution.P720
+                        _ => reel_core.VideoResolution.Native
+                    }
+                    SettingsMsg.SetResolution(res)
+                }
+            }
+
+            draw_divider_h(mut v, "div-fps", t)
+
+            let fps_labels: [str; 2] = ["30 fps", "60 fps"]
+            let fps_ix: u64 = if vm.settings.frame_rate == 60u64 { 1u64 } else { 0u64 }
+            draw_setting_row(mut v, "row-fps", "Frame rate", "", t) { mut v =>
+                draw_segmented_tabs(mut v, "fps-tabs", fps_labels, fps_ix, t) { ix =>
+                    let fr = if ix == 1u64 {
+                        reel_core.FrameRate.Fps60
+                    } else {
+                        reel_core.FrameRate.Fps30
+                    }
+                    SettingsMsg.SetFrameRate(fr)
+                }
+            }
+
+            draw_divider_h(mut v, "div-codec", t)
+
+            let codec_labels: [str; 2] = ["H.264", "HEVC"]
+            let codec_ix: u64 = if vm.settings.video_codec == .Hevc { 1u64 } else { 0u64 }
+            draw_setting_row(mut v, "row-codec", "Codec", "", t) { mut v =>
+                draw_segmented_tabs(mut v, "codec-tabs", codec_labels, codec_ix, t) { ix =>
+                    let c = if ix == 1u64 {
+                        reel_core.VideoCodec.Hevc
+                    } else {
+                        reel_core.VideoCodec.H264
+                    }
+                    SettingsMsg.SetCodec(c)
+                }
+            }
+
+            if reel_core.h264_native_cap_note(vm.settings.video_codec, vm.settings.video_resolution) is .Some(cap_note) {
+                v.text_box("h264-cap-note", cap_note, .Fill, .Hug, dim_st)
+            }
+
+            draw_divider_h(mut v, "div-quality", t)
+
+            let qual_labels: [str; 4] = ["Smaller file", "Balanced", "High", "Best"]
+            let qual_ix: u64 = match vm.settings.video_quality {
+                .SmallerFile => 0u64
+                .Balanced => 1u64
+                .High => 2u64
+                .Best => 3u64
+            }
+            draw_setting_row(mut v, "row-quality", "Quality", "", t) { mut v =>
+                draw_segmented_tabs(mut v, "quality-tabs", qual_labels, qual_ix, t) { ix =>
+                    let q = match ix {
+                        0u64 => reel_core.VideoQuality.SmallerFile
+                        2u64 => reel_core.VideoQuality.High
+                        3u64 => reel_core.VideoQuality.Best
+                        _ => reel_core.VideoQuality.Balanced
+                    }
+                    SettingsMsg.SetQuality(q)
+                }
+            }
+
+            // Estimated storage rate & free-space capacity summary
+            let dims = reel_core.compute_output_dimensions(
+                vm.display_pixel_w,
+                vm.display_pixel_h,
+                vm.settings.video_resolution,
+                vm.settings.video_codec,
+            )
+            let summary = reel_core.format_storage_summary(
+                dims.width,
+                dims.height,
+                vm.settings.frame_rate,
+                vm.settings.video_quality,
+                vm.available_disk_bytes,
+            )
+            let note_st = v.style(ui.Style {
+                bg: .Some(t.control)
+                radius: RADIUS_MD
+                pad: ui.Insets.xy(SPACE_3, SPACE_2)
+                ..ui.Style.plain()
+            })
+            v.col("storage-estimate", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: note_st }) { mut v =>
+                v.text("est-rate", "${summary} (${dims.width} × ${dims.height})", mono_st)
+                v.text("est-note", "File size grows with frame dimensions and on-screen motion.", dim_st)
+            }
+        }
+    }
+}
+
+priv fn draw_audio_and_camera_tab(vm: SettingsViewModel, mut v: ui.View<SettingsMsg>, t: Theme) {
+    let dim_st = v.style(t.text_dim())
+    let mono_st = v.style(t.text_mono(12.0))
+
+    let src = vm.settings.audio_source
+    let src_ix: u64 = match src {
+        .Off => 0u64
+        .Mic => 1u64
+        .System => 2u64
+        .Both => 3u64
+    }
+    let src_labels: [str; 4] = ["Off", "Mic", "System", "Both"]
+
+    v.col("tab-audio-camera", ui.Box { w: .Fill, h: .Hug, gap: SPACE_4 }) { mut v =>
+        // Audio card
+        draw_section_card(mut v, "card-audio", "Audio", t) { mut v =>
+            draw_setting_row(mut v, "row-audio-src", "Audio source", "", t) { mut v =>
+                draw_segmented_tabs(mut v, "audio-src-tabs", src_labels, src_ix, t) { ix =>
+                    let next_src = match ix {
+                        1u64 => reel_core.AudioSource.Mic
+                        2u64 => reel_core.AudioSource.System
+                        3u64 => reel_core.AudioSource.Both
+                        _ => reel_core.AudioSource.Off
+                    }
+                    SettingsMsg.SetAudioSource(next_src)
+                }
+            }
+
+            if src != .Off {
+                draw_divider_h(mut v, "div-rec-audio", t)
+                draw_setting_row(
+                    mut v,
+                    "row-rec-audio",
+                    "Record audio by default",
+                    "You can also override this per take in the picker.",
+                    t,
+                ) { mut v =>
+                    draw_toggle(
+                        mut v,
+                        "toggle-rec-audio",
+                        "Record audio by default",
+                        vm.settings.record_audio,
+                        false,
+                        t,
+                        .ToggleRecordAudio,
+                    )
+                }
+            }
+
+            if src.captures_microphone() {
+                draw_divider_h(mut v, "div-mic-dev", t)
+                v.col("mic-picker", ui.Box { w: .Fill, h: .Hug, gap: SPACE_2 }) { mut v =>
+                    v.row("mic-head", ui.Box { w: .Fill, h: .Hug, gap: SPACE_2, align: .Center, justify: .SpaceBetween }) { mut v =>
+                        v.text("mic-lbl", "Microphone", v.style(t.text_body_semibold()))
+                        if vm.is_recording {
+                            v.text("meter-paused", "Meter paused while recording", dim_st)
+                        } else {
+                            draw_audio_meter(mut v, "settings-audio-meter", vm.audio_level, true, vm.audio_clipped, t)
+                        }
+                    }
+                    v.row("mic-chips", ui.Box { w: .Fill, h: .Hug, gap: SPACE_2, align: .Center }) { mut v =>
+                        draw_choice_chip(
+                            mut v,
+                            "mic-default",
+                            "System Default",
+                            vm.settings.audio_device_id.is_none(),
+                            t,
+                            .SelectAudioDevice(.None),
+                        )
+                        for i in 0..vm.audio_devices.len() {
+                            let dev = vm.audio_devices[i]
+                            let is_sel = match vm.settings.audio_device_id {
+                                .Some(id) => id == dev.id
+                                .None => false
+                            }
+                            draw_choice_chip(
+                                mut v,
+                                "mic-dev-${i}",
+                                dev.name,
+                                is_sel,
+                                t,
+                                .SelectAudioDevice(.Some(dev.id.clone())),
+                            )
+                        }
+                    }
+                }
+
+                if vm.audio_warning is .Some(warn) {
+                    draw_inline_banner(mut v, "audio-warn", warn, .Amber, t)
+                }
+
+                draw_divider_h(mut v, "div-mic-vol", t)
+                let mic_pct = std.f64.round(vm.settings.mic_volume * 100.0).to_u64()
+                draw_setting_row(mut v, "row-mic-vol", "Microphone volume", "", t) { mut v =>
+                    v.row("mic-vol-ctrl", ui.Box { w: .Hug, h: .Hug, gap: SPACE_2, align: .Center }) { mut v =>
+                        draw_slider(
+                            mut v,
+                            "slider-mic-vol",
+                            "Microphone volume",
+                            vm.settings.mic_volume.to_f32(),
+                            0.0,
+                            2.0,
+                            150.0,
+                            t,
+                        ) { val =>
+                            SettingsMsg.SetMicVolume(val)
+                        }
+                        v.text("mic-pct", "${mic_pct}%", mono_st)
+                    }
+                }
+            }
+
+            if src.captures_system_audio() {
+                draw_divider_h(mut v, "div-sys-vol", t)
+                let sys_pct = std.f64.round(vm.settings.system_audio_volume * 100.0).to_u64()
+                draw_setting_row(mut v, "row-sys-vol", "System volume", "", t) { mut v =>
+                    v.row("sys-vol-ctrl", ui.Box { w: .Hug, h: .Hug, gap: SPACE_2, align: .Center }) { mut v =>
+                        draw_slider(
+                            mut v,
+                            "slider-sys-vol",
+                            "System volume",
+                            vm.settings.system_audio_volume.to_f32(),
+                            0.0,
+                            2.0,
+                            150.0,
+                            t,
+                        ) { val =>
+                            SettingsMsg.SetSystemVolume(val)
+                        }
+                        v.text("sys-pct", "${sys_pct}%", mono_st)
+                    }
+                }
+            }
+
+            if src == .Both {
+                draw_divider_h(mut v, "div-sep-tracks", t)
+                draw_setting_row(
+                    mut v,
+                    "row-sep-tracks",
+                    "Separate audio tracks",
+                    "Keep microphone and system audio on distinct tracks for NLE editing. Browsers only play track 1.",
+                    t,
+                ) { mut v =>
+                    draw_toggle(
+                        mut v,
+                        "toggle-sep-tracks",
+                        "Separate audio tracks",
+                        vm.settings.keep_separate_audio_tracks,
+                        false,
+                        t,
+                        .ToggleSeparateAudioTracks,
+                    )
+                }
+            }
+        }
+
+        // Camera card
+        draw_section_card(mut v, "card-camera", "Camera", t) { mut v =>
+            draw_setting_row(
+                mut v,
+                "row-cam-enable",
+                "Record camera overlay",
+                "Show your webcam bubble over the recording.",
+                t,
+            ) { mut v =>
+                draw_toggle(
+                    mut v,
+                    "toggle-cam-enable",
+                    "Record camera overlay",
+                    vm.settings.record_camera,
+                    false,
+                    t,
+                    .ToggleRecordCamera,
+                )
+            }
+
+            if vm.camera_warning is .Some(warn) {
+                draw_inline_banner(mut v, "cam-warn", warn, .Amber, t)
+            }
+
+            draw_divider_h(mut v, "div-cam-dev", t)
+            v.col("cam-picker", ui.Box { w: .Fill, h: .Hug, gap: SPACE_2 }) { mut v =>
+                v.text("cam-lbl", "Camera device", v.style(t.text_body_semibold()))
+                v.row("cam-chips", ui.Box { w: .Fill, h: .Hug, gap: SPACE_2, align: .Center }) { mut v =>
+                    draw_choice_chip(
+                        mut v,
+                        "cam-default",
+                        "System Default",
+                        vm.settings.camera_device_id.is_none(),
+                        t,
+                        .SelectCameraDevice(.None),
+                    )
+                    for i in 0..vm.camera_devices.len() {
+                        let dev = vm.camera_devices[i]
+                        let is_sel = match vm.settings.camera_device_id {
+                            .Some(id) => id == dev.id
+                            .None => false
+                        }
+                        draw_choice_chip(
+                            mut v,
+                            "cam-dev-${i}",
+                            dev.name,
+                            is_sel,
+                            t,
+                            .SelectCameraDevice(.Some(dev.id.clone())),
+                        )
+                    }
+                }
+            }
+
+            draw_divider_h(mut v, "div-cam-shape", t)
+            let shape_labels: [str; 2] = ["Circle", "Rounded square"]
+            let shape_ix: u64 = if vm.settings.camera_shape == .RoundedSquare { 1u64 } else { 0u64 }
+            draw_setting_row(mut v, "row-cam-shape", "Shape", "", t) { mut v =>
+                draw_segmented_tabs(mut v, "cam-shape-tabs", shape_labels, shape_ix, t) { ix =>
+                    let sh = if ix == 1u64 {
+                        reel_core.CameraShape.RoundedSquare
+                    } else {
+                        reel_core.CameraShape.Circle
+                    }
+                    SettingsMsg.SetCameraShape(sh)
+                }
+            }
+
+            draw_divider_h(mut v, "div-cam-size", t)
+            let size_labels: [str; 3] = ["S", "M", "L"]
+            let size_ix: u64 = match vm.settings.camera_placement.size_preset() {
+                .Some(.Small) => 0u64
+                .Some(.Large) => 2u64
+                _ => 1u64
+            }
+            draw_setting_row(mut v, "row-cam-size", "Size", "", t) { mut v =>
+                draw_segmented_tabs(mut v, "cam-size-tabs", size_labels, size_ix, t) { ix =>
+                    let sz = match ix {
+                        0u64 => reel_core.CameraSize.Small
+                        2u64 => reel_core.CameraSize.Large
+                        _ => reel_core.CameraSize.Medium
+                    }
+                    SettingsMsg.SetCameraSize(sz)
+                }
+            }
+
+            draw_divider_h(mut v, "div-cam-corner", t)
+            let corner_labels: [str; 4] = ["Top Left", "Top Right", "Bottom Left", "Bottom Right"]
+            let corner_ix: u64 = match vm.settings.camera_placement.corner {
+                .TopLeft => 0u64
+                .TopRight => 1u64
+                .BottomLeft => 2u64
+                .BottomRight => 3u64
+            }
+            let corner_note = if vm.settings.camera_placement.custom_x.is_some() {
+                "Using custom dragged position. Pick a corner to reset."
+            } else {
+                ""
+            }
+            draw_setting_row(mut v, "row-cam-corner", "Corner", corner_note, t) { mut v =>
+                draw_segmented_tabs(mut v, "cam-corner-tabs", corner_labels, corner_ix, t) { ix =>
+                    let c = match ix {
+                        0u64 => reel_core.CameraCorner.TopLeft
+                        1u64 => reel_core.CameraCorner.TopRight
+                        2u64 => reel_core.CameraCorner.BottomLeft
+                        _ => reel_core.CameraCorner.BottomRight
+                    }
+                    SettingsMsg.SetCameraCorner(c)
+                }
+            }
+
+            draw_divider_h(mut v, "div-cam-mirror", t)
+            draw_setting_row(
+                mut v,
+                "row-cam-mirror",
+                "Mirror front camera",
+                "Flip built-in and front-facing cameras horizontally.",
+                t,
+            ) { mut v =>
+                draw_toggle(
+                    mut v,
+                    "toggle-cam-mirror",
+                    "Mirror front camera",
+                    vm.mirror_front_camera,
+                    false,
+                    t,
+                    .ToggleMirrorFrontCamera,
+                )
+            }
+        }
+    }
+}
+
+priv fn draw_backdrop_swatch(
+    mut v: ui.View<SettingsMsg>,
+    key: str,
+    backdrop: reel_core.WindowBackdrop,
+    selected: bool,
+    t: Theme,
+) {
+    let (c1, c2) = match backdrop {
+        .Charcoal => (ui.Color.from_rgb(0x1c1c21u32, 1.0), ui.Color.from_rgb(0x1c1c21u32, 1.0))
+        .Slate => (ui.Color.from_rgb(0x334054u32, 1.0), ui.Color.from_rgb(0x334054u32, 1.0))
+        .Linen => (ui.Color.from_rgb(0xede8deu32, 1.0), ui.Color.from_rgb(0xede8deu32, 1.0))
+        .Dusk => (ui.Color.from_rgb(0x211c47u32, 1.0), ui.Color.from_rgb(0x733d70u32, 1.0))
+        .Mist => (ui.Color.from_rgb(0xd9e3edu32, 1.0), ui.Color.from_rgb(0xadbfd6u32, 1.0))
+    }
+    let wrap_st = v.style(ui.Style {
+        border_w: if selected { 2.0 } else { 1.0 }
+        border: .Some(if selected { t.coral } else { t.border_strong })
+        radius: RADIUS_MD
+        pad: ui.Insets.all(2.0)
+        ..ui.Style.plain()
+    })
+    let lbl = backdrop.display_name()
+    v.col(key, ui.Box { w: .Hug, h: .Hug, gap: SPACE_1, align: .Center }) { mut v =>
+        v.stack("swatch-frame", ui.Box { w: .Fixed { pt: 46.0 }, h: .Fixed { pt: 34.0 }, style: wrap_st }) { mut v =>
+            v.canvas_static("swatch-fill", ui.Size.new(40.0, 28.0)) { mut c =>
+                let p0 = ui.canvas.Pt.new(0.0, 0.0)
+                let p1 = ui.canvas.Pt.new(40.0, 0.0)
+                let p2 = ui.canvas.Pt.new(40.0, 28.0)
+                let p3 = ui.canvas.Pt.new(0.0, 28.0)
+                c.tri(p0, p1, p2, c1, c1, c2, 0u32)
+                c.tri(p0, p2, p3, c1, c2, c2, 0u32)
+            }
+            v.decorative()
+        }
+        v.text("swatch-lbl", match backdrop {
+            .Charcoal => "Charcoal"
+            .Slate => "Slate"
+            .Linen => "Linen"
+            .Dusk => "Dusk"
+            .Mist => "Mist"
+        }, v.style(t.text_caption()))
+    }
+    v.on_click(.SetWindowBackdrop(backdrop))
+    v.describe_radio(selected)
+    v.describe_label(lbl)
+}
+
+priv fn draw_overlays_tab(vm: SettingsViewModel, mut v: ui.View<SettingsMsg>, t: Theme) {
+    let input_st = v.style(ui.Style {
+        bg: .Some(t.input_bg)
+        color: .Some(t.ink)
+        border_w: t.border_w
+        border: .Some(t.border_strong)
+        radius: RADIUS_MD
+        pad: ui.Insets.xy(SPACE_3, 6.0)
+        font: t.font_small()
+        ..ui.Style.plain()
+    })
+
+    v.col("tab-overlays", ui.Box { w: .Fill, h: .Hug, gap: SPACE_4 }) { mut v =>
+        // Window framing card
+        draw_section_card(mut v, "card-framing", "Window Framing", t) { mut v =>
+            draw_setting_row(
+                mut v,
+                "row-framing",
+                "Frame window recordings",
+                "Place captured windows over a styled backdrop with padding, rounded corners, and shadow.",
+                t,
+            ) { mut v =>
+                draw_toggle(
+                    mut v,
+                    "toggle-framing",
+                    "Frame window recordings",
+                    vm.settings.frame_window_recordings,
+                    false,
+                    t,
+                    .ToggleWindowFraming,
+                )
+            }
+
+            if vm.settings.frame_window_recordings {
+                draw_divider_h(mut v, "div-pad", t)
+                let pad_labels: [str; 3] = ["16 pt", "32 pt", "48 pt"]
+                let pad_ix: u64 = if vm.window_frame_padding_pt <= 16u32 {
+                    0u64
+                } else if vm.window_frame_padding_pt >= 48u32 {
+                    2u64
+                } else {
+                    1u64
+                }
+                draw_setting_row(mut v, "row-padding", "Padding", "", t) { mut v =>
+                    draw_segmented_tabs(mut v, "padding-tabs", pad_labels, pad_ix, t) { ix =>
+                        let pt: u32 = match ix {
+                            0u64 => 16u32
+                            2u64 => 48u32
+                            _ => 32u32
+                        }
+                        SettingsMsg.SetWindowFramePadding(pt)
+                    }
+                }
+
+                draw_divider_h(mut v, "div-corners", t)
+                let rad_labels: [str; 4] = ["0 pt", "8 pt", "12 pt", "20 pt"]
+                let rad_ix: u64 = match vm.window_frame_corner_radius_pt {
+                    0u32 => 0u64
+                    8u32 => 1u64
+                    20u32 => 3u64
+                    _ => 2u64
+                }
+                draw_setting_row(mut v, "row-corners", "Corner radius", "", t) { mut v =>
+                    draw_segmented_tabs(mut v, "corners-tabs", rad_labels, rad_ix, t) { ix =>
+                        let r: u32 = match ix {
+                            0u64 => 0u32
+                            1u64 => 8u32
+                            3u64 => 20u32
+                            _ => 12u32
+                        }
+                        SettingsMsg.SetWindowFrameCornerRadius(r)
+                    }
+                }
+
+                draw_divider_h(mut v, "div-shadow", t)
+                draw_setting_row(mut v, "row-shadow", "Drop shadow", "", t) { mut v =>
+                    draw_toggle(
+                        mut v,
+                        "toggle-shadow",
+                        "Drop shadow",
+                        vm.window_frame_shadow,
+                        false,
+                        t,
+                        .ToggleWindowFrameShadow,
+                    )
+                }
+
+                draw_divider_h(mut v, "div-swatches", t)
+                v.col("backdrop-section", ui.Box { w: .Fill, h: .Hug, gap: SPACE_2 }) { mut v =>
+                    v.text("backdrop-lbl", "Backdrop", v.style(t.text_body_semibold()))
+                    v.row("backdrop-swatches", ui.Box { w: .Fill, h: .Hug, gap: SPACE_3, align: .Center }) { mut v =>
+                        let swatches: [reel_core.WindowBackdrop; 5] = [
+                            .Charcoal,
+                            .Slate,
+                            .Linen,
+                            .Dusk,
+                            .Mist,
+                        ]
+                        for i in 0..swatches.len() {
+                            let bg = swatches[i]
+                            draw_backdrop_swatch(
+                                mut v,
+                                "swatch-${i}",
+                                bg,
+                                vm.settings.window_backdrop == bg,
+                                t,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Watermark card
+        draw_section_card(mut v, "card-watermark", "Watermark", t) { mut v =>
+            draw_setting_row(
+                mut v,
+                "row-wm-enable",
+                "Text watermark",
+                "Burn a subtle text label onto every recorded frame.",
+                t,
+            ) { mut v =>
+                draw_toggle(
+                    mut v,
+                    "toggle-wm",
+                    "Text watermark",
+                    vm.settings.watermark_enabled,
+                    false,
+                    t,
+                    .ToggleWatermark,
+                )
+            }
+
+            if vm.settings.watermark_enabled {
+                draw_divider_h(mut v, "div-wm-text", t)
+                draw_setting_row(mut v, "row-wm-text", "Text", "", t) { mut v =>
+                    v.field(
+                        "watermark-input",
+                        "Watermark text",
+                        vm.settings.watermark_text,
+                        ui.FieldSpec { w: .Fixed { pt: 260.0 }, h: .Fixed { pt: CONTROL_H }, style: input_st },
+                    ) { move next =>
+                        SettingsMsg.SetWatermarkText(move next)
+                    }
+                }
+
+                if reel_core.trimmed_nonblank_watermark(true, vm.settings.watermark_text).is_none() {
+                    draw_inline_banner(
+                        mut v,
+                        "wm-empty-warn",
+                        "Enter text above or no watermark will appear in recordings.",
+                        .Amber,
+                        t,
+                    )
+                }
+
+                draw_divider_h(mut v, "div-wm-pos", t)
+                v.col("wm-pos-section", ui.Box { w: .Fill, h: .Hug, gap: SPACE_2 }) { mut v =>
+                    v.text("wm-pos-lbl", "Position", v.style(t.text_body_semibold()))
+                    let pos_cols: [ui.GridTrack; 3] = [.Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]
+                    let positions: [reel_core.WatermarkPosition; 7] = [
+                        .TopLeft,
+                        .Top,
+                        .TopRight,
+                        .Center,
+                        .BottomLeft,
+                        .Bottom,
+                        .BottomRight,
+                    ]
+                    v.grid("wm-pos-grid", ui.Box { w: .Fill, h: .Hug, gap: SPACE_2 }, pos_cols) { mut v =>
+                        for i in 0..positions.len() {
+                            let pos = positions[i]
+                            draw_choice_chip(
+                                mut v,
+                                "wm-pos-${i}",
+                                pos.display_name(),
+                                vm.settings.watermark_position == pos,
+                                t,
+                                .SetWatermarkPosition(pos),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn settings_hotkey_label(action: reel_core.HotkeyAction) -> str {
+    match action {
+        .ToggleRecording => "Start / Stop Recording"
+        .PauseRecording => "Pause / Resume Recording"
+        .DiscardRecording => "Discard Recording"
+        .OpenPicker => "Open Picker"
+    }
+}
+
+priv fn settings_hotkey_slug(action: reel_core.HotkeyAction) -> str {
+    match action {
+        .ToggleRecording => "toggle"
+        .PauseRecording => "pause"
+        .DiscardRecording => "discard"
+        .OpenPicker => "picker"
+    }
+}
+
+priv fn draw_shortcuts_tab(vm: SettingsViewModel, mut v: ui.View<SettingsMsg>, t: Theme) {
+    let dim_st = v.style(t.text_dim())
+    let ordered: [reel_core.HotkeyAction; 4] = [
+        .ToggleRecording,
+        .PauseRecording,
+        .DiscardRecording,
+        .OpenPicker,
+    ]
+
+    v.col("tab-shortcuts", ui.Box { w: .Fill, h: .Hug, gap: SPACE_4 }) { mut v =>
+        if vm.shortcut_error is .Some(err) {
+            draw_inline_banner(mut v, "shortcut-err-banner", err, .Danger, t)
+        } else if !vm.failed_hotkey_actions.is_empty() {
+            draw_inline_banner(
+                mut v,
+                "shortcut-conflict-banner",
+                "One or more shortcuts conflict with macOS or another app. Rebind or clear conflicting shortcuts.",
+                .Amber,
+                t,
+            )
+        }
+
+        draw_section_card(mut v, "card-shortcuts", "Global Shortcuts", t) { mut v =>
+            for i in 0..ordered.len() {
+                if i > 0 {
+                    draw_divider_h(mut v, "hk-div-${i}", t)
+                }
+                let act = ordered[i]
+                let slug = settings_hotkey_slug(act)
+                let binding = vm.settings.hotkeys.get(act)
+                let is_recording_this = match vm.recording_hotkey_for {
+                    .Some(rec) => rec == act
+                    .None => false
+                }
+                let is_conflict = vm.failed_hotkey_actions.contains(act)
+
+                draw_setting_row(mut v, "hk-row-${slug}", settings_hotkey_label(act), "", t) { mut v =>
+                    v.row("hk-ctrl-${slug}", ui.Box { w: .Hug, h: .Hug, gap: SPACE_2, align: .Center }) { mut v =>
+                        if is_conflict {
+                            draw_badge(mut v, "hk-conflict-${slug}", "Conflict", .Amber, t)
+                        }
+                        if is_recording_this {
+                            draw_badge(mut v, "hk-listening-${slug}", "Press shortcut...", .Coral, t)
+                            draw_soft_button(
+                                mut v,
+                                "hk-cancel-${slug}",
+                                "Cancel",
+                                false,
+                                t,
+                                .CancelRecordingHotkey,
+                            )
+                        } else {
+                            match binding {
+                                .Some(combo) => {
+                                    draw_kbd(mut v, "hk-kbd-${slug}", combo.display_string(), t)
+                                }
+                                .None => {
+                                    draw_badge(mut v, "hk-none-${slug}", "None", .Neutral, t)
+                                }
+                            }
+                            draw_soft_button(
+                                mut v,
+                                "hk-record-${slug}",
+                                "Record",
+                                false,
+                                t,
+                                .StartRecordingHotkey(act),
+                            )
+                            draw_ghost_button(
+                                mut v,
+                                "hk-clear-${slug}",
+                                "Clear",
+                                binding.is_none(),
+                                t,
+                                .ClearHotkey(act),
+                            )
+                        }
+                    }
+                }
+            }
+
+            draw_divider_h(mut v, "hk-div-footer", t)
+
+            v.row("hk-footer", ui.Box { w: .Fill, h: .Hug, gap: SPACE_2, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.text_box(
+                    "hk-hint",
+                    "Click Record and press a key combination with ⌘, ⌥, or ⌃.",
+                    .Fill,
+                    .Hug,
+                    dim_st,
+                )
+                draw_soft_button(
+                    mut v,
+                    "btn-restore-defaults",
+                    "Restore Defaults",
+                    vm.settings.hotkeys.uses_defaults(),
+                    t,
+                    .RestoreDefaultHotkeys,
+                )
+            }
+        }
+    }
+}
+
+/// Draws Reel's 5-tab Settings window.
+pub fn draw_settings(vm: SettingsViewModel, mut v: ui.View<SettingsMsg>) {
+    let t = Theme.from_prefs(vm.theme)
+    let bg_st = v.style(t.window_bg())
+    let header_st = v.style(t.bar_style().with_pad_xy(SPACE_5, SPACE_3))
+    let footer_st = v.style(t.bar_style().with_pad_xy(SPACE_5, SPACE_3))
+    let title_st = v.style(t.text_heading())
+
+    v.col("settings-root", ui.Box { w: .Fill, h: .Fill, style: bg_st }) { mut v =>
+        // 1. Header bar
+        v.row(
+            "settings-header",
+            ui.Box { w: .Fill, h: .Fixed { pt: 56.0 }, gap: SPACE_3, align: .Center, style: header_st },
+        ) { mut v =>
+            draw_brand_lockup(mut v, "brand", t)
+            draw_divider_v(mut v, "head-sep", 20.0, t)
+            v.text("header-title", "Settings", title_st)
+            v.describe_heading()
+            v.spacer("head-grow", .Fill, .Fixed { pt: 1.0 })
+            draw_icon_button(mut v, "btn-close", "✕", "Close Settings", false, t, .Close)
+        }
+
+        // 2. Tab bar + scrollable content
+        v.col(
+            "settings-body",
+            ui.Box { w: .Fill, h: .Fill, gap: SPACE_4, pad: ui.Insets.xy(SPACE_5, SPACE_4) },
+        ) { mut v =>
+            let tab_labels: [str; 5] = [
+                "General",
+                "Video",
+                "Audio & Camera",
+                "Overlays",
+                "Shortcuts",
+            ]
+            draw_segmented_tabs(
+                mut v,
+                "settings-tabs",
+                tab_labels,
+                vm.active_tab.index(),
+                t,
+            ) { ix =>
+                SettingsMsg.SelectTab(SettingsTab.from_index(ix))
+            }
+
+            if vm.is_recording {
+                draw_inline_banner(
+                    mut v,
+                    "recording-banner",
+                    "Recording in progress — changes apply to your next recording.",
+                    .Coral,
+                    t,
+                )
+            }
+
+            v.scroll("settings-scroll", ui.Box { w: .Fill, h: .Fill, gap: SPACE_4 }) { mut v =>
+                match vm.active_tab {
+                    .General => draw_general_tab(vm, mut v, t)
+                    .Video => draw_video_tab(vm, mut v, t)
+                    .AudioAndCamera => draw_audio_and_camera_tab(vm, mut v, t)
+                    .Overlays => draw_overlays_tab(vm, mut v, t)
+                    .Shortcuts => draw_shortcuts_tab(vm, mut v, t)
+                }
+            }
+        }
+
+        // 3. Footer bar
+        v.row(
+            "settings-footer",
+            ui.Box { w: .Fill, h: .Fixed { pt: 54.0 }, gap: SPACE_2, align: .Center, justify: .End, style: footer_st },
+        ) { mut v =>
+            draw_soft_button(mut v, "btn-done", "Done", false, t, .Close)
+        }
+
+        // 4. Keyboard shortcuts: ⌘1–⌘5 tab switching, Escape closes/cancels active inline flow
+        let cmd = ui.Mods { cmd: true }
+        v.key(.Char { ch: 49u32 }, cmd, .SelectTab(.General))
+        v.key(.Char { ch: 50u32 }, cmd, .SelectTab(.Video))
+        v.key(.Char { ch: 51u32 }, cmd, .SelectTab(.AudioAndCamera))
+        v.key(.Char { ch: 52u32 }, cmd, .SelectTab(.Overlays))
+        v.key(.Char { ch: 53u32 }, cmd, .SelectTab(.Shortcuts))
+
+        if vm.recording_hotkey_for.is_some() {
+            v.key(.Escape, ui.Mods {}, .CancelRecordingHotkey)
+        } else if vm.saving_profile {
+            v.key(.Escape, ui.Mods {}, .CancelSaveProfile)
+        } else {
+            v.key(.Escape, ui.Mods {}, .Close)
+        }
+    }
+}

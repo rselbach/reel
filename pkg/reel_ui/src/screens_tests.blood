@@ -1,0 +1,1083 @@
+namespace reel_ui
+
+// ---------------------------------------------------------------------------
+// Shared headless helpers for Picker, Settings, Timeline, and Editor tests
+// ---------------------------------------------------------------------------
+
+priv fn scr_click_rect<A, Msg: std.Clone + std.Storable>(
+    mut scene: ui.Scene<Msg>,
+    mut app: A,
+    r: ui.Rect,
+    draw: (A, mut ui.View<Msg>) -> () from { draw },
+    on: (mut A, move Msg, move ui.Cmds<Msg>) -> ui.Cmds<Msg> from { scene, on },
+) {
+    let cx = r.x + r.w * 0.5
+    let cy = r.y + r.h * 0.5
+    scene.input_with(mut app, .Move { x: cx, y: cy }, draw, on)
+    scene.input_with(mut app, .Down { x: cx, y: cy }, draw, on)
+    scene.input_with(mut app, .Up { x: cx, y: cy }, draw, on)
+}
+
+priv fn scr_drag_points<A, Msg: std.Clone + std.Storable>(
+    mut scene: ui.Scene<Msg>,
+    mut app: A,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    draw: (A, mut ui.View<Msg>) -> () from { draw },
+    on: (mut A, move Msg, move ui.Cmds<Msg>) -> ui.Cmds<Msg> from { scene, on },
+) {
+    scene.input_with(mut app, .Move { x: x0, y: y0 }, draw, on)
+    scene.input_with(mut app, .Down { x: x0, y: y0 }, draw, on)
+    scene.input_with(mut app, .Move { x: x1, y: y1 }, draw, on)
+    scene.input_with(mut app, .Up { x: x1, y: y1 }, draw, on)
+}
+
+priv fn scr_step<A, Msg: std.Storable>(
+    mut scene: ui.Scene<Msg>,
+    app: A,
+    mut win: ui.Window,
+    draw: (A, mut ui.View<Msg>) -> () from { draw },
+) {
+    let _ = scene.step_outline_with(app, mut win, ui.OutlineText {}, draw)
+}
+
+priv fn scr_a11y_has_label<Msg>(scene: ui.Scene<Msg>, want: str) -> bool {
+    let nodes: Vec<ui.engine.A11yNode> = []
+    let removed: Vec<u64> = []
+    let bytes: Vec<u8> = []
+    let _ = scene.a11y.pack_full(mut nodes, mut removed, mut bytes)
+    let needle = std.bytes.of_str(want)
+    for node in nodes {
+        let start = node.label_at.to_u64()
+        let len = node.label_len.to_u64()
+        if len == needle.len() && start + len <= bytes.len() {
+            let matched = true
+            for i in 0..len {
+                if bytes[start + i] != needle[i] {
+                    matched = false
+                    break
+                }
+            }
+            if matched { return true }
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// 1. New Recording Picker tests
+// ---------------------------------------------------------------------------
+
+priv struct PickerHarness {
+    vm: PickerViewModel
+    msgs: Vec<PickerMsg> = []
+}
+
+priv fn draw_picker_h(h: PickerHarness, mut v: ui.View<PickerMsg>) {
+    draw_picker(h.vm, mut v)
+}
+
+priv fn on_picker_h(
+    mut h: PickerHarness,
+    move msg: PickerMsg,
+    move cmds: ui.Cmds<PickerMsg>,
+) -> ui.Cmds<PickerMsg> {
+    h.msgs.push(msg.clone())
+    match msg {
+        .SelectTab(tab) => { h.vm.active_tab = tab }
+        .SearchChanged(q) => { h.vm.search_query = q }
+        .ClearSearch => { h.vm.search_query = "" }
+        .SelectDisplay(id) => {
+            for i in 0..h.vm.displays.len() {
+                h.vm.displays[i].selected = h.vm.displays[i].id == id
+            }
+        }
+        .SelectWindow(id) => {
+            for i in 0..h.vm.windows.len() {
+                h.vm.windows[i].selected = h.vm.windows[i].id == id
+            }
+        }
+        .SelectArea(choice) => { h.vm.area_choice = choice }
+        .ToggleAudio => { h.vm.record_audio = !h.vm.record_audio }
+        .CycleAudioSource => {
+            h.vm.audio_source = match h.vm.audio_source {
+                .Mic => .System
+                .System => .Both
+                .Both => .Mic
+                .Off => .Mic
+            }
+        }
+        .ToggleAudioDeviceMenu => { h.vm.audio_device_menu_open = !h.vm.audio_device_menu_open }
+        .SelectAudioDevice(dev) => {
+            h.vm.selected_audio_device_id = dev
+            h.vm.audio_device_menu_open = false
+        }
+        .ToggleCamera => { h.vm.record_camera = !h.vm.record_camera }
+        .ToggleCameraDeviceMenu => { h.vm.camera_device_menu_open = !h.vm.camera_device_menu_open }
+        .SelectCameraDevice(dev) => {
+            h.vm.selected_camera_device_id = dev
+            h.vm.camera_device_menu_open = false
+        }
+        _ => {}
+    }
+    cmds
+}
+
+priv fn sample_picker_vm() -> PickerViewModel {
+    PickerViewModel {
+        active_tab: .Display
+        has_screen_permission: true
+        displays: [
+            PickerCardItem {
+                id: 1u64
+                title: "Built-in Retina Display"
+                subtitle: "Main display"
+                badge: .Some("2560 × 1440")
+                selected: false
+            }
+            PickerCardItem {
+                id: 2u64
+                title: "Greendale Studio Display"
+                subtitle: "External"
+                badge: .Some("5120 × 2880")
+                selected: false
+            }
+        ]
+        windows: [
+            PickerCardItem {
+                id: 101u64
+                title: "Greendale Alpine Club"
+                app_name: "Safari"
+                subtitle: "Safari"
+                selected: true
+            }
+            PickerCardItem {
+                id: 102u64
+                title: "Study Room F Notes"
+                app_name: "Notes"
+                subtitle: "Notes"
+                selected: false
+            }
+            PickerCardItem {
+                id: 103u64
+                title: "Abed Nadir Storyboard"
+                app_name: "Safari"
+                subtitle: "Safari"
+                selected: false
+            }
+        ]
+        total_window_count: 3u64
+        area_choice: .NewArea
+        last_area_label: .Some("Last Area (1280 × 720 px)")
+        last_area_subtitle: .Some("On Built-in Retina Display")
+        audio_devices: [
+            PickerDeviceOption { id: "mic-troy", name: "Troy Barnes USB Mic" }
+            PickerDeviceOption { id: "mic-abed", name: "Study Room F Boom" }
+        ]
+        camera_devices: [
+            PickerDeviceOption { id: "cam-hd", name: "FaceTime HD" }
+        ]
+        audio_level: 0.68
+        video_profile_summary: "Native · 30 fps · H.264"
+    }
+}
+
+test "picker displays, ⌘1/2/3 tabs, ⌘F/⌘R shortcuts, and selection gating" {
+    let win = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<PickerMsg>(512, PICKER_WINDOW_W, PICKER_WINDOW_H)
+    let h = PickerHarness { vm: sample_picker_vm() }
+
+    scr_step(mut scene, h, mut win, draw_picker_h)
+    assert scene.node_count() > 15
+    assert !h.vm.has_valid_selection()
+    assert scr_a11y_has_label(scene, "Built-in Retina Display")
+    assert scr_a11y_has_label(scene, "2560 × 1440")
+    assert scr_a11y_has_label(scene, "5120 × 2880")
+
+    // Pressing Enter before selecting a display must not start recording.
+    scene.input_with(mut h, .Key { key: .Enter }, draw_picker_h, on_picker_h)
+    assert h.msgs.is_empty()
+
+    // Click display card 1 to select it, then Enter starts recording.
+    let card_id = ui.key("picker-root")
+        .child("picker-body")
+        .child("picker-scroll")
+        .child("display-grid")
+        .child("disp-1")
+    let .Some(card_r) = scene.rect_of(card_id) else {
+        assert false
+        return
+    }
+    scr_click_rect(mut scene, mut h, card_r, draw_picker_h, on_picker_h)
+    assert h.vm.has_valid_selection()
+    assert h.msgs[h.msgs.len() - 1] == .SelectDisplay(1u64)
+
+    scr_step(mut scene, h, mut win, draw_picker_h)
+    scene.input_with(mut h, .Key { key: .Enter }, draw_picker_h, on_picker_h)
+    assert h.msgs[h.msgs.len() - 1] == .StartRecording
+
+    // ⌘2 -> Window, ⌘3 -> Area, ⌘1 -> Display, ⌘F -> FocusSearch, ⌘R -> Refresh
+    let cmd = ui.Mods { cmd: true }
+    scene.input_with(mut h, .Key { key: .Char { ch: 50u32 }, mods: cmd }, draw_picker_h, on_picker_h)
+    assert h.vm.active_tab == .Window
+    scene.input_with(mut h, .Key { key: .Char { ch: 51u32 }, mods: cmd }, draw_picker_h, on_picker_h)
+    assert h.vm.active_tab == .Area
+    scene.input_with(mut h, .Key { key: .Char { ch: 49u32 }, mods: cmd }, draw_picker_h, on_picker_h)
+    assert h.vm.active_tab == .Display
+    scene.input_with(mut h, .Key { key: .Char { ch: 102u32 }, mods: cmd }, draw_picker_h, on_picker_h)
+    assert h.msgs[h.msgs.len() - 1] == .FocusSearch
+    scene.input_with(mut h, .Key { key: .Char { ch: 114u32 }, mods: cmd }, draw_picker_h, on_picker_h)
+    assert h.msgs[h.msgs.len() - 1] == .Refresh
+}
+
+test "picker separates missing-permission, empty window, no-match search, and Escape search clear" {
+    let win = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<PickerMsg>(512, PICKER_WINDOW_W, PICKER_WINDOW_H)
+    let h = PickerHarness { vm: sample_picker_vm() }
+
+    // 1. Missing screen permission shows Grant Access... and disables start.
+    h.vm.has_screen_permission = false
+    scr_step(mut scene, h, mut win, draw_picker_h)
+    assert !h.vm.has_valid_selection()
+    assert scr_a11y_has_label(scene, "Grant Access...")
+    let grant_id = ui.key("picker-root")
+        .child("picker-body")
+        .child("picker-scroll")
+        .child("missing-permission")
+        .child("action")
+    let .Some(grant_r) = scene.rect_of(grant_id) else {
+        assert false
+        return
+    }
+    scr_click_rect(mut scene, mut h, grant_r, draw_picker_h, on_picker_h)
+    assert h.msgs[h.msgs.len() - 1] == .GrantScreenPermission
+
+    // 2. Window tab with search query that matches nothing -> no-match state + Escape clears search first.
+    h.vm.has_screen_permission = true
+    h.vm.active_tab = .Window
+    h.vm.search_query = "Pierce Hawthorne"
+    scene.invalidate()
+    scr_step(mut scene, h, mut win, draw_picker_h)
+    assert scr_a11y_has_label(scene, "Clear Search")
+    assert !h.vm.has_valid_selection()
+
+    scene.input_with(mut h, .Key { key: .Escape }, draw_picker_h, on_picker_h)
+    assert h.msgs[h.msgs.len() - 1] == .ClearSearch
+    assert h.vm.search_query.is_empty()
+
+    // Pressing Escape again with empty search cancels the picker.
+    scr_step(mut scene, h, mut win, draw_picker_h)
+    scene.input_with(mut h, .Key { key: .Escape }, draw_picker_h, on_picker_h)
+    assert h.msgs[h.msgs.len() - 1] == .Cancel
+
+    // 3. Empty window list (zero windows at all) shows empty state distinct from no-match.
+    h.vm.windows = []
+    h.vm.total_window_count = 0u64
+    scene.invalidate()
+    scr_step(mut scene, h, mut win, draw_picker_h)
+    assert scr_a11y_has_label(scene, "Refresh")
+    assert !scr_a11y_has_label(scene, "Clear Search")
+}
+
+test "picker area tab and per-take audio/camera strip with meter, warnings, and video profile button" {
+    let win = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<PickerMsg>(512, PICKER_WINDOW_W, PICKER_WINDOW_H)
+    let h = PickerHarness { vm: sample_picker_vm() }
+    h.vm.active_tab = .Area
+    h.vm.record_audio = true
+    h.vm.record_camera = true
+    h.vm.audio_warning = .Some("Saved mic is disconnected. Using System Default instead.")
+
+    scr_step(mut scene, h, mut win, draw_picker_h)
+    assert h.vm.start_button_label() == "Select Area..."
+    assert scr_a11y_has_label(scene, "New Area")
+    assert scr_a11y_has_label(scene, "Last Area (1280 × 720 px)")
+    assert scr_a11y_has_label(scene, "Audio level 68%")
+
+    // Click Last Area card -> CTA becomes Start Recording
+    let last_area_id = ui.key("picker-root")
+        .child("picker-body")
+        .child("picker-scroll")
+        .child("area-grid")
+        .child("area-last")
+    let .Some(last_r) = scene.rect_of(last_area_id) else {
+        assert false
+        return
+    }
+    scr_click_rect(mut scene, mut h, last_r, draw_picker_h, on_picker_h)
+    assert h.vm.area_choice == .LastArea
+    assert h.vm.start_button_label() == "Start Recording"
+
+    // Click Video profile summary -> opens Settings -> Video
+    let prof_id = ui.key("picker-root")
+        .child("picker-body")
+        .child("per-take-strip")
+        .child("take-header")
+        .child("video-profile-summary")
+    let .Some(prof_r) = scene.rect_of(prof_id) else {
+        assert false
+        return
+    }
+    scr_click_rect(mut scene, mut h, prof_r, draw_picker_h, on_picker_h)
+    assert h.msgs[h.msgs.len() - 1] == .OpenVideoSettings
+}
+
+// ---------------------------------------------------------------------------
+// 2. 5-Tab Settings Window tests
+// ---------------------------------------------------------------------------
+
+priv struct SettingsHarness {
+    vm: SettingsViewModel
+    msgs: Vec<SettingsMsg> = []
+}
+
+priv fn draw_settings_h(h: SettingsHarness, mut v: ui.View<SettingsMsg>) {
+    draw_settings(h.vm, mut v)
+}
+
+priv fn on_settings_h(
+    mut h: SettingsHarness,
+    move msg: SettingsMsg,
+    move cmds: ui.Cmds<SettingsMsg>,
+) -> ui.Cmds<SettingsMsg> {
+    h.msgs.push(msg.clone())
+    match msg {
+        .SelectTab(tab) => { h.vm.active_tab = tab }
+        .ToggleLaunchAtLogin => { h.vm.settings.launch_at_login = !h.vm.settings.launch_at_login }
+        .ToggleSoundCues => { h.vm.settings.play_sound_cues = !h.vm.settings.play_sound_cues }
+        .SetAskWhereToSave(ask) => { h.vm.settings.ask_where_to_save = ask }
+        .SetPostRecordingAction(act) => { h.vm.settings.post_recording_action = act }
+        .ApplyProfile(pid) => {
+            for p in h.vm.settings.all_profiles() {
+                if p.id == pid {
+                    h.vm.settings.apply_profile(p)
+                    break
+                }
+            }
+        }
+        .BeginSaveProfile => { h.vm.saving_profile = true }
+        .UpdateNewProfileName(n) => { h.vm.new_profile_name = n }
+        .ConfirmSaveProfile => {
+            let _ = h.vm.settings.save_current_as_profile(h.vm.new_profile_name, "custom.greendale")
+            h.vm.saving_profile = false
+            h.vm.new_profile_name = ""
+        }
+        .CancelSaveProfile => { h.vm.saving_profile = false }
+        .DeleteCustomProfile(id) => { let _ = h.vm.settings.delete_custom_profile(id) }
+        .SetCountdown(cd) => { h.vm.settings.countdown_duration = cd.seconds() }
+        .ToggleShowCursor => { h.vm.settings.show_cursor = !h.vm.settings.show_cursor }
+        .ToggleHighlightClicks => { h.vm.settings.highlight_clicks = !h.vm.settings.highlight_clicks }
+        .SetResolution(r) => { h.vm.settings.video_resolution = r }
+        .SetFrameRate(fr) => { h.vm.settings.frame_rate = fr.fps() }
+        .SetCodec(c) => { h.vm.settings.video_codec = c }
+        .SetQuality(q) => { h.vm.settings.video_quality = q }
+        .SetAudioSource(src) => { h.vm.settings.audio_source = src }
+        .ToggleSeparateAudioTracks => {
+            h.vm.settings.keep_separate_audio_tracks = !h.vm.settings.keep_separate_audio_tracks
+        }
+        .ToggleRecordCamera => { h.vm.settings.record_camera = !h.vm.settings.record_camera }
+        .SetCameraShape(sh) => { h.vm.settings.camera_shape = sh }
+        .SetCameraSize(sz) => {
+            h.vm.settings.camera_placement = h.vm.settings.camera_placement.with_size_fraction(sz.fraction())
+        }
+        .SetCameraCorner(c) => {
+            h.vm.settings.camera_placement = h.vm.settings.camera_placement.with_corner(c)
+        }
+        .ToggleMirrorFrontCamera => { h.vm.mirror_front_camera = !h.vm.mirror_front_camera }
+        .ToggleWindowFraming => {
+            h.vm.settings.frame_window_recordings = !h.vm.settings.frame_window_recordings
+        }
+        .SetWindowBackdrop(bg) => { h.vm.settings.window_backdrop = bg }
+        .ToggleWatermark => { h.vm.settings.watermark_enabled = !h.vm.settings.watermark_enabled }
+        .SetWatermarkText(txt) => { h.vm.settings.watermark_text = txt }
+        .SetWatermarkPosition(pos) => { h.vm.settings.watermark_position = pos }
+        .StartRecordingHotkey(act) => { h.vm.recording_hotkey_for = .Some(act) }
+        .CancelRecordingHotkey => { h.vm.recording_hotkey_for = .None }
+        .ClearHotkey(act) => { h.vm.settings.hotkeys.set(act, .None) }
+        .RestoreDefaultHotkeys => { h.vm.settings.hotkeys = reel_core.HotkeySet.defaults() }
+        _ => {}
+    }
+    cmds
+}
+
+test "settings general tab controls, error banners, and ⌘1-⌘5 tab switching" {
+    let win = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<SettingsMsg>(512, SETTINGS_WINDOW_W, SETTINGS_WINDOW_H)
+    let h = SettingsHarness { vm: SettingsViewModel.defaults() }
+    h.vm.launch_at_login_error = .Some("Could not enable launch at login.")
+    h.vm.output_dir_error = .Some("Cannot write to Greendale folder.")
+
+    scr_step(mut scene, h, mut win, draw_settings_h)
+    assert scene.node_count() > 20
+    assert scr_a11y_has_label(scene, "Launch at login")
+    assert scr_a11y_has_label(scene, "Sound cues")
+    assert scr_a11y_has_label(scene, "Choose...")
+
+    // Toggle Launch at login
+    let login_id = ui.key("settings-root")
+        .child("settings-body")
+        .child("settings-scroll")
+        .child("tab-general")
+        .child("card-startup")
+        .child("row-login")
+        .child("toggle-login")
+    let .Some(login_r) = scene.rect_of(login_id) else {
+        assert false
+        return
+    }
+    scr_click_rect(mut scene, mut h, login_r, draw_settings_h, on_settings_h)
+    assert h.vm.settings.launch_at_login
+
+    // Switch through all 5 tabs via ⌘2..⌘5 and ⌘1
+    let cmd = ui.Mods { cmd: true }
+    scene.input_with(mut h, .Key { key: .Char { ch: 50u32 }, mods: cmd }, draw_settings_h, on_settings_h)
+    assert h.vm.active_tab == .Video
+    scene.input_with(mut h, .Key { key: .Char { ch: 51u32 }, mods: cmd }, draw_settings_h, on_settings_h)
+    assert h.vm.active_tab == .AudioAndCamera
+    scene.input_with(mut h, .Key { key: .Char { ch: 52u32 }, mods: cmd }, draw_settings_h, on_settings_h)
+    assert h.vm.active_tab == .Overlays
+    scene.input_with(mut h, .Key { key: .Char { ch: 53u32 }, mods: cmd }, draw_settings_h, on_settings_h)
+    assert h.vm.active_tab == .Shortcuts
+    scene.input_with(mut h, .Key { key: .Char { ch: 49u32 }, mods: cmd }, draw_settings_h, on_settings_h)
+    assert h.vm.active_tab == .General
+
+    // Escape closes Settings when no inline flow is active
+    scene.input_with(mut h, .Key { key: .Escape }, draw_settings_h, on_settings_h)
+    assert h.msgs[h.msgs.len() - 1] == .Close
+}
+
+test "settings video tab applies profiles, saves custom profile, and shows storage summary" {
+    let win = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<SettingsMsg>(512, SETTINGS_WINDOW_W, SETTINGS_WINDOW_H)
+    let h = SettingsHarness { vm: SettingsViewModel.defaults() }
+    h.vm.active_tab = .Video
+    h.vm.available_disk_bytes = .Some(25000000000u64)
+
+    scr_step(mut scene, h, mut win, draw_settings_h)
+    assert scr_a11y_has_label(scene, "Default")
+    assert scr_a11y_has_label(scene, "Quick Bug Report")
+    assert scr_a11y_has_label(scene, "4K Demo")
+    assert scr_a11y_has_label(scene, "GIF Snippet")
+
+    // Apply "4K Demo" profile (index 2 in built_in_profiles)
+    let p2_id = ui.key("settings-root")
+        .child("settings-body")
+        .child("settings-scroll")
+        .child("tab-video")
+        .child("card-profiles")
+        .child("profile-grid")
+        .child("profile-2")
+    let .Some(p2_r) = scene.rect_of(p2_id) else {
+        assert false
+        return
+    }
+    scr_click_rect(mut scene, mut h, p2_r, draw_settings_h, on_settings_h)
+    assert h.vm.settings.frame_rate == 60u64
+    assert h.vm.settings.video_codec == .Hevc
+    assert h.vm.settings.video_quality == .High
+
+    // Open inline Save Profile form and verify Escape cancels it instead of closing Settings
+    h.vm.saving_profile = true
+    h.vm.new_profile_name = "Greendale Lecture"
+    scene.invalidate()
+    scr_step(mut scene, h, mut win, draw_settings_h)
+    scene.input_with(mut h, .Key { key: .Escape }, draw_settings_h, on_settings_h)
+    assert !h.vm.saving_profile
+    assert h.msgs[h.msgs.len() - 1] == .CancelSaveProfile
+}
+
+test "settings audio & camera, overlays swatches/watermark, and shortcuts capture/conflict" {
+    let win = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<SettingsMsg>(512, SETTINGS_WINDOW_W, SETTINGS_WINDOW_H)
+    let h = SettingsHarness { vm: SettingsViewModel.defaults() }
+
+    // 1. Audio & Camera tab (Both source reveals mic + system sliders + separate tracks)
+    h.vm.active_tab = .AudioAndCamera
+    h.vm.settings.audio_source = .Both
+    h.vm.audio_level = 0.55
+    h.vm.audio_devices = [SettingsDeviceItem { id: "mic-1", name: "Troy Barnes Mic" }]
+    h.vm.camera_devices = [SettingsDeviceItem { id: "cam-1", name: "Study Room F Cam" }]
+    scr_step(mut scene, h, mut win, draw_settings_h)
+    assert scr_a11y_has_label(scene, "Microphone volume")
+    assert scr_a11y_has_label(scene, "System volume")
+    assert scr_a11y_has_label(scene, "Separate audio tracks")
+    assert scr_a11y_has_label(scene, "Mirror front camera")
+    assert scr_a11y_has_label(scene, "Audio level 55%")
+
+    // 2. Overlays tab: 5 backdrop swatches + 7 watermark positions
+    h.vm.active_tab = .Overlays
+    h.vm.settings.frame_window_recordings = true
+    h.vm.settings.watermark_enabled = true
+    h.vm.settings.watermark_text = "Greendale Community College"
+    scene.invalidate()
+    scr_step(mut scene, h, mut win, draw_settings_h)
+    assert scr_a11y_has_label(scene, "Charcoal")
+    assert scr_a11y_has_label(scene, "Slate")
+    assert scr_a11y_has_label(scene, "Linen")
+    assert scr_a11y_has_label(scene, "Dusk (gradient)")
+    assert scr_a11y_has_label(scene, "Mist (gradient)")
+    assert scr_a11y_has_label(scene, "Top Center")
+    assert scr_a11y_has_label(scene, "Bottom Right")
+
+    let dusk_id = ui.key("settings-root")
+        .child("settings-body")
+        .child("settings-scroll")
+        .child("tab-overlays")
+        .child("card-framing")
+        .child("backdrop-section")
+        .child("backdrop-swatches")
+        .child("swatch-3")
+    let .Some(dusk_r) = scene.rect_of(dusk_id) else {
+        assert false
+        return
+    }
+    scr_click_rect(mut scene, mut h, dusk_r, draw_settings_h, on_settings_h)
+    assert h.vm.settings.window_backdrop == .Dusk
+
+    // 3. Shortcuts tab: 4 rows, conflict badge, Record -> Escape cancels recording
+    h.vm.active_tab = .Shortcuts
+    h.vm.failed_hotkey_actions = [.ToggleRecording]
+    scene.invalidate()
+    scr_step(mut scene, h, mut win, draw_settings_h)
+    assert scr_a11y_has_label(scene, "Conflict")
+    assert scr_a11y_has_label(scene, "Shortcut ⇧⌘R")
+    assert scr_a11y_has_label(scene, "Shortcut ⇧⌘P")
+
+    let rec_toggle_id = ui.key("settings-root")
+        .child("settings-body")
+        .child("settings-scroll")
+        .child("tab-shortcuts")
+        .child("card-shortcuts")
+        .child("hk-row-toggle")
+        .child("hk-ctrl-toggle")
+        .child("hk-record-toggle")
+    let .Some(rec_r) = scene.rect_of(rec_toggle_id) else {
+        assert false
+        return
+    }
+    scr_click_rect(mut scene, mut h, rec_r, draw_settings_h, on_settings_h)
+    assert h.vm.recording_hotkey_for == .Some(.ToggleRecording)
+
+    scr_step(mut scene, h, mut win, draw_settings_h)
+    assert scr_a11y_has_label(scene, "Press shortcut...")
+    scene.input_with(mut h, .Key { key: .Escape }, draw_settings_h, on_settings_h)
+    assert h.vm.recording_hotkey_for.is_none()
+    assert h.msgs[h.msgs.len() - 1] == .CancelRecordingHotkey
+}
+
+// ---------------------------------------------------------------------------
+// 3. Editor Timeline & Post-Recording Editor tests
+// ---------------------------------------------------------------------------
+
+priv struct TimelineHarness {
+    props: EditorTimelineProps
+    msgs: Vec<EditorTimelineMsg> = []
+    errors: u64 = 0u64
+}
+
+priv fn draw_timeline_h(h: TimelineHarness, mut v: ui.View<EditorTimelineMsg>) {
+    draw_editor_timeline(h.props, mut v) { m => m }
+}
+
+priv fn on_timeline_h(
+    mut h: TimelineHarness,
+    move msg: EditorTimelineMsg,
+    move cmds: ui.Cmds<EditorTimelineMsg>,
+) -> ui.Cmds<EditorTimelineMsg> {
+    h.msgs.push(msg)
+    match msg {
+        .ScrubTo(t_s) => { h.props.playhead_s = t_s }
+        .SelectClip(cid) => { h.props.selection = .Clip(cid) }
+        .RestoreClip(cid) => { let _ = h.props.edit.restore_clip(cid) }
+        .SelectZoom(zid) => { h.props.selection = .ZoomScene(zid) }
+        .OpenZoomPopover(zid) => {
+            h.props.selection = .ZoomScene(zid)
+            h.props.zoom_popover_open = true
+        }
+        .CloseZoomPopover => { h.props.zoom_popover_open = false }
+        .CreateZoomSpan { start_s, end_s } => {
+            let ok = try {
+                let zid = h.props.edit.add_zoom_scene(
+                    start_s,
+                    end_s,
+                    reel_core.UnitPoint2D.center(),
+                    reel_core.ZoomSettings.standard(),
+                )?
+                h.props.selection = .ZoomScene(zid)
+                true
+            } catch {
+                reel_core.ZoomEditError.DuplicateId
+                | reel_core.ZoomEditError.InvalidSpan
+                | reel_core.ZoomEditError.OverlapsExistingScene
+                | reel_core.ZoomEditError.SceneNotFound => false
+            }
+            if !ok { h.errors += 1u64 }
+        }
+        .SetZoomSpeed(sp) => {
+            if h.props.selection is .ZoomScene(zid) {
+                if h.props.edit.zoom_scene(zid) is .Some(sc) {
+                    let ok = try {
+                        h.props.edit.set_zoom_settings(
+                            zid,
+                            reel_core.ZoomSettings.new(sc.scale, sp),
+                        )?
+                        true
+                    } catch {
+                        reel_core.ZoomEditError.DuplicateId
+                        | reel_core.ZoomEditError.InvalidSpan
+                        | reel_core.ZoomEditError.OverlapsExistingScene
+                        | reel_core.ZoomEditError.SceneNotFound => false
+                    }
+                    if !ok { h.errors += 1u64 }
+                }
+            }
+        }
+        .DeleteZoomScene(zid) => {
+            let _ = h.props.edit.remove_zoom_scene(zid)
+            h.props.selection = .None
+            h.props.zoom_popover_open = false
+        }
+        _ => {}
+    }
+    cmds
+}
+
+priv fn make_edited_timeline() -> Option<reel_core.TimelineEdit> {
+    let .Some(edit) = reel_core.TimelineEdit.new(36.0) else {
+        return .None
+    }
+    let .Some(mid_id) = edit.split_clip(10.0) else {
+        return .None
+    }
+    let _ = edit.split_clip(20.0)
+    let _ = edit.delete_clip(mid_id)
+    let added = try {
+        let _ = edit.add_zoom_scene(
+            2.0,
+            7.0,
+            reel_core.UnitPoint2D.clamped(0.35, 0.65),
+            reel_core.ZoomSettings.standard(),
+        )?
+        true
+    } catch {
+        reel_core.ZoomEditError.DuplicateId
+        | reel_core.ZoomEditError.InvalidSpan
+        | reel_core.ZoomEditError.OverlapsExistingScene
+        | reel_core.ZoomEditError.SceneNotFound => false
+    }
+    if !added {
+        return .None
+    }
+    .Some(edit)
+}
+
+test "editor timeline renders compressed deleted clip, restores on click, creates zoom on drag, and edits zoom popover" {
+    let win = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<EditorTimelineMsg>(512, 880.0, 380.0)
+    let .Some(edit) = make_edited_timeline() else {
+        assert false
+        return
+    }
+    let deleted_id = edit.deleted_clips()[0].id
+    let zoom_id = edit.zoom_scenes[0].id
+
+    let h = TimelineHarness {
+        props: EditorTimelineProps {
+            edit: edit
+            playhead_s: 4.0
+            viewport_w: 800.0
+        }
+    }
+
+    scr_step(mut scene, h, mut win, draw_timeline_h)
+    assert scr_a11y_has_label(scene, "Timeline ruler and playhead")
+    assert scr_a11y_has_label(scene, "Filmstrip timeline track")
+    assert scr_a11y_has_label(scene, "Zoom lane — drag empty space to add a zoom scene")
+    assert scr_a11y_has_label(scene, "Restore clip 2")
+    assert scr_a11y_has_label(scene, "Zoom 1 · 150%")
+
+    // Click Restore clip chip -> restores deleted clip
+    let restore_id = ui.key("timeline-deck")
+        .child("timeline-a11y-row")
+        .child("clip-chip-${deleted_id}")
+    let .Some(restore_r) = scene.rect_of(restore_id) else {
+        assert false
+        return
+    }
+    scr_click_rect(mut scene, mut h, restore_r, draw_timeline_h, on_timeline_h)
+    assert h.props.edit.deleted_clips().is_empty()
+
+    // Drag across empty space in zoom lane (around 24s..30s -> x ~ 530..670) -> creates 2nd zoom scene
+    scr_step(mut scene, h, mut win, draw_timeline_h)
+    let zlane_id = ui.key("timeline-deck")
+        .child("timeline-scroll")
+        .child("timeline-lanes")
+        .child("timeline-zoom-canvas")
+    let .Some(zlane_r) = scene.rect_of(zlane_id) else {
+        assert false
+        return
+    }
+    scr_drag_points(
+        mut scene,
+        mut h,
+        zlane_r.x + zlane_r.w * 0.65,
+        zlane_r.y + zlane_r.h * 0.5,
+        zlane_r.x + zlane_r.w * 0.85,
+        zlane_r.y + zlane_r.h * 0.5,
+        draw_timeline_h,
+        on_timeline_h,
+    )
+    assert h.props.edit.zoom_scenes.len() == 2u64
+
+    // Select zoom 1 via chip, then click again to open Zoom Settings popover
+    scr_step(mut scene, h, mut win, draw_timeline_h)
+    let zchip_id = ui.key("timeline-deck")
+        .child("timeline-a11y-row")
+        .child("zoom-chip-${zoom_id}")
+    let .Some(zchip_r) = scene.rect_of(zchip_id) else {
+        assert false
+        return
+    }
+    scr_click_rect(mut scene, mut h, zchip_r, draw_timeline_h, on_timeline_h)
+    assert h.props.selection == .ZoomScene(zoom_id)
+
+    scr_step(mut scene, h, mut win, draw_timeline_h)
+    let .Some(zchip_r2) = scene.rect_of(zchip_id) else {
+        assert false
+        return
+    }
+    scr_click_rect(mut scene, mut h, zchip_r2, draw_timeline_h, on_timeline_h)
+    assert h.props.zoom_popover_open
+
+    // Verify popover controls (Fast/Normal/Slow speed & Delete Zoom)
+    scr_step(mut scene, h, mut win, draw_timeline_h)
+    assert scr_a11y_has_label(scene, "Zoom magnification")
+    assert scr_a11y_has_label(scene, "Fast")
+    assert scr_a11y_has_label(scene, "Delete Zoom")
+
+    let fast_id = ui.key("timeline-deck")
+        .child("zoom-settings-popover")
+        .child("zpop-speed-row")
+        .child("zpop-speed-tabs")
+        .child("seg_0")
+    let .Some(fast_r) = scene.rect_of(fast_id) else {
+        assert false
+        return
+    }
+    scr_click_rect(mut scene, mut h, fast_r, draw_timeline_h, on_timeline_h)
+    assert h.props.edit.zoom_scene(zoom_id).map({ move s => s.speed }) == .Some(.Fast)
+
+    // Drag ruler canvas -> scrubs playhead
+    let ruler_id = ui.key("timeline-deck")
+        .child("timeline-scroll")
+        .child("timeline-lanes")
+        .child("timeline-ruler-wrap")
+        .child("ruler-canvas")
+    let .Some(ruler_r) = scene.rect_of(ruler_id) else {
+        assert false
+        return
+    }
+    scr_drag_points(
+        mut scene,
+        mut h,
+        ruler_r.x + ruler_r.w * 0.25,
+        ruler_r.y + ruler_r.h * 0.5,
+        ruler_r.x + ruler_r.w * 0.50,
+        ruler_r.y + ruler_r.h * 0.5,
+        draw_timeline_h,
+        on_timeline_h,
+    )
+    assert h.props.playhead_s > 15.0 && h.props.playhead_s < 21.0
+    assert h.errors == 0u64
+}
+
+priv struct EditorHarness {
+    vm: EditorViewModel
+    msgs: Vec<EditorMsg> = []
+    errors: u64 = 0u64
+}
+
+priv fn draw_editor_h(h: EditorHarness, mut v: ui.View<EditorMsg>) {
+    draw_editor(h.vm, mut v)
+}
+
+priv fn on_editor_h(
+    mut h: EditorHarness,
+    move msg: EditorMsg,
+    move cmds: ui.Cmds<EditorMsg>,
+) -> ui.Cmds<EditorMsg> {
+    h.msgs.push(msg.clone())
+    match msg {
+        .TogglePopover(pop) => {
+            h.vm.open_popover = if h.vm.open_popover == pop { .None } else { pop }
+        }
+        .DismissOverlay => {
+            h.vm.open_popover = .None
+            h.vm.selection = .None
+        }
+        .RequestMoveToTrash => {
+            h.vm.open_popover = .None
+            h.vm.active_modal = .ConfirmTrash
+        }
+        .DismissModal => { h.vm.active_modal = .None }
+        .TogglePlayPause => { let _ = h.vm.shuttle.toggle_space() }
+        .ShuttleReverse => { let _ = h.vm.shuttle.press_j() }
+        .ShuttlePause => { let _ = h.vm.shuttle.press_k() }
+        .ShuttleForward => { let _ = h.vm.shuttle.press_l() }
+        .CancelExport => { let _ = h.vm.export_state.request_cancel() }
+        .NudgeZoomFocalPoint { id, dir } => {
+            if h.vm.edit.zoom_scene(id) is .Some(sc) {
+                let next_pt = reel_core.zoom_nudge_focal_point(
+                    sc.focal_point(),
+                    dir,
+                    reel_core.ZOOM_NUDGE_STEP,
+                )
+                let ok = try {
+                    h.vm.edit.set_zoom_focal_point(id, next_pt)?
+                    true
+                } catch {
+                    reel_core.ZoomEditError.DuplicateId
+                    | reel_core.ZoomEditError.InvalidSpan
+                    | reel_core.ZoomEditError.OverlapsExistingScene
+                    | reel_core.ZoomEditError.SceneNotFound => false
+                }
+                if !ok { h.errors += 1u64 }
+            }
+        }
+        .SetZoomFocalPoint { id, x, y } => {
+            let ok = try {
+                h.vm.edit.set_zoom_focal_point(id, reel_core.UnitPoint2D.clamped(x, y))?
+                true
+            } catch {
+                reel_core.ZoomEditError.DuplicateId
+                | reel_core.ZoomEditError.InvalidSpan
+                | reel_core.ZoomEditError.OverlapsExistingScene
+                | reel_core.ZoomEditError.SceneNotFound => false
+            }
+            if !ok { h.errors += 1u64 }
+        }
+        _ => {}
+    }
+    cmds
+}
+
+test "editor header popovers, GIF >25s warning, export progress Cancel, and Trash modal" {
+    let win = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<EditorMsg>(512, EDITOR_WINDOW_W, EDITOR_WINDOW_H)
+    let .Some(edit) = make_edited_timeline() else {
+        assert false
+        return
+    }
+    let vm = EditorViewModel.from_edit("Greendale tour.mp4", edit)
+    vm.playhead_s = 20.0
+    vm.recents = [
+        EditorRecentItem { path: "/tmp/greendale.mp4", name: "Greendale tour.mp4", active: true }
+        EditorRecentItem { path: "/tmp/studyroom.mp4", name: "Study Room F demo.mp4", active: false }
+    ]
+    let h = EditorHarness { vm: vm }
+
+    scr_step(mut scene, h, mut win, draw_editor_h)
+    assert scr_a11y_has_label(scene, "Edits saved in Reel")
+    // Edited duration is 26.0s (36s minus 10s deleted clip); source 20s maps to 10.0s edited time!
+    assert h.vm.edited_clock_text() == "0:10.0 / 0:26.0"
+
+    // Open Export popover -> verify >25s amber warning badge appears for 26s edited video
+    let export_btn = ui.key("editor-root")
+        .child("editor-layout")
+        .child("editor-header")
+        .child("btn-export")
+    let .Some(exp_r) = scene.rect_of(export_btn) else {
+        assert false
+        return
+    }
+    scr_click_rect(mut scene, mut h, exp_r, draw_editor_h, on_editor_h)
+    assert h.vm.open_popover == .Export
+
+    scr_step(mut scene, h, mut win, draw_editor_h)
+    assert scr_a11y_has_label(scene, "Edited Video...")
+    assert scr_a11y_has_label(scene, "Smaller Copy (1080p)...")
+    assert scr_a11y_has_label(scene, "Smaller Copy (720p)...")
+    assert scr_a11y_has_label(scene, "Animated GIF...")
+    assert scr_a11y_has_label(scene, ">25s")
+
+    // Open Recents popover from filename button
+    h.vm.open_popover = .None
+    scene.invalidate()
+    scr_step(mut scene, h, mut win, draw_editor_h)
+    let fn_btn = ui.key("editor-root")
+        .child("editor-layout")
+        .child("editor-header")
+        .child("btn-filename")
+    let .Some(fn_r) = scene.rect_of(fn_btn) else {
+        assert false
+        return
+    }
+    scr_click_rect(mut scene, mut h, fn_r, draw_editor_h, on_editor_h)
+    assert h.vm.open_popover == .Recents
+    scr_step(mut scene, h, mut win, draw_editor_h)
+    assert scr_a11y_has_label(scene, "Study Room F demo.mp4")
+
+    // Open Record Again split popover from footer
+    h.vm.open_popover = .RecordAgain
+    scene.invalidate()
+    scr_step(mut scene, h, mut win, draw_editor_h)
+    assert scr_a11y_has_label(scene, "Repeat Target")
+    assert scr_a11y_has_label(scene, "Change Target...")
+    assert scr_a11y_has_label(scene, "Discard & Record Again")
+
+    // Open Trash confirmation modal and dismiss via Escape
+    h.vm.open_popover = .None
+    h.vm.active_modal = .ConfirmTrash
+    scene.invalidate()
+    scr_step(mut scene, h, mut win, draw_editor_h)
+    assert scr_a11y_has_label(scene, "Move recording to Trash?")
+    scene.input_with(mut h, .Key { key: .Escape }, draw_editor_h, on_editor_h)
+    assert h.vm.active_modal == .None
+
+    // In-flight export shows progress bar + Cancel, and Escape cancels export
+    let _ = h.vm.export_state.start(.ExportFile, .None)
+    h.vm.export_state.report_progress(0.45)
+    scene.invalidate()
+    scr_step(mut scene, h, mut win, draw_editor_h)
+    assert scr_a11y_has_label(scene, "Export progress 45%")
+    scene.input_with(mut h, .Key { key: .Escape }, draw_editor_h, on_editor_h)
+    assert h.vm.export_state.status == .Cancelling
+}
+
+test "editor zoom focus overlay drag + accessible nudges, J/K/L shuttle, and keyboard shortcuts" {
+    let win = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<EditorMsg>(512, EDITOR_WINDOW_W, EDITOR_WINDOW_H)
+    let .Some(edit) = make_edited_timeline() else {
+        assert false
+        return
+    }
+    let zid = edit.zoom_scenes[0].id
+    let vm = EditorViewModel.from_edit("Greendale tour.mp4", edit)
+    vm.selection = .ZoomScene(zid)
+    vm.can_undo = true
+    vm.undo_label = .Some("Add Zoom")
+    vm.can_redo = true
+    vm.redo_label = .Some("Delete Clip")
+    let h = EditorHarness { vm: vm }
+
+    scr_step(mut scene, h, mut win, draw_editor_h)
+    assert scr_a11y_has_label(scene, "Zoom focal point editor")
+    assert scr_a11y_has_label(scene, "Move focal point left")
+    assert scr_a11y_has_label(scene, "Move focal point up")
+    assert scr_a11y_has_label(scene, "Move focal point down")
+    assert scr_a11y_has_label(scene, "Move focal point right")
+
+    // Click accessible right nudge button -> focal x increases by 0.05
+    let before_x = h.vm.edit.zoom_scene(zid).map({ move s => s.focus_x }) ?? 0.0
+    let nudge_r_id = ui.key("editor-root")
+        .child("editor-layout")
+        .child("editor-stage")
+        .child("video-frame-box")
+        .child("zoom-nudge-wrap")
+        .child("zoom-nudge-bar")
+        .child("nudge-right")
+    let .Some(nr) = scene.rect_of(nudge_r_id) else {
+        assert false
+        return
+    }
+    scr_click_rect(mut scene, mut h, nr, draw_editor_h, on_editor_h)
+    let after_x = h.vm.edit.zoom_scene(zid).map({ move s => s.focus_x }) ?? 0.0
+    assert after_x > before_x + 0.04
+
+    // Drag focal point directly on the video focus canvas -> updates normalized coordinates
+    let focus_canvas_id = ui.key("editor-root")
+        .child("editor-layout")
+        .child("editor-stage")
+        .child("video-frame-box")
+        .child("zoom-focus-canvas")
+    let .Some(fc_r) = scene.rect_of(focus_canvas_id) else {
+        assert false
+        return
+    }
+    scr_drag_points(
+        mut scene,
+        mut h,
+        fc_r.x + fc_r.w * 0.20,
+        fc_r.y + fc_r.h * 0.25,
+        fc_r.x + fc_r.w * 0.75,
+        fc_r.y + fc_r.h * 0.25,
+        draw_editor_h,
+        on_editor_h,
+    )
+    let dragged_x = h.vm.edit.zoom_scene(zid).map({ move s => s.focus_x }) ?? 0.0
+    assert dragged_x > 0.70 && h.errors == 0u64
+
+    // Keyboard shortcuts: Space, J, L, K, Left, Right, I, O, ⌘B, Delete, Z, ⌘Z, ⇧⌘Z, Home, End
+    let cmd = ui.Mods { cmd: true }
+    let cmd_shift = ui.Mods { cmd: true, shift: true }
+
+    scene.input_with(mut h, .Key { key: .Space }, draw_editor_h, on_editor_h)
+    assert h.vm.shuttle.rate == 1i64
+    scene.input_with(mut h, .Key { key: .Char { ch: 108u32 } }, draw_editor_h, on_editor_h)
+    assert h.vm.shuttle.rate == 2i64
+
+    // Re-render to verify shuttle pill ("2×") appears when rate != 0/1
+    scr_step(mut scene, h, mut win, draw_editor_h)
+    assert scr_a11y_has_label(scene, "2×")
+
+    scene.input_with(mut h, .Key { key: .Char { ch: 107u32 } }, draw_editor_h, on_editor_h)
+    assert h.vm.shuttle.rate == 0i64
+    scene.input_with(mut h, .Key { key: .Char { ch: 106u32 } }, draw_editor_h, on_editor_h)
+    assert h.vm.shuttle.rate == -1i64
+
+    scene.input_with(mut h, .Key { key: .Left }, draw_editor_h, on_editor_h)
+    assert h.msgs[h.msgs.len() - 1] == .StepFrame(-1)
+    scene.input_with(mut h, .Key { key: .Right }, draw_editor_h, on_editor_h)
+    assert h.msgs[h.msgs.len() - 1] == .StepFrame(1)
+    scene.input_with(mut h, .Key { key: .Char { ch: 105u32 } }, draw_editor_h, on_editor_h)
+    assert h.msgs[h.msgs.len() - 1] == .TrimInToPlayhead
+    scene.input_with(mut h, .Key { key: .Char { ch: 111u32 } }, draw_editor_h, on_editor_h)
+    assert h.msgs[h.msgs.len() - 1] == .TrimOutToPlayhead
+    scene.input_with(mut h, .Key { key: .Char { ch: 98u32 }, mods: cmd }, draw_editor_h, on_editor_h)
+    assert h.msgs[h.msgs.len() - 1] == .SplitAtPlayhead
+    scene.input_with(mut h, .Key { key: .Delete }, draw_editor_h, on_editor_h)
+    assert h.msgs[h.msgs.len() - 1] == .DeleteSelection
+    scene.input_with(mut h, .Key { key: .Char { ch: 122u32 } }, draw_editor_h, on_editor_h)
+    assert h.msgs[h.msgs.len() - 1] == .AddZoomAtPlayhead
+    scene.input_with(mut h, .Key { key: .Char { ch: 122u32 }, mods: cmd }, draw_editor_h, on_editor_h)
+    assert h.msgs[h.msgs.len() - 1] == .Undo
+    scene.input_with(mut h, .Key { key: .Char { ch: 122u32 }, mods: cmd_shift }, draw_editor_h, on_editor_h)
+    assert h.msgs[h.msgs.len() - 1] == .Redo
+    scene.input_with(mut h, .Key { key: .Home }, draw_editor_h, on_editor_h)
+    assert h.msgs[h.msgs.len() - 1] == .SeekHome
+    scene.input_with(mut h, .Key { key: .End }, draw_editor_h, on_editor_h)
+    assert h.msgs[h.msgs.len() - 1] == .SeekEnd
+}
+
+test "high contrast and reduced motion render cleanly across picker, settings, and editor" {
+    let prefs = ThemePrefs { high_contrast: true, reduced_motion: true }
+    let _shell = ui.FakeShell {}
+
+    let win1 = ui.Window.headless(.Dark)
+    let p_scene = ui.Scene.open<PickerMsg>(512, PICKER_WINDOW_W, PICKER_WINDOW_H)
+    let p_h = PickerHarness { vm: PickerViewModel { theme: prefs, ..sample_picker_vm() } }
+    scr_step(mut p_scene, p_h, mut win1, draw_picker_h)
+    assert p_scene.node_count() > 15 && p_scene.a11y_count() > 0
+
+    let win2 = ui.Window.headless(.Dark)
+    let s_scene = ui.Scene.open<SettingsMsg>(512, SETTINGS_WINDOW_W, SETTINGS_WINDOW_H)
+    let s_vm = SettingsViewModel.defaults()
+    s_vm.theme = prefs
+    let s_h = SettingsHarness { vm: s_vm }
+    scr_step(mut s_scene, s_h, mut win2, draw_settings_h)
+    assert s_scene.node_count() > 15 && s_scene.a11y_count() > 0
+
+    let win3 = ui.Window.headless(.Dark)
+    let e_scene = ui.Scene.open<EditorMsg>(512, EDITOR_WINDOW_W, EDITOR_WINDOW_H)
+    let .Some(e_edit) = make_edited_timeline() else {
+        assert false
+        return
+    }
+    let e_vm = EditorViewModel.from_edit("Greendale tour.mp4", e_edit)
+    e_vm.theme = prefs
+    let e_h = EditorHarness { vm: e_vm }
+    scr_step(mut e_scene, e_h, mut win3, draw_editor_h)
+    assert e_scene.node_count() > 25 && e_scene.a11y_count() > 0
+}

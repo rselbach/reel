@@ -1,0 +1,977 @@
+namespace reel_ui
+
+/// Preferred dimensions for the Post-Recording Editor window.
+pub const EDITOR_WINDOW_W: f32 = 1040.0
+pub const EDITOR_WINDOW_H: f32 = 760.0
+
+/// Active popover menu in the Post-Recording Editor.
+@derive(Copy, Eq)
+pub enum EditorPopover {
+    None
+    Recents
+    Export
+    More
+    RecordAgain
+    ZoomSettings
+}
+
+/// Active confirmation modal in the Post-Recording Editor.
+@derive(Copy, Eq)
+pub enum EditorModal {
+    None
+    ConfirmTrash
+    ConfirmRevert
+    ConfirmCloseDuringExport
+}
+
+/// Entry shown in the Recents popover opened from the filename button.
+pub struct EditorRecentItem {
+    pub path: str
+    pub name: str
+    pub active: bool = false
+}
+
+/// Flat view model for the Post-Recording Preview & Editor window.
+pub struct EditorViewModel {
+    pub filename: str = "Greendale tour.mp4"
+    pub recents: Vec<EditorRecentItem> = []
+    pub edit: reel_core.TimelineEdit
+    pub playhead_s: f64 = 0.0
+    pub fps: f64 = 30.0
+    pub source_w: u64 = 1920u64
+    pub source_h: u64 = 1080u64
+    pub shuttle: reel_core.ShuttleState = reel_core.ShuttleState { rate: 0i64 }
+    pub selection: reel_core.TimelineSelection = .None
+    pub magnification: f64 = 1.0
+    pub volume: f32 = 0.75
+    pub muted: bool = false
+    pub video_frame: ui.ImageId = ui.ImageId.none()
+    pub video_stage_w: f32 = 608.0
+    pub video_stage_h: f32 = 342.0
+    pub timeline_viewport_w: f32 = 820.0
+    pub clip_thumbs: Vec<TimelineThumbItem> = []
+    pub can_undo: bool = false
+    pub undo_label: Option<str> = .None
+    pub can_redo: bool = false
+    pub redo_label: Option<str> = .None
+    pub open_popover: EditorPopover = .None
+    pub active_modal: EditorModal = .None
+    pub export_state: reel_core.ExportProgressState
+    pub saved_export_name: Option<str> = .None
+    pub last_target_label: str = "Greendale Alpine Club"
+    pub toast_message: Option<str> = .None
+    pub toast_tone: Tone = .Neutral
+    pub draft_zoom_start_s: Option<f64> = .None
+    pub draft_zoom_end_s: Option<f64> = .None
+    pub theme: ThemePrefs = ThemePrefs {}
+}
+
+/// User intents emitted by the Post-Recording Editor.
+@derive(Eq)
+pub enum EditorMsg {
+    TogglePopover(EditorPopover)
+    DismissOverlay
+    OpenRecent(str)
+    OpenRecordingsFolder
+    ClearRecents
+    CopyVideo
+    CopyAsGif
+    Share
+    Export(reel_core.ExportPreset)
+    CancelExport
+    ShowExportInFinder
+    RevealOriginal
+    RequestMoveToTrash
+    ConfirmMoveToTrash
+    RequestRevertAll
+    ConfirmRevertAll
+    ConfirmCloseAndCancelExport
+    DismissModal
+    // Transport & playback
+    TogglePlayPause
+    ShuttleReverse
+    ShuttlePause
+    ShuttleForward
+    SkipSeconds(i32)
+    StepFrame(i32)
+    SeekHome
+    SeekEnd
+    ToggleMute
+    SetVolume(f32)
+    // Edit tools
+    SplitAtPlayhead
+    DeleteSelection
+    RestoreSelectedClip
+    AddZoomAtPlayhead
+    CleanOverlappingZooms
+    Undo
+    Redo
+    TrimInToPlayhead
+    TrimOutToPlayhead
+    SetTimelineZoom(f32)
+    StepTimelineZoom(i32)
+    ResetTimelineZoom
+    // Zoom focus overlay
+    SetZoomFocalPoint {
+        id: u64
+        x: f64
+        y: f64
+    }
+    NudgeZoomFocalPoint {
+        id: u64
+        dir: reel_core.ZoomNudgeDirection
+    }
+    // Timeline deck delegation
+    Timeline(EditorTimelineMsg)
+    // Footer
+    NewRecording
+    RecordAgainRepeat
+    RecordAgainChangeTarget
+    DiscardAndRecordAgain
+    OpenSettings
+    Done
+    DismissToast
+}
+
+/// Constructs an editor view model from an existing `TimelineEdit`.
+pub fn EditorViewModel.from_edit(filename: str, edit: reel_core.TimelineEdit) -> EditorViewModel {
+    EditorViewModel {
+        filename: filename.clone()
+        edit: edit.clone()
+        export_state: reel_core.ExportProgressState.idle()
+    }
+}
+
+/// Constructs an editor view model for a recording of `duration_s` seconds.
+pub fn EditorViewModel.new(filename: str, duration_s: f64) -> Option<EditorViewModel> {
+    let .Some(edit) = reel_core.TimelineEdit.new(duration_s) else {
+        return .None
+    }
+    .Some(EditorViewModel.from_edit(filename, edit))
+}
+
+/// Formatted edited playback clock string (e.g. `"0:12.4 / 0:36.0"`).
+pub fn EditorViewModel.edited_clock_text(vm: EditorViewModel) -> str {
+    let cur = vm.edit.clamped_edited_time_for_source_time(vm.playhead_s)
+    let total = vm.edit.edited_duration_s()
+    let now_s = reel_core.format_timeline_time(cur, false)
+    let tot_s = reel_core.format_timeline_time(total, false)
+    "${now_s} / ${tot_s}"
+}
+
+priv fn draw_menu_item(
+    mut v: ui.View<EditorMsg>,
+    key: str,
+    title: str,
+    subtitle: str,
+    destructive: bool,
+    t: Theme,
+    move msg: EditorMsg,
+) {
+    let btn_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(if destructive { t.danger_hover } else { t.ghost_hover })
+        pressed_bg: .Some(t.ghost_pressed)
+        color: .Some(if destructive { t.danger } else { t.ink })
+        radius: RADIUS_MD
+        pad: ui.Insets.xy(SPACE_3, SPACE_2)
+        ..ui.Style.plain()
+    })
+    let title_st = v.style(ui.Style.plain()
+        .with_color(if destructive { t.danger } else { t.ink })
+        .with_font(t.font_control()))
+    let sub_st = v.style(t.text_caption())
+
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: btn_st }) { mut v =>
+        v.text("title", title, title_st)
+        if !subtitle.is_empty() {
+            v.text("sub", subtitle, sub_st)
+        }
+    }
+    v.on_click(move msg)
+    v.describe_label(title)
+}
+
+priv fn draw_video_stage(vm: EditorViewModel, mut v: ui.View<EditorMsg>, t: Theme) {
+    let stage_bg_st = v.style(ui.Style {
+        bg: .Some(t.deep)
+        pad: ui.Insets.xy(SPACE_4, SPACE_2)
+        ..ui.Style.plain()
+    })
+    let frame_w = std.num.max(vm.video_stage_w, 320.0)
+    let frame_h = std.num.max(vm.video_stage_h, 180.0)
+    let frame_wrap_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x15161au32, 1.0))
+        radius: RADIUS_MD
+        border_w: t.border_w
+        border: .Some(t.border_subtle)
+        clip_children: true
+        shadow_blur: 24.0
+        shadow_dy: 8.0
+        shadow_alpha: 0.45
+        ..ui.Style.plain()
+    })
+
+    let selected_zoom: Option<reel_core.ZoomScene> = match vm.selection {
+        .ZoomScene(zid) => vm.edit.zoom_scene(zid)
+        _ => .None
+    }
+
+    let deep_bg = ui.Color.from_rgb(0x15161au32, 1.0)
+    let grid_ink = ui.Color.srgb(255u8, 255u8, 255u8, 0.06)
+    let dim_ink = t.dim
+    let lav = t.lavender
+    let coral = t.coral
+    let white = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    let scrim = ui.Color.from_rgb(0x0b0c12u32, 0.56)
+
+    v.col(
+        "editor-stage",
+        ui.Box {
+            w: .Fill
+            h: .Fill
+            align: .Center
+            justify: .Center
+            gap: SPACE_2
+            style: stage_bg_st
+        },
+    ) { mut v =>
+        v.stack(
+            "video-frame-box",
+            ui.Box {
+                w: .Fixed { pt: frame_w }
+                h: .Fixed { pt: frame_h }
+                align: .Center
+                justify: .Center
+                style: frame_wrap_st
+            },
+        ) { mut v =>
+            // 1. Live decoded frame or placeholder canvas
+            if !vm.video_frame.is_none() {
+                v.image("video-frame", ui.Size.new(frame_w, frame_h), vm.video_frame)
+                v.describe_image("Recording preview frame")
+            } else {
+                v.canvas_static("video-placeholder", ui.Size.new(frame_w, frame_h)) { mut c =>
+                    canvas_fill_rect(mut c, 0.0, 0.0, frame_w, frame_h, deep_bg)
+                    let gst = ui.canvas.StrokeStyle {
+                        width: 1.0
+                        ink: grid_ink
+                        ..ui.canvas.StrokeStyle.plain(grid_ink)
+                    }
+                    c.line(ui.canvas.Pt.new(frame_w / 3.0, 0.0), ui.canvas.Pt.new(frame_w / 3.0, frame_h), gst)
+                    c.line(ui.canvas.Pt.new(frame_w * 2.0 / 3.0, 0.0), ui.canvas.Pt.new(frame_w * 2.0 / 3.0, frame_h), gst)
+                    c.line(ui.canvas.Pt.new(0.0, frame_h / 3.0), ui.canvas.Pt.new(frame_w, frame_h / 3.0), gst)
+                    c.line(ui.canvas.Pt.new(0.0, frame_h * 2.0 / 3.0), ui.canvas.Pt.new(frame_w, frame_h * 2.0 / 3.0), gst)
+                    // Minimal play emblem in center
+                    let cx = frame_w * 0.5
+                    let cy = frame_h * 0.5
+                    canvas_fill_circle(mut c, cx, cy, 28.0, 24u32, dim_ink.with_alpha(0.18))
+                    c.tri_solid(
+                        ui.canvas.Pt.new(cx - 8.0, cy - 12.0),
+                        ui.canvas.Pt.new(cx + 14.0, cy),
+                        ui.canvas.Pt.new(cx - 8.0, cy + 12.0),
+                        dim_ink.with_alpha(0.65),
+                        0u32,
+                    )
+                }
+                v.describe_image("Video preview placeholder")
+            }
+
+            // 2. Interactive zoom focus overlay (when a zoom scene is selected) OR click-to-toggle play
+            if selected_zoom is .Some(scene) {
+                let sw = vm.source_w.to_f64()
+                let sh = vm.source_h.to_f64()
+                let content_rect = reel_core.ZoomFocusRect {
+                    x: 0.0
+                    y: 0.0
+                    width: frame_w.to_f64()
+                    height: frame_h.to_f64()
+                }
+                let focal = scene.focal_point()
+                let crop_opt = reel_core.zoom_crop_rect(sw, sh, focal, scene.scale)
+                let disp_crop_opt: Option<reel_core.ZoomFocusRect> = match crop_opt {
+                    .Some(cr) => reel_core.zoom_displayed_crop_rect(cr, sw, sh, content_rect)
+                    .None => .None
+                }
+                let reticle_x = (focal.x * frame_w.to_f64()).to_f32()
+                let reticle_y = ((1.0 - focal.y) * frame_h.to_f64()).to_f32()
+                let zid = scene.id
+
+                v.canvas_static("zoom-focus-canvas", ui.Size.new(frame_w, frame_h)) { mut c =>
+                    if disp_crop_opt is .Some(dc) {
+                        let cx = dc.x.to_f32()
+                        let cy = dc.y.to_f32()
+                        let cw = dc.width.to_f32()
+                        let ch = dc.height.to_f32()
+                        let x2 = cx + cw
+                        let y2 = cy + ch
+
+                        // Dim outer region around lavender crop box
+                        canvas_fill_rect(mut c, 0.0, 0.0, frame_w, cy, scrim)
+                        canvas_fill_rect(mut c, 0.0, y2, frame_w, frame_h - y2, scrim)
+                        canvas_fill_rect(mut c, 0.0, cy, cx, ch, scrim)
+                        canvas_fill_rect(mut c, x2, cy, frame_w - x2, ch, scrim)
+
+                        // Lavender crop rectangle border
+                        canvas_stroke_rect(mut c, cx, cy, cw, ch, 2.0, lav)
+                    }
+
+                    // Focal point reticle (outer white ring, lavender halo, coral center)
+                    canvas_fill_circle(mut c, reticle_x, reticle_y, 15.0, 20u32, lav.with_alpha(0.28))
+                    canvas_fill_circle(mut c, reticle_x, reticle_y, 11.0, 20u32, white)
+                    canvas_fill_circle(mut c, reticle_x, reticle_y, 8.5, 20u32, deep_bg)
+                    canvas_fill_circle(mut c, reticle_x, reticle_y, 5.0, 16u32, coral)
+                }
+                v.on_drag { ev =>
+                    if reel_core.zoom_focal_point_from_drag(
+                        ev.x.to_f64(),
+                        ev.y.to_f64(),
+                        content_rect,
+                    ) is .Some(pt) {
+                        .Some(EditorMsg.SetZoomFocalPoint { id: zid, x: pt.x, y: pt.y })
+                    } else {
+                        .None
+                    }
+                }
+                v.describe_label("Zoom focal point editor")
+
+                // Accessible directional nudge controls for keyboard / VoiceOver users
+                let nudge_bar_st = v.style(ui.Style {
+                    bg: .Some(t.hud_bg)
+                    border_w: t.border_w
+                    border: .Some(t.lavender_border)
+                    radius: RADIUS_PILL
+                    corners: ui.CornerShape.Capsule
+                    pad: ui.Insets.xy(SPACE_2, SPACE_1)
+                    overlay: true
+                    blocks_input: true
+                    ..ui.Style.plain()
+                })
+                let fx_pct = std.f64.round(focal.x * 100.0).to_u64()
+                let fy_pct = std.f64.round((1.0 - focal.y) * 100.0).to_u64()
+                v.row(
+                    "zoom-nudge-wrap",
+                    ui.Box {
+                        w: .Fill
+                        h: .Fill
+                        align: .End
+                        justify: .Center
+                        pad: ui.Insets.all(SPACE_2)
+                    },
+                ) { mut v =>
+                    v.row(
+                        "zoom-nudge-bar",
+                        ui.Box { w: .Hug, h: .Hug, gap: SPACE_1, align: .Center, style: nudge_bar_st },
+                    ) { mut v =>
+                        draw_badge(mut v, "zoom-focus-badge", "Focus ${fx_pct}%, ${fy_pct}%", .Lavender, t)
+                        draw_icon_button(mut v, "nudge-left", "←", "Move focal point left", false, t, .NudgeZoomFocalPoint { id: zid, dir: .Left })
+                        draw_icon_button(mut v, "nudge-up", "↑", "Move focal point up", false, t, .NudgeZoomFocalPoint { id: zid, dir: .Up })
+                        draw_icon_button(mut v, "nudge-down", "↓", "Move focal point down", false, t, .NudgeZoomFocalPoint { id: zid, dir: .Down })
+                        draw_icon_button(mut v, "nudge-right", "→", "Move focal point right", false, t, .NudgeZoomFocalPoint { id: zid, dir: .Right })
+                    }
+                }
+            } else {
+                // Click anywhere on video stage to toggle play/pause
+                v.rect("video-play-hit", ui.Box { w: .Fill, h: .Fill })
+                v.on_click(.TogglePlayPause)
+                v.describe_label(if vm.shuttle.is_playing() { "Pause preview" } else { "Play preview" })
+            }
+        }
+    }
+}
+
+priv fn draw_editor_popovers(vm: EditorViewModel, mut v: ui.View<EditorMsg>, t: Theme) {
+    if vm.open_popover == .None || vm.open_popover == .ZoomSettings {
+        return
+    }
+    let scrim_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(8u8, 9u8, 17u8, 0.25))
+        overlay: true
+        blocks_input: true
+        ..ui.Style.plain()
+    })
+    let pop_st = v.style(ui.Style {
+        pad: ui.Insets.all(SPACE_2)
+        overlay: true
+        blocks_input: true
+        ..t.elevated_style()
+    })
+
+    v.stack(
+        "editor-popover-layer",
+        ui.Box {
+            w: .Fill
+            h: .Fill
+            align: .Start
+            justify: .Center
+            pad: ui.Insets.xy(SPACE_5, 64.0)
+            style: scrim_st
+        },
+    ) { mut v =>
+        v.rect("popover-dismiss-bg", ui.Box { w: .Fill, h: .Fill })
+        v.on_click(.DismissOverlay)
+
+        match vm.open_popover {
+            .Recents => {
+                v.col("popover-recents", ui.Box { w: .Fixed { pt: 280.0 }, h: .Hug, gap: 2.0, style: pop_st }) { mut v =>
+                    if vm.recents.is_empty() {
+                        v.text("recents-empty", "No recent recordings", v.style(t.text_dim()))
+                    } else {
+                        for i in 0..vm.recents.len() {
+                            let rec = vm.recents[i]
+                            let label = if rec.active { "✓ ${rec.name}" } else { rec.name.clone() }
+                            draw_menu_item(
+                                mut v,
+                                "recent-${i}",
+                                label,
+                                "",
+                                false,
+                                t,
+                                .OpenRecent(rec.path.clone()),
+                            )
+                        }
+                    }
+                    draw_divider_h(mut v, "rec-div", t)
+                    draw_menu_item(mut v, "rec-folder", "Open Recordings Folder", "", false, t, .OpenRecordingsFolder)
+                    draw_menu_item(mut v, "rec-clear", "Clear Recent List", "Files stay on disk", false, t, .ClearRecents)
+                }
+            }
+            .Export => {
+                let gif_plan = reel_core.plan_gif_sampling(vm.edit, vm.source_w, vm.source_h)
+                let gif_warn: Option<str> = match gif_plan {
+                    .Some(p) => p.warning
+                    .None => .None
+                }
+                v.col("popover-export", ui.Box { w: .Fixed { pt: 300.0 }, h: .Hug, gap: 2.0, style: pop_st }) { mut v =>
+                    draw_menu_item(
+                        mut v,
+                        "exp-edited",
+                        "Edited Video...",
+                        "Full size · MP4",
+                        false,
+                        t,
+                        .Export(.EditedVideo),
+                    )
+                    draw_menu_item(
+                        mut v,
+                        "exp-1080p",
+                        "Smaller Copy (1080p)...",
+                        "Balanced size and sharpness",
+                        false,
+                        t,
+                        .Export(.Copy1080p),
+                    )
+                    draw_menu_item(
+                        mut v,
+                        "exp-720p",
+                        "Smaller Copy (720p)...",
+                        "For chat, issues, and pull requests",
+                        false,
+                        t,
+                        .Export(.Copy720p),
+                    )
+                    draw_divider_h(mut v, "exp-div", t)
+                    let gif_sub = gif_warn ?? "Silent loop · up to 800 px"
+                    draw_menu_item(
+                        mut v,
+                        "exp-gif",
+                        "Animated GIF...",
+                        gif_sub,
+                        false,
+                        t,
+                        .Export(.AnimatedGif),
+                    )
+                    if gif_warn is .Some(warn) {
+                        v.row("gif-warn-row", ui.Box { w: .Fill, h: .Hug, gap: SPACE_2, pad: ui.Insets.xy(SPACE_3, SPACE_1), align: .Center }) { mut v =>
+                            draw_badge(mut v, "gif-warn-badge", ">25s", .Amber, t)
+                            v.text("gif-warn-text", warn, v.style(t.text_amber()))
+                        }
+                    }
+                }
+            }
+            .More => {
+                let has_overlaps = !vm.edit.zoom_scenes_overlapping_deleted().is_empty()
+                v.col("popover-more", ui.Box { w: .Fixed { pt: 260.0 }, h: .Hug, gap: 2.0, style: pop_st }) { mut v =>
+                    draw_menu_item(mut v, "more-reveal", "Reveal Original in Finder", "", false, t, .RevealOriginal)
+                    draw_menu_item(mut v, "more-copy-gif", "Copy as GIF", "", false, t, .CopyAsGif)
+                    if has_overlaps {
+                        draw_menu_item(
+                            mut v,
+                            "more-clean-zooms",
+                            "Clean Overlapping Zooms",
+                            "Trim scenes across deleted clips",
+                            false,
+                            t,
+                            .CleanOverlappingZooms,
+                        )
+                    }
+                    if vm.edit.has_meaningful_changes() {
+                        draw_menu_item(mut v, "more-revert", "Revert to Original...", "", false, t, .RequestRevertAll)
+                    }
+                    draw_divider_h(mut v, "more-div", t)
+                    draw_menu_item(mut v, "more-trash", "Move to Trash...", "", true, t, .RequestMoveToTrash)
+                }
+            }
+            .RecordAgain => {
+                v.col("popover-again", ui.Box { w: .Fixed { pt: 270.0 }, h: .Hug, gap: 2.0, style: pop_st }) { mut v =>
+                    draw_menu_item(
+                        mut v,
+                        "again-repeat",
+                        "Repeat Target",
+                        vm.last_target_label,
+                        false,
+                        t,
+                        .RecordAgainRepeat,
+                    )
+                    draw_menu_item(
+                        mut v,
+                        "again-change",
+                        "Change Target...",
+                        "Open recording picker",
+                        false,
+                        t,
+                        .RecordAgainChangeTarget,
+                    )
+                    draw_divider_h(mut v, "again-div", t)
+                    draw_menu_item(
+                        mut v,
+                        "again-discard",
+                        "Discard & Record Again",
+                        "Move this take to Trash first",
+                        true,
+                        t,
+                        .DiscardAndRecordAgain,
+                    )
+                }
+            }
+            .None | .ZoomSettings => {}
+        }
+    }
+}
+
+/// Draws Reel's Post-Recording Preview & Editor window.
+pub fn draw_editor(vm: EditorViewModel, mut v: ui.View<EditorMsg>) {
+    let t = Theme.from_prefs(vm.theme)
+    let bg_st = v.style(t.window_bg())
+    let header_st = v.style(t.bar_style().with_pad_xy(SPACE_5, SPACE_2))
+    let transport_st = v.style(t.bar_style().with_pad_xy(SPACE_5, SPACE_2))
+    let tools_st = v.style(ui.Style {
+        bg: .Some(t.desk)
+        pad: ui.Insets.xy(SPACE_5, SPACE_2)
+        ..ui.Style.plain()
+    })
+    let footer_st = v.style(t.bar_style().with_pad_xy(SPACE_5, SPACE_2))
+    let clock_st = v.style(t.text_mono(13.0))
+    let dim_st = v.style(t.text_dim())
+    let danger_st = v.style(t.text_danger())
+
+    let has_edits = vm.edit.has_meaningful_changes()
+    let is_exporting = vm.export_state.is_in_flight()
+    let is_playing = vm.shuttle.is_playing()
+    let overlaps_count = vm.edit.zoom_scenes_overlapping_deleted().len()
+
+    let play_btn_st = v.style(ui.Style {
+        bg: .Some(t.ink)
+        hover_bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 1.0))
+        pressed_bg: .Some(t.ink_secondary)
+        color: .Some(t.deep)
+        radius: RADIUS_PILL
+        corners: ui.CornerShape.Circle
+        font: ui.Font { size_pt: 15.0, face: ui.FACE_BOLD, explicit_face: true, align: .Center }
+        text_align: .Some(ui.TextAlign.Center)
+        ..ui.Style.plain()
+    })
+
+    v.stack("editor-root", ui.Box { w: .Fill, h: .Fill, style: bg_st }) { mut v =>
+        // Keyboard shortcuts registered before child sliders so Left/Right step frames
+        let none_mods = ui.Mods {}
+        let cmd = ui.Mods { cmd: true }
+        let cmd_shift = ui.Mods { cmd: true, shift: true }
+
+        v.key(.Space, none_mods, .TogglePlayPause)
+        v.key(.Left, none_mods, .StepFrame(-1))
+        v.key(.Right, none_mods, .StepFrame(1))
+        v.key(.Char { ch: 106u32 }, none_mods, .ShuttleReverse) // j
+        v.key(.Char { ch: 107u32 }, none_mods, .ShuttlePause) // k
+        v.key(.Char { ch: 108u32 }, none_mods, .ShuttleForward) // l
+        v.key(.Char { ch: 105u32 }, none_mods, .TrimInToPlayhead) // i
+        v.key(.Char { ch: 111u32 }, none_mods, .TrimOutToPlayhead) // o
+        v.key(.Char { ch: 98u32 }, cmd, .SplitAtPlayhead) // ⌘B
+        v.key(.Delete, none_mods, .DeleteSelection)
+        v.key(.Backspace, none_mods, .DeleteSelection)
+        v.key(.Char { ch: 122u32 }, none_mods, .AddZoomAtPlayhead) // z
+        v.key(.Char { ch: 122u32 }, cmd, .Undo) // ⌘Z
+        v.key(.Char { ch: 122u32 }, cmd_shift, .Redo) // ⇧⌘Z
+        v.key(.Char { ch: 90u32 }, cmd_shift, .Redo) // ⇧⌘Z uppercase fallback
+        v.key(.Home, none_mods, .SeekHome)
+        v.key(.End, none_mods, .SeekEnd)
+
+        if is_exporting {
+            v.key(.Escape, none_mods, .CancelExport)
+        } else if vm.active_modal != .None {
+            v.key(.Escape, none_mods, .DismissModal)
+        } else {
+            v.key(.Escape, none_mods, .DismissOverlay)
+        }
+
+        v.col("editor-layout", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            // 1. Header toolbar
+            v.row(
+                "editor-header",
+                ui.Box { w: .Fill, h: .Fixed { pt: 60.0 }, gap: SPACE_2, align: .Center, style: header_st },
+            ) { mut v =>
+                draw_brand_lockup(mut v, "brand", t)
+                draw_divider_v(mut v, "head-sep", 20.0, t)
+
+                draw_ghost_button(
+                    mut v,
+                    "btn-filename",
+                    "${vm.filename} ▾",
+                    false,
+                    t,
+                    .TogglePopover(.Recents),
+                )
+                if has_edits {
+                    draw_badge(mut v, "edits-saved-badge", "Edits saved in Reel", .Lavender, t)
+                }
+
+                v.spacer("head-grow", .Fill, .Fixed { pt: 1.0 })
+
+                draw_ghost_button(mut v, "btn-copy", "Copy", is_exporting, t, .CopyVideo)
+                draw_ghost_button(mut v, "btn-share", "Share", is_exporting, t, .Share)
+                draw_primary_button(
+                    mut v,
+                    "btn-export",
+                    "Export ▾",
+                    is_exporting,
+                    t,
+                    .TogglePopover(.Export),
+                )
+                draw_icon_button(
+                    mut v,
+                    "btn-more",
+                    "⋯",
+                    "More actions",
+                    vm.open_popover == .More,
+                    t,
+                    .TogglePopover(.More),
+                )
+            }
+
+            // 2. Video preview stage + interactive zoom crop overlay
+            draw_video_stage(vm, mut v, t)
+
+            // 3. Transport bar (volume/mute | -5s, prev frame, Play/Pause, next frame, +5s, J/K/L pill | edited clock)
+            v.row(
+                "editor-transport",
+                ui.Box {
+                    w: .Fill
+                    h: .Fixed { pt: 58.0 }
+                    gap: SPACE_3
+                    align: .Center
+                    justify: .SpaceBetween
+                    style: transport_st
+                },
+            ) { mut v =>
+                // Left: Volume mute + slider
+                v.row("transport-volume", ui.Box { w: .Hug, h: .Hug, gap: SPACE_2, align: .Center }) { mut v =>
+                    let mute_glyph = if vm.muted || vm.volume <= 0.001 { "🔇" } else { "🔊" }
+                    let mute_lbl = if vm.muted || vm.volume <= 0.001 { "Unmute" } else { "Mute" }
+                    draw_icon_button(mut v, "btn-mute", mute_glyph, mute_lbl, vm.muted, t, .ToggleMute)
+                    draw_slider(
+                        mut v,
+                        "volume-slider",
+                        "Playback volume",
+                        if vm.muted { 0.0 } else { vm.volume },
+                        0.0,
+                        1.0,
+                        96.0,
+                        t,
+                    ) { val =>
+                        EditorMsg.SetVolume(val)
+                    }
+                }
+
+                // Center: Transport buttons + J/K/L shuttle badge
+                v.row("transport-center", ui.Box { w: .Hug, h: .Hug, gap: SPACE_2, align: .Center }) { mut v =>
+                    draw_soft_button(mut v, "btn-back-5", "-5s", false, t, .SkipSeconds(-5))
+                    draw_icon_button(mut v, "btn-prev-frame", "‹|", "Previous frame", false, t, .StepFrame(-1))
+
+                    let play_glyph = if is_playing { "❚❚" } else { "▶" }
+                    let play_lbl = if is_playing { "Pause" } else { "Play" }
+                    v.button_box(
+                        "btn-play-pause",
+                        play_glyph,
+                        .Fixed { pt: HERO_H },
+                        .Fixed { pt: HERO_H },
+                        play_btn_st,
+                        .TogglePlayPause,
+                    )
+                    v.describe_label(play_lbl)
+
+                    draw_icon_button(mut v, "btn-next-frame", "|›", "Next frame", false, t, .StepFrame(1))
+                    draw_soft_button(mut v, "btn-fwd-5", "+5s", false, t, .SkipSeconds(5))
+
+                    if vm.shuttle.rate != 0i64 && vm.shuttle.rate != 1i64 {
+                        let tone = if vm.shuttle.is_reverse() { Tone.Amber } else { Tone.Coral }
+                        draw_status_pill(
+                            mut v,
+                            "shuttle-badge",
+                            if vm.shuttle.is_reverse() { "«" } else { "»" },
+                            "${vm.shuttle.rate}×",
+                            tone,
+                            t,
+                        )
+                    }
+                }
+
+                // Right: Single edited tabular mono clock
+                v.row("transport-clock", ui.Box { w: .Hug, h: .Hug, gap: SPACE_2, align: .Center }) { mut v =>
+                    let clock = vm.edited_clock_text()
+                    v.text("edited-clock", clock, clock_st)
+                    v.describe_label("Edited playback time ${clock}")
+                }
+            }
+
+            // 4. Edit tools bar
+            v.row(
+                "editor-tools",
+                ui.Box { w: .Fill, h: .Fixed { pt: 50.0 }, gap: SPACE_2, align: .Center, style: tools_st },
+            ) { mut v =>
+                let undo_lbl = match vm.undo_label {
+                    .Some(act) => "Undo ${act}"
+                    .None => "Undo"
+                }
+                let redo_lbl = match vm.redo_label {
+                    .Some(act) => "Redo ${act}"
+                    .None => "Redo"
+                }
+                draw_ghost_button(mut v, "btn-undo", undo_lbl, !vm.can_undo, t, .Undo)
+                draw_ghost_button(mut v, "btn-redo", redo_lbl, !vm.can_redo, t, .Redo)
+                draw_divider_v(mut v, "tools-sep", 20.0, t)
+
+                let can_split = vm.edit.can_split(vm.playhead_s)
+                draw_soft_button(mut v, "btn-split", "Split", !can_split, t, .SplitAtPlayhead)
+
+                // Contextual selection tools beside Split
+                match vm.selection {
+                    .Clip(cid) => {
+                        if vm.edit.clip(cid) is .Some(clip) {
+                            if clip.deleted {
+                                draw_soft_button(mut v, "btn-restore-clip", "Restore Clip", false, t, .RestoreSelectedClip)
+                            } else {
+                                let can_del = vm.edit.can_delete_clip(cid)
+                                draw_danger_button(mut v, "btn-delete-clip", "Delete Clip", !can_del, t, .DeleteSelection)
+                            }
+                        }
+                        draw_soft_button(mut v, "btn-add-zoom", "Add Zoom", false, t, .AddZoomAtPlayhead)
+                    }
+                    .ZoomScene(_) => {
+                        draw_soft_button(
+                            mut v,
+                            "btn-zoom-settings",
+                            "Zoom Settings",
+                            false,
+                            t,
+                            .TogglePopover(.ZoomSettings),
+                        )
+                        draw_danger_button(mut v, "btn-delete-zoom", "Delete Zoom", false, t, .DeleteSelection)
+                    }
+                    .None => {
+                        draw_soft_button(mut v, "btn-add-zoom", "Add Zoom", false, t, .AddZoomAtPlayhead)
+                    }
+                }
+
+                if overlaps_count > 0u64 {
+                    draw_soft_button(
+                        mut v,
+                        "btn-clean-zooms",
+                        "Clean Overlapping Zooms",
+                        false,
+                        t,
+                        .CleanOverlappingZooms,
+                    )
+                }
+
+                if has_edits {
+                    draw_ghost_button(mut v, "btn-revert-all", "Revert All", false, t, .RequestRevertAll)
+                }
+
+                v.spacer("tools-grow", .Fill, .Fixed { pt: 1.0 })
+
+                // Timeline magnification 1x–8x
+                v.row("timeline-zoom-controls", ui.Box { w: .Hug, h: .Hug, gap: SPACE_1, align: .Center }) { mut v =>
+                    draw_icon_button(mut v, "btn-tz-out", "−", "Zoom out timeline", false, t, .StepTimelineZoom(-1))
+                    draw_slider(
+                        mut v,
+                        "timeline-zoom-slider",
+                        "Timeline magnification",
+                        vm.magnification.to_f32(),
+                        1.0,
+                        8.0,
+                        88.0,
+                        t,
+                    ) { val =>
+                        EditorMsg.SetTimelineZoom(val)
+                    }
+                    draw_icon_button(mut v, "btn-tz-in", "+", "Zoom in timeline", false, t, .StepTimelineZoom(1))
+                    let mag_int = std.f64.round(vm.magnification * 10.0).to_u64()
+                    let whole = mag_int / 10u64
+                    let frac = mag_int % 10u64
+                    let mag_lbl = if frac == 0u64 { "${whole}×" } else { "${whole}.${frac}×" }
+                    draw_ghost_button(mut v, "btn-tz-reset", mag_lbl, false, t, .ResetTimelineZoom)
+                }
+            }
+
+            // 5. Interactive timeline deck
+            v.col(
+                "editor-timeline-wrap",
+                ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(SPACE_5, SPACE_2) },
+            ) { mut v =>
+                draw_editor_timeline(
+                    EditorTimelineProps {
+                        edit: vm.edit.clone()
+                        playhead_s: vm.playhead_s
+                        selection: vm.selection
+                        magnification: vm.magnification
+                        viewport_w: vm.timeline_viewport_w
+                        zoom_popover_open: vm.open_popover == .ZoomSettings
+                        clip_thumbs: vm.clip_thumbs.clone()
+                        draft_zoom_start_s: vm.draft_zoom_start_s
+                        draft_zoom_end_s: vm.draft_zoom_end_s
+                        theme: vm.theme
+                    },
+                    mut v,
+                ) { tmsg =>
+                    EditorMsg.Timeline(tmsg)
+                }
+            }
+
+            // 6. Bottom footer bar
+            v.row(
+                "editor-footer",
+                ui.Box {
+                    w: .Fill
+                    h: .Fixed { pt: 58.0 }
+                    gap: SPACE_2
+                    align: .Center
+                    style: footer_st
+                },
+            ) { mut v =>
+                // Record Again split button
+                v.row("record-again-split", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center }) { mut v =>
+                    draw_soft_button(mut v, "btn-record-again", "● Record Again", is_exporting, t, .NewRecording)
+                    draw_icon_button(
+                        mut v,
+                        "btn-record-again-menu",
+                        "▾",
+                        "Record again options",
+                        vm.open_popover == .RecordAgain,
+                        t,
+                        .TogglePopover(.RecordAgain),
+                    )
+                }
+
+                v.spacer("foot-grow-l", .Fill, .Fixed { pt: 1.0 })
+
+                // Center status: export progress + Cancel > saved file + Show in Finder > failure > "Edits saved in Reel"
+                if is_exporting {
+                    let pct = std.f64.round(vm.export_state.progress * 100.0).to_u64()
+                    let prog_f = std.num.clamp(vm.export_state.progress.to_f32(), 0.0, 1.0)
+                    let track_bg = t.control
+                    let fill_col = t.coral
+                    v.row("export-progress-row", ui.Box { w: .Hug, h: .Hug, gap: SPACE_3, align: .Center }) { mut v =>
+                        v.text("export-label", "${vm.export_state.activity.label()} ${pct}%", clock_st)
+                        v.canvas_static("export-progress-bar", ui.Size.new(140.0, 8.0)) { mut c =>
+                            canvas_fill_rect(mut c, 0.0, 0.0, 140.0, 8.0, track_bg)
+                            canvas_fill_rect(mut c, 0.0, 0.0, 140.0 * prog_f, 8.0, fill_col)
+                        }
+                        v.describe_range(prog_f, 0.0, 1.0, false, false)
+                        v.describe_label("Export progress ${pct}%")
+                        draw_soft_button(mut v, "btn-cancel-export", "Cancel", false, t, .CancelExport)
+                    }
+                } else if vm.export_state.status == .Completed && vm.saved_export_name.is_some() {
+                    let saved_name = vm.saved_export_name ?? "Export"
+                    v.row("export-saved-row", ui.Box { w: .Hug, h: .Hug, gap: SPACE_2, align: .Center }) { mut v =>
+                        draw_status_pill(mut v, "saved-pill", "✓", "Saved ${saved_name}", .Green, t)
+                        draw_button(mut v, "btn-show-finder", "Show in Finder", .Link, false, t, .ShowExportInFinder)
+                    }
+                } else if vm.export_state.status == .Failed && vm.export_state.error_message.is_some() {
+                    let err_msg = vm.export_state.error_message ?? "Export failed"
+                    v.row("export-failed-row", ui.Box { w: .Hug, h: .Hug, gap: SPACE_2, align: .Center }) { mut v =>
+                        draw_badge(mut v, "err-badge", "Error", .Danger, t)
+                        v.text("err-text", err_msg, danger_st)
+                    }
+                } else if has_edits {
+                    v.text("footer-edits-note", "Edits saved in Reel", dim_st)
+                }
+
+                v.spacer("foot-grow-r", .Fill, .Fixed { pt: 1.0 })
+
+                draw_icon_button(mut v, "btn-settings", "⚙", "Settings", false, t, .OpenSettings)
+                draw_divider_v(mut v, "foot-sep", 20.0, t)
+                draw_soft_button(mut v, "btn-done", "Done", false, t, .Done)
+            }
+        }
+
+        // 7. Popovers
+        draw_editor_popovers(vm, mut v, t)
+
+        // 8. Confirmation modals (Move to Trash, Revert to Original, Close during export)
+        draw_confirm_sheet(
+            mut v,
+            "modal-confirm-trash",
+            vm.active_modal == .ConfirmTrash,
+            "Move recording to Trash?",
+            "${vm.filename} can be recovered from the Trash.",
+            "Move to Trash",
+            "Cancel",
+            true,
+            t,
+            .ConfirmMoveToTrash,
+            .DismissModal,
+        )
+        draw_confirm_sheet(
+            mut v,
+            "modal-confirm-revert",
+            vm.active_modal == .ConfirmRevert,
+            "Revert to Original?",
+            "This removes all trims, cuts, and zoom scenes. You can still Undo while the preview stays open.",
+            "Revert",
+            "Cancel",
+            true,
+            t,
+            .ConfirmRevertAll,
+            .DismissModal,
+        )
+        draw_confirm_sheet(
+            mut v,
+            "modal-confirm-close-export",
+            vm.active_modal == .ConfirmCloseDuringExport,
+            "Cancel export and close?",
+            "An export is still in progress. Closing now will cancel it.",
+            "Cancel Export & Close",
+            "Keep Exporting",
+            true,
+            t,
+            .ConfirmCloseAndCancelExport,
+            .DismissModal,
+        )
+
+        // 9. Floating toast
+        if vm.toast_message is .Some(msg) {
+            v.row(
+                "editor-toast-wrap",
+                ui.Box {
+                    w: .Fill
+                    h: .Fill
+                    align: .End
+                    justify: .Center
+                    pad: ui.Insets.xy(SPACE_4, 68.0)
+                },
+            ) { mut v =>
+                draw_toast(mut v, "editor-toast", msg, vm.toast_tone, t, .Some(.DismissToast))
+            }
+        }
+    }
+}
