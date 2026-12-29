@@ -245,7 +245,7 @@ pub fn draw_segmented_tabs<Msg>(
 
 /// Coral pill toggle switch matching `input[type=checkbox]` in docs/blood/reel.html.
 /// 36x21pt track with 15pt white circular thumb, paired with accessible switch role.
-pub fn draw_toggle<Msg>(
+priv fn draw_toggle<Msg>(
     mut v: ui.View<Msg>,
     key: str,
     label: str,
@@ -354,7 +354,7 @@ pub fn draw_slider<Msg: std.Clone>(
 
 /// Segmented audio input level meter matching `.meter` in docs/blood/reel.html.
 /// Draws 12 vertical bars: green up to 70%, amber 70–90%, coral/danger >90% (or clipped).
-pub fn draw_audio_meter<Msg>(
+priv fn draw_audio_meter<Msg>(
     mut v: ui.View<Msg>,
     key: str,
     level: f32,
@@ -479,16 +479,21 @@ pub fn draw_section_card<Msg>(
     }
 }
 
+/// Configuration for a modal confirmation dialog sheet.
+pub struct ConfirmSheetSpec {
+    pub title: str
+    pub message: str
+    pub confirm_label: str
+    pub cancel_label: str
+    pub destructive: bool = true
+}
+
 /// Modal confirmation dialog sheet with dimming backdrop scrim and Escape dismissal.
 pub fn draw_confirm_sheet<Msg: std.Clone>(
     mut v: ui.View<Msg>,
     key: str,
     open: bool,
-    title: str,
-    message: str,
-    confirm_label: str,
-    cancel_label: str,
-    destructive: bool,
+    spec: ConfirmSheetSpec,
     t: Theme,
     move on_confirm: Msg,
     move on_cancel: Msg,
@@ -498,7 +503,7 @@ pub fn draw_confirm_sheet<Msg: std.Clone>(
     let sheet_st = v.style(t.modal_sheet_style())
     let title_st = v.style(t.text_title())
     let body_st = v.style(t.text_secondary())
-    let confirm_variant = if destructive { ButtonVariant.Danger } else { ButtonVariant.Primary }
+    let confirm_variant = if spec.destructive { ButtonVariant.Danger } else { ButtonVariant.Primary }
 
     v.stack(key, ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: scrim_st }) { mut v =>
         v.col(
@@ -510,16 +515,16 @@ pub fn draw_confirm_sheet<Msg: std.Clone>(
                 style: sheet_st
             },
         ) { mut v =>
-            v.text("title", title, title_st)
+            v.text("title", spec.title, title_st)
             v.describe_heading()
-            v.text("message", message, body_st)
+            v.text("message", spec.message, body_st)
             v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: SPACE_2, justify: .End, align: .Center }) { mut v =>
-                draw_soft_button(mut v, "cancel", cancel_label, false, t, on_cancel.clone())
-                draw_button(mut v, "confirm", confirm_label, confirm_variant, false, t, move on_confirm)
+                draw_soft_button(mut v, "cancel", spec.cancel_label, false, t, on_cancel.clone())
+                draw_button(mut v, "confirm", spec.confirm_label, confirm_variant, false, t, move on_confirm)
             }
         }
         v.describe_dialog()
-        v.describe_label(title)
+        v.describe_label(spec.title)
         v.key(.Escape, ui.Mods {}, move on_cancel)
     }
 }

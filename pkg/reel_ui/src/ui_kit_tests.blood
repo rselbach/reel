@@ -100,6 +100,7 @@ priv enum KitMsg {
     DismissToast
 }
 
+@derive(Copy)
 priv struct KitApp {
     tab: u64 = 0
     checked: bool = false
@@ -148,11 +149,13 @@ priv fn draw_kit(app: KitApp, mut v: ui.View<KitMsg>) {
             mut v,
             "confirm-sheet",
             app.modal_open,
-            "Discard this take?",
-            "Greendale tour.mp4 will move to the Trash.",
-            "Discard",
-            "Cancel",
-            true,
+            ConfirmSheetSpec {
+                title: "Discard this take?"
+                message: "Greendale tour.mp4 will move to the Trash."
+                confirm_label: "Discard"
+                cancel_label: "Cancel"
+                destructive: true
+            },
             t,
             .Confirm,
             .Cancel,

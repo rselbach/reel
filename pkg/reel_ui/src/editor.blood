@@ -922,11 +922,13 @@ pub fn draw_editor(vm: EditorViewModel, mut v: ui.View<EditorMsg>) {
             mut v,
             "modal-confirm-trash",
             vm.active_modal == .ConfirmTrash,
-            "Move recording to Trash?",
-            "${vm.filename} can be recovered from the Trash.",
-            "Move to Trash",
-            "Cancel",
-            true,
+            ConfirmSheetSpec {
+                title: "Move recording to Trash?"
+                message: "${vm.filename} can be recovered from the Trash."
+                confirm_label: "Move to Trash"
+                cancel_label: "Cancel"
+                destructive: true
+            },
             t,
             .ConfirmMoveToTrash,
             .DismissModal,
@@ -935,11 +937,13 @@ pub fn draw_editor(vm: EditorViewModel, mut v: ui.View<EditorMsg>) {
             mut v,
             "modal-confirm-revert",
             vm.active_modal == .ConfirmRevert,
-            "Revert to Original?",
-            "This removes all trims, cuts, and zoom scenes. You can still Undo while the preview stays open.",
-            "Revert",
-            "Cancel",
-            true,
+            ConfirmSheetSpec {
+                title: "Revert to Original?"
+                message: "This removes all trims, cuts, and zoom scenes. You can still Undo while the preview stays open."
+                confirm_label: "Revert"
+                cancel_label: "Cancel"
+                destructive: true
+            },
             t,
             .ConfirmRevertAll,
             .DismissModal,
@@ -948,11 +952,13 @@ pub fn draw_editor(vm: EditorViewModel, mut v: ui.View<EditorMsg>) {
             mut v,
             "modal-confirm-close-export",
             vm.active_modal == .ConfirmCloseDuringExport,
-            "Cancel export and close?",
-            "An export is still in progress. Closing now will cancel it.",
-            "Cancel Export & Close",
-            "Keep Exporting",
-            true,
+            ConfirmSheetSpec {
+                title: "Cancel export and close?"
+                message: "An export is still in progress. Closing now will cancel it."
+                confirm_label: "Cancel Export & Close"
+                cancel_label: "Keep Exporting"
+                destructive: true
+            },
             t,
             .ConfirmCloseAndCancelExport,
             .DismissModal,

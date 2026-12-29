@@ -18,6 +18,7 @@ pub enum WelcomePermissionStatus {
 }
 
 /// View data for a single permission row.
+@derive(Copy)
 pub struct WelcomePermissionRow {
     pub kind: WelcomePermissionKind
     pub status: WelcomePermissionStatus = .NotRequested

@@ -44,7 +44,6 @@ pub struct ThemePrefs {
 }
 
 /// Resolved Reel graphite color palette and styling metrics.
-@derive(Copy)
 pub struct Theme {
     pub prefs: ThemePrefs
 

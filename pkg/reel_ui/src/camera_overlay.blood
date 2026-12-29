@@ -40,6 +40,7 @@ pub fn CameraSizePreset.next(p: CameraSizePreset) -> CameraSizePreset {
 }
 
 /// Flat view model for the non-activating Camera Preview FloatingPanel.
+@derive(Copy)
 pub struct CameraOverlayViewModel {
     /// Decoded frame image, when presenting via `ui.ImageId`.
     pub image: ui.ImageId = ui.ImageId.none()

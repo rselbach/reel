@@ -50,6 +50,7 @@ pub enum RegionHandle {
 }
 
 /// Flat view model for the non-activating Region Selector OverlayHud.
+@derive(Copy)
 pub struct RegionOverlayViewModel {
     pub viewport_w: f32 = 1280.0
     pub viewport_h: f32 = 720.0
