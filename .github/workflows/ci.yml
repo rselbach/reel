@@ -16,19 +16,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup Xcode
-        uses: maxim-lobanov/setup-xcode@v1
-        with:
-          xcode-version: latest-stable
-
-      - name: Setup just
-        uses: extractions/setup-just@v2
+      - uses: ./.github/actions/setup
 
       - name: Validate repository
         run: just validate
 
-      - name: Test with coverage
-        run: just test-coverage
+      - name: Test Blood workspace
+        run: just test
 
       - name: Assemble app bundle
         run: just build-app

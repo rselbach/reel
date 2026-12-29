@@ -311,10 +311,13 @@ int32_t reel_mac_share_file(uint64_t win_ptr, const uint8_t *p, size_t n) {
 }
 static id g_updater = nil;
 int32_t reel_mac_check_updates(void) {
-    Class cls = NSClassFromString(@"SPUStandardUpdaterController");
-    if (!cls || !NSBundle.mainBundle.bundleIdentifier) return -1;
+    if (!NSBundle.mainBundle.bundleIdentifier) return -1;
     __block int32_t rc = -1;
     rm_main(^{
+        // Sparkle is bundled only for distribution and isn't linked by Blood.
+        NSURL *url = [NSBundle.mainBundle.privateFrameworksURL URLByAppendingPathComponent:@"Sparkle.framework"];
+        Class cls = [[NSBundle bundleWithURL:url] classNamed:@"SPUStandardUpdaterController"];
+        if (!cls) return;
         SEL isel = NSSelectorFromString(@"initWithStartingUpdater:updaterDelegate:userDriverDelegate:"), csel = NSSelectorFromString(@"checkForUpdates:");
         if (!g_updater && [cls instancesRespondToSelector:isel]) {
             typedef id (*IFn)(id, SEL, BOOL, id, id); id r = [cls alloc]; g_updater = ((IFn)[r methodForSelector:isel])(r, isel, YES, nil, nil);

@@ -1,0 +1,39 @@
+name: Set up Reel
+description: Install the macOS build tools and Sparkle for CI and releases.
+runs:
+  using: composite
+  steps:
+    - uses: maxim-lobanov/setup-xcode@v1
+      with:
+        xcode-version: latest-stable
+
+    - uses: extractions/setup-just@v2
+
+    - name: Install Blood and Sparkle
+      shell: bash
+      working-directory: ${{ runner.temp }}
+      run: |
+        set -euo pipefail
+        blood_version=0.0.26
+        sparkle_version=2.8.1
+        blood_url="https://github.com/anomalyco/blood/releases/download/v${blood_version}"
+        sparkle_url="https://github.com/sparkle-project/Sparkle/releases/download/${sparkle_version}"
+        curl -fsSL --retry 3 -o blood.tar.gz \
+          "${blood_url}/blood-${blood_version}-macos-arm64.tar.gz"
+        curl -fsSL --retry 3 -o sparkle.zip \
+          "${sparkle_url}/Sparkle-for-Swift-Package-Manager.zip"
+        shasum -a 256 --check <<'SUMS'
+        d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028  blood.tar.gz
+        995f913935fe903d50b3be5344fc52a638f56b39ef7984bf7a44244786d28638  sparkle.zip
+        SUMS
+
+        mkdir blood
+        tar -xzf blood.tar.gz -C blood
+        ./blood/blood --version
+        echo "${RUNNER_TEMP}/blood" >> "${GITHUB_PATH}"
+
+        ditto -x -k sparkle.zip sparkle
+        framework="${RUNNER_TEMP}/sparkle/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework"
+        test -f "${framework}/Sparkle"
+        test -x sparkle/bin/sign_update
+        echo "SPARKLE_FRAMEWORK_PATH=${framework}" >> "${GITHUB_ENV}"
