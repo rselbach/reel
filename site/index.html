@@ -1,0 +1,508 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Reel: lightweight macOS screen recorder for product demos</title>
+    <meta
+      name="description"
+      content="A lightweight macOS menu-bar screen recorder for demos and bug reports. Frame a window, trim pauses, add zooms, and copy or export without an NLE."
+    />
+    <link rel="icon" href="icon.png" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      rel="stylesheet"
+      href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;450;500;600;650;700&family=IBM+Plex+Mono:wght@400;500;600&family=Space+Grotesk:wght@500;600;700&display=swap"
+    />
+    <link rel="stylesheet" href="site.css" />
+    <script src="demo.js" defer></script>
+  </head>
+  <body>
+    <div class="wrap">
+      <div class="studio">
+        <header>
+          <a class="logo" href="./">
+            <svg
+              class="logo-mark"
+              viewBox="0 0 28 28"
+              fill="currentColor"
+              aria-hidden="true"
+            >
+              <path
+                fill-rule="evenodd"
+                clip-rule="evenodd"
+                d="M8.5 4a4.5 4.5 0 1 0 0 9 4.5 4.5 0 0 0 0-9Zm0 3a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3Zm9-3a4.5 4.5 0 1 0 0 9 4.5 4.5 0 0 0 0-9Zm0 3a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3Z"
+              />
+              <rect x="3.5" y="13.5" width="16.5" height="10.5" rx="2.4" />
+              <path
+                d="M21 16.2 25.3 14.3c.6-.25 1.2.18 1.2.82v7.26c0 .64-.6 1.07-1.2.82L21 21.3v-5.1Z"
+              />
+            </svg>
+            Reel
+          </a>
+          <nav aria-label="Primary">
+            <a href="https://github.com/rselbach/reel/releases">Releases</a>
+            <a href="https://github.com/rselbach/reel">
+              GitHub
+              <svg
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <path d="m6 18 12-12M6 6h12v12" />
+              </svg>
+            </a>
+          </nav>
+        </header>
+
+        <main>
+          <div class="intro">
+            <div>
+              <h1>Record clean product demos<i>.</i></h1>
+              <p class="lede">
+                A lightweight macOS menu-bar recorder for walkthroughs and bug
+                reports. Frame a window, cut the pauses, zoom onto what matters,
+                and paste straight into an issue.
+              </p>
+            </div>
+            <div class="actions">
+              <a
+                id="download"
+                class="cta"
+                href="https://github.com/rselbach/reel/releases/latest/download/Reel.dmg"
+              >
+                <svg
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4" />
+                </svg>
+                Download Reel
+              </a>
+              <p class="actions-meta">Signed &amp; notarized DMG · macOS 26+</p>
+              <details>
+                <summary>Other options</summary>
+                <span>
+                  Browse <a href="https://github.com/rselbach/reel/releases">all releases</a> on GitHub
+                </span>
+                <span>
+                  Build from source with <a href="https://github.com/rselbach/reel#building-and-testing">Blood 0.0.26</a>
+                </span>
+                <span>
+                  Sparkle feed: <a href="https://rselbach.github.io/reel/appcast.xml">appcast.xml</a>
+                </span>
+              </details>
+            </div>
+          </div>
+
+          <section class="demo" aria-label="Reel workflow walkthrough">
+            <div class="console" data-active="capture">
+              <div class="toolbar">
+                <div class="tabs" role="group" aria-label="Walkthrough step">
+                  <button
+                    type="button"
+                    data-tab="capture"
+                    aria-pressed="true"
+                    aria-controls="pane-capture"
+                  >
+                    <svg
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="2"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                      aria-hidden="true"
+                    >
+                      <circle cx="12" cy="12" r="9" />
+                      <circle cx="12" cy="12" r="3.5" fill="currentColor" stroke="none" />
+                    </svg>
+                    Capture
+                  </button>
+                  <button
+                    type="button"
+                    data-tab="edit"
+                    aria-pressed="false"
+                    aria-controls="pane-edit"
+                  >
+                    <svg
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="2"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                      aria-hidden="true"
+                    >
+                      <circle cx="6" cy="6" r="2.5" />
+                      <circle cx="6" cy="18" r="2.5" />
+                      <path d="M20 4 8.1 15.9M14.5 14.5 20 20M8.1 8.1 12 12" />
+                    </svg>
+                    Cut &amp; zoom
+                  </button>
+                  <button
+                    type="button"
+                    data-tab="deliver"
+                    aria-pressed="false"
+                    aria-controls="pane-deliver"
+                  >
+                    <svg
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="2"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                      aria-hidden="true"
+                    >
+                      <path d="M12 16V4m-5 5 5-5 5 5M4 16v4h16v-4" />
+                    </svg>
+                    Deliver
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  id="demo-toggle"
+                  class="console-action"
+                  hidden
+                >
+                  <svg
+                    class="icon-play"
+                    viewBox="0 0 24 24"
+                    fill="currentColor"
+                    aria-hidden="true"
+                  >
+                    <path d="M7 5.5v13l11-6.5-11-6.5Z" />
+                  </svg>
+                  <svg
+                    class="icon-pause"
+                    viewBox="0 0 24 24"
+                    fill="currentColor"
+                    aria-hidden="true"
+                    hidden
+                  >
+                    <rect x="6" y="5" width="4" height="14" rx="1" />
+                    <rect x="14" y="5" width="4" height="14" rx="1" />
+                  </svg>
+                  <span id="demo-toggle-label"
+                    ><span id="demo-toggle-verb">Play</span
+                    ><span class="suffix"> walkthrough</span></span
+                  >
+                </button>
+              </div>
+
+              <div class="stage" aria-hidden="true">
+                <div class="stage-meta">
+                  <span class="stage-take">
+                    <span class="rec-dot"></span>
+                    <span id="stage-mode">REC</span>
+                    <span class="dim">·</span>
+                    <span>Greendale tour.mp4</span>
+                  </span>
+                  <span class="stage-clock" id="stage-clock">0:06.2 / 0:18.4</span>
+                </div>
+                <div class="timeline" id="stage-timeline">
+                  <div class="tl-clips">
+                    <span class="tl-clip tl-kept tl-clip-a"></span>
+                    <span class="tl-clip tl-cut tl-clip-cut">
+                      <span>3.2s cut</span>
+                    </span>
+                    <span class="tl-clip tl-kept tl-clip-b"></span>
+                    <span class="tl-trim tl-trim-in"></span>
+                    <span class="tl-trim tl-trim-out"></span>
+                  </div>
+                  <div class="tl-zoom-lane">
+                    <span class="tl-zoom-span">180% zoom</span>
+                  </div>
+                  <span class="tl-playhead" id="stage-playhead"></span>
+                </div>
+              </div>
+
+              <div class="workspace">
+                <div class="pane reel-pane" id="pane-capture" data-pane="capture">
+                  <div class="hud-row">
+                    <span class="hud-pill">
+                      <span class="rec-dot"></span>
+                      <span id="capture-clock">0:06</span>
+                      <span class="dim">·</span>
+                      <span class="dim">⇧⌘P Pause</span>
+                      <span class="dim">·</span>
+                      <span class="dim">⇧⌘R Stop</span>
+                    </span>
+                    <span class="meter" aria-hidden="true">
+                      <span class="dim">Mic</span>
+                      <span class="meter-bars" id="mic-meter">
+                        <i class="on"></i>
+                        <i class="on"></i>
+                        <i class="on"></i>
+                        <i></i>
+                        <i></i>
+                      </span>
+                    </span>
+                  </div>
+
+                  <div class="backdrop-frame">
+                    <div class="mock-window" id="capture-window">
+                      <div class="mock-titlebar">
+                        <span class="mock-dots" aria-hidden="true">
+                          <i></i><i></i><i></i>
+                        </span>
+                        <span class="mock-title"
+                          >Greendale Alpine Club — localhost:4120</span
+                        >
+                        <span class="mock-badge">1920×1080</span>
+                      </div>
+                      <div class="mock-body">
+                        <div class="mock-col">
+                          <div class="mock-line">
+                            <span class="dim">Session</span>
+                            <span class="file">study-room-f</span>
+                          </div>
+                          <div class="mock-line">
+                            <span class="dim">Host</span>
+                            <span>Troy Barnes</span>
+                          </div>
+                          <div class="mock-line">
+                            <span class="dim">Audio</span>
+                            <span class="string">Mic + System · 48 kHz</span>
+                          </div>
+                        </div>
+                        <div class="mock-action-wrap">
+                          <span class="mock-btn" id="capture-target-btn">
+                            Publish demo
+                            <span class="click-ring" id="capture-click"></span>
+                          </span>
+                          <span class="mock-caption dim">Click highlight active</span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div class="cam-pip" aria-hidden="true">
+                      <span class="cam-avatar">TB</span>
+                    </div>
+                  </div>
+
+                  <div class="pane-foot">
+                    <span class="dim">Window · Rounded corners · Charcoal</span>
+                    <span class="accent">60 fps · H.264</span>
+                  </div>
+                </div>
+
+                <div class="pane reel-pane" id="pane-edit" data-pane="edit" hidden>
+                  <div class="edit-frame">
+                    <div class="edit-viewport" id="edit-viewport">
+                      <div class="mock-window mock-window-compact">
+                        <div class="mock-titlebar">
+                          <span class="mock-dots" aria-hidden="true">
+                            <i></i><i></i><i></i>
+                          </span>
+                          <span class="mock-title"
+                            >Greendale Alpine Club — localhost:4120</span
+                          >
+                        </div>
+                        <div class="mock-body">
+                          <div class="mock-col">
+                            <div class="mock-line">
+                              <span class="dim">Session</span>
+                              <span class="file">study-room-f</span>
+                            </div>
+                            <div class="mock-line">
+                              <span class="dim">Status</span>
+                              <span class="string">Ready to ship</span>
+                            </div>
+                          </div>
+                          <div class="mock-action-wrap">
+                            <span class="mock-btn mock-btn-focus"
+                              >Publish demo</span
+                            >
+                          </div>
+                        </div>
+                      </div>
+                      <div class="zoom-crop" id="zoom-crop" aria-hidden="true">
+                        <span class="zoom-label">180% · Focus 74%, 52%</span>
+                        <span class="zoom-reticle"></span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="key-strip" id="edit-keys">
+                    <span class="key-chip" data-step="trim">
+                      <kbd>I</kbd>/<kbd>O</kbd> trim
+                    </span>
+                    <span class="key-chip is-active" data-step="split">
+                      <kbd>⌘B</kbd> split
+                    </span>
+                    <span class="key-chip" data-step="delete">
+                      <kbd>⌫</kbd> cut 3.2s wait
+                    </span>
+                    <span class="key-chip" data-step="zoom">
+                      <kbd>Z</kbd> 180% zoom
+                    </span>
+                    <span class="key-chip" data-step="shuttle">
+                      <kbd>J</kbd><kbd>K</kbd><kbd>L</kbd> shuttle
+                    </span>
+                  </div>
+
+                  <div class="pane-foot">
+                    <span class="dim">Edits saved with original · Undoable</span>
+                    <span class="kw">Zoom scene · Smooth</span>
+                  </div>
+                </div>
+
+                <div
+                  class="pane reel-pane"
+                  id="pane-deliver"
+                  data-pane="deliver"
+                  hidden
+                >
+                  <div class="export-list" id="export-list">
+                    <div class="export-row is-active" data-preset="mp4">
+                      <div>
+                        <span class="export-name">Edited Video</span>
+                        <span class="dim">1920×1080 · H.264 MP4 · 60 fps</span>
+                      </div>
+                      <span class="accent export-meta">4.8 MB</span>
+                    </div>
+                    <div class="export-row" data-preset="720p">
+                      <div>
+                        <span class="export-name">Smaller Copy (720p)</span>
+                        <span class="dim"
+                          >1280×720 · for PRs, issues, and chat</span
+                        >
+                      </div>
+                      <span class="dim export-meta">1.9 MB</span>
+                    </div>
+                    <div class="export-row" data-preset="gif">
+                      <div>
+                        <span class="export-name">Animated GIF</span>
+                        <span class="dim">800 px · 12 fps silent loop</span>
+                      </div>
+                      <span class="dim export-meta">1.4 MB</span>
+                    </div>
+                  </div>
+
+                  <div class="export-progress">
+                    <div class="progress-track" aria-hidden="true">
+                      <span class="progress-fill" id="export-fill"></span>
+                    </div>
+                    <div class="pane-foot">
+                      <span class="file" id="export-path"
+                        >~/Movies/Reel/Greendale tour.mp4</span
+                      >
+                      <span class="accent" id="export-done-label"
+                        >Copied to clipboard</span
+                      >
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="hint">
+              <span id="demo-hint-keys"
+                >⇧⌘R start/stop · ⇧⌘P pause · ⌥⇧⌘R discard</span
+              >
+              <span class="state" id="demo-status" role="status"
+                >Window framed on Charcoal backdrop</span
+              >
+            </div>
+          </section>
+
+          <section class="features">
+            <h2>Built for fast demo takes.</h2>
+            <ol>
+              <li>
+                <div>
+                  <h3>Capture the right frame</h3>
+                  <p>
+                    Record a full display, an individual window, or a dragged
+                    area with a live pixel readout and optional 16:9 lock. Reel
+                    remembers your last target so <code>⇧⌘R</code> starts the
+                    next take straight away.
+                  </p>
+                </div>
+              </li>
+              <li>
+                <div>
+                  <h3>Frame windows cleanly</h3>
+                  <p>
+                    Place window recordings on a solid or gradient backdrop with
+                    rounded corners and a drop shadow. Add click highlights, a
+                    draggable camera overlay, or a text label before the
+                    countdown finishes.
+                  </p>
+                </div>
+              </li>
+              <li>
+                <div>
+                  <h3>Pause or discard mid-take</h3>
+                  <p>
+                    Press <code>⇧⌘P</code> to pause and drop dead air from the
+                    finished file, or <code>⌥⇧⌘R</code> to discard a ruined take
+                    without cluttering disk. Free-space checks stop cleanly
+                    before a full drive loses footage.
+                  </p>
+                </div>
+              </li>
+              <li>
+                <div>
+                  <h3>Mix mic and system sound</h3>
+                  <p>
+                    Record microphone, system audio, or both mixed into one
+                    stereo track every player handles. A live input meter in the
+                    picker catches a muted microphone before you start talking.
+                  </p>
+                </div>
+              </li>
+              <li>
+                <div>
+                  <h3>Cut and zoom without an NLE</h3>
+                  <p>
+                    Trim ends with <code>I</code> and <code>O</code>, split with
+                    <code>⌘B</code>, cut mistakes, and add smooth
+                    <code>Z</code> zoom scenes with a draggable focal point.
+                    Edits stay with the recording in
+                    <code>~/Movies/Reel</code>.
+                  </p>
+                </div>
+              </li>
+              <li>
+                <div>
+                  <h3>Deliver where the demo lives</h3>
+                  <p>
+                    Export H.264 or HEVC MP4, a smaller 1080p or 720p copy for
+                    issues and pull requests, or a silent looping GIF. Copy,
+                    share, or drag the edited video straight out of preview.
+                  </p>
+                </div>
+              </li>
+            </ol>
+          </section>
+        </main>
+
+        <footer>
+          <span>
+            Public domain under the
+            <a href="https://github.com/rselbach/reel/blob/main/LICENSE"
+              >Unlicense</a
+            >.
+          </span>
+          <span class="footer-links">
+            <a href="https://github.com/rselbach/reel/releases">All releases</a>
+            <a href="https://github.com/rselbach/reel">GitHub</a>
+          </span>
+        </footer>
+      </div>
+    </div>
+  </body>
+</html>
